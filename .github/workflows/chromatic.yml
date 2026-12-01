@@ -31,7 +31,7 @@ jobs:
         working-directory: packages/ui
       - name: Run Chromatic
         if: github.actor != 'dependabot[bot]'
-        uses: chromaui/action@a18e9f57b71eb05f941848c0b927aab2ee644e3e # v15
+        uses: chromaui/action@0a7067e5ffc663a631b14db505d8a94b26e1bf2f # v15
         with:
           projectToken: ${{ secrets.CHROMATIC_PROJECT_TOKEN }}
           storybookBuildDir: packages/ui/storybook-static
