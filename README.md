@@ -195,6 +195,10 @@ bun changeset                        # Create a changeset for versioning
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, `perf:`, `refactor:`). See [CONTRIBUTING.md](.github/CONTRIBUTING.md) and [DEVELOPMENT.md](.github/DEVELOPMENT.md) for full details.
 
+## Browser testing
+
+This project is tested with BrowserStack.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
