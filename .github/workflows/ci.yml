@@ -544,7 +544,7 @@ jobs:
     # the guard cannot authenticate on its pull requests. The aggregate below
     # tolerates the resulting skip for that actor alone.
     if: ${{ github.actor != 'dependabot[bot]' }}
-    uses: resq-software/.github/.github/workflows/private-name-guard.yml@03bd2fc8788be394d96edebcaceb3b3735bb2cbc # main
+    uses: resq-software/.github/.github/workflows/private-name-guard.yml@df80d139e942121d69697d02d3c0f59604842054 # main
     secrets:
       PRIVATE_NAME_GUARD_TOKEN: ${{ secrets.PRIVATE_NAME_GUARD_TOKEN }}
 
