@@ -103,7 +103,8 @@ export interface FetcherOptions<T = unknown> {
 	 * independently, not to the call as a whole. The budget covers the whole
 	 * attempt: receiving the response headers **and** reading the response body
 	 * (including an error-status body). Defaults to `10000`. Elapsing it fails the
-	 * attempt with a {@link FetcherError} (`status` absent).
+	 * attempt with a {@link FetcherError}. `status` is absent unless headers had already
+	 * arrived with a non-2xx status, which is kept so a stalled non-429 `4xx` body is not retried.
 	 */
 	timeout?: number;
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */
@@ -442,11 +443,15 @@ const withTimeout = <A, E, R>(
 	timeout: number,
 	url: string,
 	attempt: number,
+	receivedStatus: () => number | undefined,
 ): Effect.Effect<A, FetcherError | E, R> =>
 	Effect.timeoutOrElse(eff, {
 		duration: Duration.millis(timeout),
+		// Once headers arrived with a non-2xx status, keep it on the timeout error so the
+		// retry predicate still treats a stalled non-429 4xx body as non-retryable.
+		// Header timeouts (no status) and 2xx stalls stay status-less and retryable.
 		orElse: () =>
-			Effect.fail(new FetcherError("Request timed out", url, undefined, undefined, attempt)),
+			Effect.fail(new FetcherError("Request timed out", url, receivedStatus(), undefined, attempt)),
 	});
 
 /**
@@ -853,6 +858,7 @@ export function fetcher<T = unknown>(
 
 				// The per-attempt timeout bounds headers AND body: a server that sends
 				// headers and then stalls the body must still fail the attempt.
+				let receivedStatus: number | undefined;
 				const rawData: unknown = yield* pipe(
 					pipe(
 						client.execute(req),
@@ -867,9 +873,12 @@ export function fetcher<T = unknown>(
 								attempt,
 							);
 						}),
-						Effect.flatMap((response) => parseResponse(response, url, attempt)),
+						Effect.flatMap((response) => {
+							if (response.status < 200 || response.status >= 300) receivedStatus = response.status;
+							return parseResponse(response, url, attempt);
+						}),
 					),
-					(eff) => withTimeout(eff, timeout, url, attempt),
+					(eff) => withTimeout(eff, timeout, url, attempt, () => receivedStatus),
 				);
 
 				const validatedData: T = yield* validateResponse(rawData, attempt, url, schema, onError);
@@ -1113,7 +1122,12 @@ export function head<T = unknown>(url: string, options?: FetcherOptions<T>, para
  * Pass to `options.schema` to validate paginated endpoints in a
  * single declarative call.
  *
- * @typeParam T - Element type of the paginated list.
+ * @typeParam S - Item schema. Any schema is accepted (including one typed only as
+ * `Schema.Schema<T>`, as before). The result is typed from the argument: a service-free
+ * `Schema.Codec<T, E>` yields a result usable with `Schema.decodeUnknown*` and the fetcher
+ * `schema` option, while a bare `Schema.Schema<T>` keeps its erased encoded/services types.
+ * The earlier explicit form, `createPaginatedSchema<Item>(ItemSchema)`, still type-checks
+ * through a compatibility overload.
  *
  * @example
  * ```ts
@@ -1121,8 +1135,16 @@ export function head<T = unknown>(url: string, options?: FetcherOptions<T>, para
  * const page = yield* get("/api/users?page=1", { schema: Page });
  * ```
  */
-export const createPaginatedSchema = <T, E = T>(itemSchema: Schema.Codec<T, E>) => {
-	return Schema.Struct({
+export function createPaginatedSchema<S extends Schema.Top>(itemSchema: S): PaginatedSchema<S>;
+export function createPaginatedSchema<T>(
+	itemSchema: Schema.Schema<T>,
+): PaginatedSchema<Schema.Schema<T>>;
+export function createPaginatedSchema(itemSchema: Schema.Top): PaginatedSchema<Schema.Top> {
+	return buildPaginatedSchema(itemSchema);
+}
+
+const buildPaginatedSchema = <S extends Schema.Top>(itemSchema: S) =>
+	Schema.Struct({
 		data: Schema.Array(itemSchema),
 		pagination: Schema.Struct({
 			page: Schema.Number,
@@ -1131,7 +1153,9 @@ export const createPaginatedSchema = <T, E = T>(itemSchema: Schema.Codec<T, E>) 
 			totalPages: Schema.Number,
 		}),
 	});
-};
+
+/** Schema returned by {@link createPaginatedSchema} for an item schema `S`. */
+export type PaginatedSchema<S extends Schema.Top> = ReturnType<typeof buildPaginatedSchema<S>>;
 
 /**
  * Build an envelope schema:
@@ -1143,15 +1167,30 @@ export const createPaginatedSchema = <T, E = T>(itemSchema: Schema.Codec<T, E>) 
  * Use as the response schema for endpoints that wrap their payload
  * in a uniform success/error envelope.
  *
- * @typeParam T - Inner data shape on success.
+ * @typeParam S - Data schema. Any schema is accepted (including one typed only as
+ * `Schema.Schema<T>`, as before). The result is typed from the argument: a service-free
+ * `Schema.Codec<T, E>` yields a result usable with `Schema.decodeUnknown*` and the fetcher
+ * `schema` option, while a bare `Schema.Schema<T>` keeps its erased encoded/services types.
+ * The earlier explicit form, `createApiResponseSchema<User>(UserSchema)`, still type-checks
+ * through a compatibility overload.
  */
-export const createApiResponseSchema = <T, E = T>(dataSchema: Schema.Codec<T, E>) => {
-	return Schema.Struct({
+export function createApiResponseSchema<S extends Schema.Top>(dataSchema: S): ApiResponseSchema<S>;
+export function createApiResponseSchema<T>(
+	dataSchema: Schema.Schema<T>,
+): ApiResponseSchema<Schema.Schema<T>>;
+export function createApiResponseSchema(dataSchema: Schema.Top): ApiResponseSchema<Schema.Top> {
+	return buildApiResponseSchema(dataSchema);
+}
+
+const buildApiResponseSchema = <S extends Schema.Top>(dataSchema: S) =>
+	Schema.Struct({
 		success: Schema.Boolean,
 		data: dataSchema,
 		message: Schema.optional(Schema.String),
 		errors: Schema.optional(Schema.Array(Schema.String)),
 	});
-};
+
+/** Schema returned by {@link createApiResponseSchema} for a data schema `S`. */
+export type ApiResponseSchema<S extends Schema.Top> = ReturnType<typeof buildApiResponseSchema<S>>;
 
 //#endregion

@@ -116,7 +116,7 @@ const user = get("/api/users/1", { schema: UserSchema });
 
 #### `createPaginatedSchema(itemSchema)`
 
-Creates a schema for paginated API responses.
+Creates a schema for paginated API responses. Accepts any schema; a service-free codec (such as `Schema.Struct`) yields a result usable with `Schema.decodeUnknown*` and the fetcher `schema` option.
 
 ```ts
 const PagedUsers = createPaginatedSchema(UserSchema);

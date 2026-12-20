@@ -18,4 +18,4 @@
 "@resq-systems/http": patch
 ---
 
-Fix createPaginatedSchema and createApiResponseSchema returning schemas that could not be passed to Schema.decodeUnknown or the fetcher schema option under effect 4 typing (inputs are now typed as service-free Schema.Codec)
+Fix createPaginatedSchema and createApiResponseSchema returning schemas that could not be passed to Schema.decodeUnknown or the fetcher schema option under effect 4 typing (any schema is still accepted, and the result is now typed from the argument)

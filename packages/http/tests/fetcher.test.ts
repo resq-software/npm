@@ -645,6 +645,61 @@ describe("fetcher – timeout covers the response body", () => {
 		expect((settled as FetcherError).message).toContain("Request timed out");
 		await run;
 	});
+
+	const stalledBodyAttempts = async (status: number | undefined) => {
+		vi.useFakeTimers();
+		let calls = 0;
+		const clientLayer = makeClient((req) => {
+			calls++;
+			if (status === undefined) return Effect.never;
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), { status }),
+				),
+			);
+		});
+		let settled: unknown;
+		const run = Effect.runPromise(
+			Effect.flip(
+				Effect.provide(
+					fetcher("/api/stall", "GET", { timeout: 100, retries: 2, retryDelay: 10 }),
+					clientLayer,
+				),
+			),
+		).then((e) => {
+			settled = e;
+		});
+		await vi.advanceTimersByTimeAsync(5000);
+		await run;
+		return { calls, error: settled as FetcherError };
+	};
+
+	it("keeps the received status and does not retry a non-429 4xx whose body stalls", async () => {
+		const { calls, error } = await stalledBodyAttempts(400);
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.message).toContain("Request timed out");
+		expect(error.status).toBe(400);
+		expect(calls).toBe(1);
+	});
+
+	it("retries a 429 whose body stalls", async () => {
+		const { calls, error } = await stalledBodyAttempts(429);
+		expect(error.status).toBe(429);
+		expect(calls).toBe(3);
+	});
+
+	it("retries a 5xx whose body stalls", async () => {
+		const { calls, error } = await stalledBodyAttempts(503);
+		expect(error.status).toBe(503);
+		expect(calls).toBe(3);
+	});
+
+	it("retries a header timeout (no status received)", async () => {
+		const { calls, error } = await stalledBodyAttempts(undefined);
+		expect(error.status).toBeUndefined();
+		expect(calls).toBe(3);
+	});
 });
 
 // ------------------------------------------------------------------
