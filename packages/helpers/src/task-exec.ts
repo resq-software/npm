@@ -68,11 +68,10 @@ export class TaskExec {
 	 * this is an effectful call tied to the event loop and the clock.
 	 *
 	 * @param func - Callback to run; receives no arguments. Return value
-	 *   is ignored. A synchronous throw bubbles out of the timer callback
-	 *   (per `setTimeout` semantics) **before** the scheduler re-arms — so
-	 *   the timer is left un-armed and any still-queued tasks stay pending
-	 *   until the next `exec` call re-arms it. Keep task bodies
-	 *   self-guarding if later tasks must still fire.
+	 *   is ignored. A synchronous throw still bubbles out of the timer
+	 *   callback (per `setTimeout` semantics, so it surfaces as an uncaught
+	 *   exception), but the scheduler re-arms for the remaining queued tasks
+	 *   first, so one faulty task never strands the others.
 	 * @param ttl - Delay in milliseconds. Pass `0` for "run on the next
 	 *   tick". Negative values are clamped to `0`.
 	 */
@@ -107,8 +106,13 @@ export class TaskExec {
 		clearTimeout(this.handler);
 		this.handler = setTimeout(() => {
 			const { func } = this.tasks.dequeue()!;
-			func();
-			this.handleNext();
+			try {
+				func();
+			} finally {
+				// Re-arm even when `func` throws so the error cannot strand the
+				// remaining queued tasks. The error still propagates.
+				this.handleNext();
+			}
 		}, ttl);
 	}
 }

@@ -174,11 +174,9 @@ export class Timers {
 	 * Disposes of all timers across all contexts.
 	 * Clears every timeout, interval, and animation frame managed by this instance.
 	 *
-	 * Caveat: iteration is driven by the timeout registry's keys, so only contexts
-	 * that registered at least one timeout via {@link setTimeout} are visited. A
-	 * context that registered *only* intervals or animation frames (never a
-	 * timeout) is not cleared by this method — dispose it explicitly with
-	 * {@link dispose}.
+	 * Visits every context present in any of the timeout, interval, or animation
+	 * frame registries, including contexts that registered only intervals or
+	 * animation frames.
 	 * @example
 	 * ```ts
 	 * const timers = new Timers()
@@ -191,7 +189,12 @@ export class Timers {
 	 * @public
 	 */
 	disposeAll() {
-		for (const contextId of this.timeouts.keys()) {
+		const contextIds = new Set([
+			...this.timeouts.keys(),
+			...this.intervals.keys(),
+			...this.rafs.keys(),
+		]);
+		for (const contextId of contextIds) {
 			this.dispose(contextId);
 		}
 	}

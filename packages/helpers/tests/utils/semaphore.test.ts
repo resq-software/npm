@@ -98,4 +98,39 @@ describe("Semaphore", () => {
 		expect(peak).toBeLessThanOrEqual(3);
 		expect(active).toBe(0);
 	});
+
+	describe("input validation", () => {
+		it.each([Number.NaN, 1.5, -0.5, Number.NEGATIVE_INFINITY])(
+			"constructor rejects %s with a RangeError",
+			(bad) => {
+				expect(() => new Semaphore(bad)).toThrow(RangeError);
+			},
+		);
+
+		it.each([Number.NaN, 2.5])(
+			"setMax rejects %s with a RangeError and keeps the old limit",
+			async (bad) => {
+				const gate = new Semaphore(1);
+				expect(() => gate.setMax(bad)).toThrow(RangeError);
+
+				await gate.acquire();
+				let secondEntered = false;
+				void gate.acquire().then(() => {
+					secondEntered = true;
+				});
+				await Promise.resolve();
+				expect(secondEntered).toBe(false);
+			},
+		);
+
+		it("accepts Infinity as an unbounded limit", async () => {
+			const gate = new Semaphore(Number.POSITIVE_INFINITY);
+			await Promise.all([gate.acquire(), gate.acquire(), gate.acquire()]);
+		});
+
+		it("still accepts 0 and negative integers as 'block everyone'", async () => {
+			expect(() => new Semaphore(0)).not.toThrow();
+			expect(() => new Semaphore(-1)).not.toThrow();
+		});
+	});
 });

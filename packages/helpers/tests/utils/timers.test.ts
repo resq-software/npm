@@ -119,4 +119,23 @@ describe("Timers", () => {
 
 		vi.unstubAllGlobals();
 	});
+
+	it("disposeAll clears contexts that registered only intervals or animation frames", () => {
+		const timers = new Timers();
+		const mockClearInterval = vi.fn();
+		const mockCancelAnimationFrame = vi.fn();
+		vi.stubGlobal("setInterval", vi.fn().mockReturnValue(11));
+		vi.stubGlobal("requestAnimationFrame", vi.fn().mockReturnValue(12));
+		vi.stubGlobal("clearInterval", mockClearInterval);
+		vi.stubGlobal("cancelAnimationFrame", mockCancelAnimationFrame);
+		timers.setInterval("only-interval", () => {}, 10);
+		timers.requestAnimationFrame("only-raf", () => {});
+
+		timers.disposeAll();
+
+		expect(mockClearInterval).toHaveBeenCalledWith(11);
+		expect(mockCancelAnimationFrame).toHaveBeenCalledWith(12);
+
+		vi.unstubAllGlobals();
+	});
 });

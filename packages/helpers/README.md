@@ -133,7 +133,7 @@ exec.exec(() => console.log("sooner"), 1000); // runs after 1s
 
 #### `exec(func, ttl): void`
 
-Schedules `func` to run after `ttl` milliseconds.
+Schedules `func` to run after `ttl` milliseconds. If `func` throws, the error surfaces as an uncaught exception from the timer, but the remaining queued tasks still fire.
 
 ### parseCodePath / parseCodePathDetailed
 

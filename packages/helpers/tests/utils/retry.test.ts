@@ -91,4 +91,20 @@ describe("retry", () => {
 		expect(result).toBe("success");
 		expect(failFn).toHaveBeenCalledTimes(3);
 	});
+
+	it.each([0, -1, Number.NaN])(
+		"rejects with a RangeError and never calls fn when attempts is %s",
+		async (attempts) => {
+			const fn = vi.fn().mockResolvedValue("never");
+
+			const outcome = await retry(fn, { attempts }).then(
+				() => ({ status: "resolved" as const, reason: undefined }),
+				(reason: unknown) => ({ status: "rejected" as const, reason }),
+			);
+
+			expect(outcome.status).toBe("rejected");
+			expect(outcome.reason).toBeInstanceOf(RangeError);
+			expect(fn).not.toHaveBeenCalled();
+		},
+	);
 });
