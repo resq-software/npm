@@ -190,6 +190,8 @@ Caches synchronous method results by arguments.
 | `@memoize(60000)` | `number` | Cache with TTL in ms |
 | `@memoize({ cache, keyResolver, expirationTimeMs })` | `MemoizeConfig` | Full config |
 
+A TTL (`expirationTimeMs`) must be a finite number of milliseconds; `NaN` or `Infinity` throws a `RangeError` when the memoized function is built (same for `@memoizeAsync`).
+
 ```ts
 class Calc {
   @memoize(30000)

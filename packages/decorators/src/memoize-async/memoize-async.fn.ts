@@ -23,7 +23,13 @@
  * @module @resq-systems/decorators/memoize-async/memoize-async.fn
  */
 
-import { defaultMemoKey, isFunction, isNumber, TaskExec } from "../_utils.js";
+import {
+	assertFiniteTtl,
+	containRejection,
+	defaultMemoKey,
+	isFunction,
+	TaskExec,
+} from "../_utils.js";
 import type { AsyncMethod } from "../types.js";
 import type { KeyResolver } from "../memoize/memoize.types.js";
 import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
@@ -57,6 +63,7 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  * @param originalMethod - The async method whose results are cached.
  * @param input - A TTL in milliseconds, an {@link AsyncMemoizeConfig}, or omitted
  * to cache indefinitely.
+ * @throws {RangeError} When the TTL is `NaN` or infinite.
  * @returns The memoized async method; rejects with whatever `originalMethod`
  * rejects with, and additionally with a `TypeError` when no `keyResolver` is set
  * and the arguments are circular (the default key uses `JSON.stringify`).
@@ -119,13 +126,17 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 		...defaultConfig,
 	} as AsyncMemoizeConfig<T, D>;
 
-	if (isNumber(input)) {
+	if (typeof input === "number") {
 		resolvedConfig.expirationTimeMs = input;
 	} else {
 		resolvedConfig = {
 			...resolvedConfig,
 			...input,
 		};
+	}
+
+	if (resolvedConfig.expirationTimeMs !== undefined) {
+		assertFiniteTtl(resolvedConfig.expirationTimeMs);
 	}
 
 	return async function (this: unknown, ...args: A): Promise<D> {
@@ -169,7 +180,10 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 				runner.exec(() => {
 					if (writeTokens.get(key) !== token) return;
 					writeTokens.delete(key);
-					resolvedConfig.cache?.delete(key);
+					// An async cache's `delete` may reject; nothing awaits the eviction, so
+					// report the failure instead of leaving an unhandled rejection. A
+					// synchronous throw still propagates to the scheduler's drain.
+					containRejection(resolvedConfig.cache?.delete(key));
 				}, resolvedConfig.expirationTimeMs);
 			}
 

@@ -64,6 +64,12 @@ let nextFunctionId = 0;
  * it, so the encoding stays injective.
  */
 const keyReplacer = (_key: string, value: unknown): unknown => {
+	// `JSON.stringify` unboxes `String`/`Number` wrapper objects *after* the
+	// replacer runs, which would let a boxed reserved string impersonate a tag (and
+	// a boxed `NaN` impersonate `null`). Unbox here so the primitive rules apply.
+	if (value instanceof String || value instanceof Number) {
+		return keyReplacer(_key, value.valueOf());
+	}
 	switch (typeof value) {
 		case "undefined":
 			return `${TAG}undefined`;
@@ -121,13 +127,23 @@ export const defaultMemoKey = (args: readonly unknown[]): string =>
  * @param hook - The hook to run, already bound to its receiver.
  */
 export const runDetached = (hook: () => unknown): void => {
-	let result: unknown;
 	try {
-		result = hook();
+		// Thenable inspection reads `then`, which may be a throwing getter, so it
+		// stays inside the containment boundary with the hook call itself.
+		containRejection(hook());
 	} catch (error) {
 		reportDetachedFailure(error);
-		return;
 	}
+};
+
+/**
+ * Report, rather than leave unhandled, the rejection of a value nobody awaits.
+ * Non-thenables are ignored. Reading `then` may throw; that throw propagates to
+ * the caller (use {@link runDetached} to contain it as well).
+ *
+ * @param result - A value that may be a thenable.
+ */
+export const containRejection = (result: unknown): void => {
 	if (isPromise(result)) {
 		// `Promise.resolve` adopts duck-typed thenables too, and turns a `then`
 		// that throws into a rejection instead of a synchronous throw.
@@ -248,6 +264,23 @@ export class Queue<T> {
 
 //#region Task Scheduler
 
+/**
+ * Reject a TTL that cannot be scheduled. A non-finite delay produces a task whose
+ * due time never satisfies the drain condition, so the timer would re-arm forever
+ * and the entry would never expire.
+ *
+ * @param ttl - The delay in milliseconds.
+ * @param label - Option name used in the error message.
+ * @throws {RangeError} When `ttl` is `NaN` or infinite.
+ */
+export const assertFiniteTtl = (ttl: number, label = "expirationTimeMs"): void => {
+	if (typeof ttl !== "number" || !Number.isFinite(ttl)) {
+		throw new RangeError(
+			`${label} must be a finite number of milliseconds, received ${String(ttl)}`,
+		);
+	}
+};
+
 interface TimedTask {
 	func: (...args: unknown[]) => unknown;
 	execTime: number;
@@ -272,8 +305,10 @@ export class TaskExec {
 	 *
 	 * @param func - The callback to run once its delay elapses.
 	 * @param ttl - Delay before execution, in milliseconds from now.
+	 * @throws {RangeError} When `ttl` is not a finite number.
 	 */
 	exec(func: (...args: unknown[]) => unknown, ttl: number): void {
+		assertFiniteTtl(ttl, "ttl");
 		this.tasks.push({ func, execTime: Date.now() + ttl });
 		this.tasks.sort((a, b) => a.execTime - b.execTime);
 		this.handleNext();

@@ -123,6 +123,51 @@ function observeOwnProperties(instance: object): void {
 }
 
 /**
+ * Re-expose the original class's static methods and accessors on `wrapper` so a
+ * call made through the wrapper runs with the original constructor as `this`.
+ * Inherited statics would otherwise receive the wrapper, and private static
+ * members (`static #x`) belong only to the original constructor, so reading them
+ * through the wrapper would throw a `TypeError`. A call whose receiver is not the
+ * wrapper (for example a subclass) keeps its own receiver. Plain static fields
+ * and enumerable function-valued fields stay inherited and are not wrapped.
+ */
+const forwardStaticReceivers = (wrapper: object, original: object): void => {
+	const swap = (self: unknown): unknown => (self === wrapper ? original : self);
+	for (const key of Reflect.ownKeys(original)) {
+		if (key === "prototype" || key === "name" || key === "length") continue;
+		const descriptor = Object.getOwnPropertyDescriptor(original, key);
+		if (!descriptor?.configurable) continue;
+		if (descriptor.get || descriptor.set) {
+			const { get, set } = descriptor;
+			Object.defineProperty(wrapper, key, {
+				configurable: true,
+				enumerable: descriptor.enumerable,
+				get: get
+					? function (this: unknown) {
+							return get.call(swap(this));
+						}
+					: undefined,
+				set: set
+					? function (this: unknown, value: unknown) {
+							set.call(swap(this), value);
+						}
+					: undefined,
+			});
+		} else if (typeof descriptor.value === "function" && !descriptor.enumerable) {
+			const method = descriptor.value as (...args: unknown[]) => unknown;
+			Object.defineProperty(wrapper, key, {
+				configurable: true,
+				enumerable: false,
+				writable: descriptor.writable,
+				value: function (this: unknown, ...args: unknown[]) {
+					return method.apply(swap(this), args);
+				},
+			});
+		}
+	}
+};
+
+/**
  * Companion class decorator that makes {@link observe} work when class fields use
  * define semantics (`useDefineForClassFields`, or any ES2022+ target).
  *
@@ -143,7 +188,11 @@ function observeOwnProperties(instance: object): void {
  *   fields are defined after the base wrapper has run, so an observed subclass
  *   needs its own `@observed`.
  * - The returned subclass keeps the original `name`, prototype chain and static
- *   members.
+ *   members. Static methods and accessors invoked on it run with the original
+ *   class as `this`, so private static members stay reachable (a static method
+ *   that returns `this` therefore returns the original class). Inside the class
+ *   body, TypeScript's legacy decorators rebind the class name to the wrapper, so
+ *   write `this.#x` rather than `ClassName.#x` in static members.
  * - A property that is non-configurable or non-writable cannot be observed and
  *   makes construction throw a `TypeError` rather than silently not observing.
  *
@@ -171,6 +220,7 @@ export function observed<C extends new (...args: never[]) => object>(target: C):
 		}
 	}
 	Object.defineProperty(Observed, "name", { value: target.name, configurable: true });
+	forwardStaticReceivers(Observed, target);
 	return Observed as unknown as C;
 }
 

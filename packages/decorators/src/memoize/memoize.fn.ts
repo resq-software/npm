@@ -23,7 +23,7 @@
  * @module @resq-systems/decorators/memoize/memoize.fn
  */
 
-import { defaultMemoKey, isFunction, TaskExec } from "../_utils.js";
+import { assertFiniteTtl, defaultMemoKey, isFunction, TaskExec } from "../_utils.js";
 import type { Method } from "../types.js";
 import type { KeyResolver, MemoizeConfig } from "./memoize.types.js";
 
@@ -52,6 +52,7 @@ import type { KeyResolver, MemoizeConfig } from "./memoize.types.js";
  * @param input - A TTL in milliseconds, a {@link MemoizeConfig}, or omitted to
  * cache indefinitely.
  * @returns The memoized method, sharing one cache across all its invocations.
+ * @throws {RangeError} When the TTL is `NaN` or infinite.
  * @throws {TypeError} When no `keyResolver` is configured and the arguments
  * contain a circular reference — the default key is a type-aware
  * `JSON.stringify` of the arguments, which throws on circular input.
@@ -120,6 +121,10 @@ export function memoizeFn<T = unknown, D = unknown, A extends unknown[] = unknow
 			...resolvedConfig,
 			...input,
 		};
+	}
+
+	if (resolvedConfig.expirationTimeMs !== undefined) {
+		assertFiniteTtl(resolvedConfig.expirationTimeMs);
 	}
 
 	return function (this: unknown, ...args: A): D {
