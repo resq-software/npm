@@ -102,6 +102,30 @@ const BINDER_BOOL: ReadonlySet<BinderOp> = new Set<BinderOp>(["∀", "∃"]);
 
 //#region Helpers
 
+type ResolvedLambda =
+	| {
+			readonly ok: true;
+			readonly lambda: Extract<Expr, { kind: "lambda" }>;
+			readonly ctx: SortContext;
+	  }
+	| { readonly ok: false; readonly errors: readonly SortError[] };
+
+/**
+ * Statically resolve an expression to the lambda it evaluates to, following
+ * applications of curried lambdas. Returns `undefined` when it cannot be resolved.
+ */
+const resolveLambda = (expr: Expr, ctx: SortContext, depth: number): ResolvedLambda | undefined => {
+	if (expr.kind === "lambda") return { ok: true, lambda: expr, ctx };
+	if (expr.kind !== "call") return undefined;
+	const outer = resolveLambda(expr.func, ctx, depth + 1);
+	if (!outer || !outer.ok) return outer;
+	const argResult = checkExpr(expr.arg, ctx, depth + 1);
+	if (!argResult.ok) return { ok: false, errors: argResult.errors };
+	const innerCtx = new Map(outer.ctx);
+	innerCtx.set(outer.lambda.param, argResult.sort);
+	return resolveLambda(outer.lambda.body, innerCtx, depth + 1);
+};
+
 const OK = (sort: Sort): CheckResult => ({ ok: true, sort });
 const FAIL = (errors: readonly SortError[]): CheckResult => ({ ok: false, errors });
 
@@ -322,6 +346,17 @@ export const checkExpr = (expr: Expr, ctx: SortContext = new Map(), depth = 0): 
 				return checkExpr(expr.func.body, innerCtx, depth + 1);
 			}
 
+			// Curried call: resolve the callee statically through nested lambda applications.
+			if (expr.func.kind === "call") {
+				const callee = resolveLambda(expr.func, ctx, depth + 1);
+				if (callee) {
+					if (!callee.ok) return callee;
+					const innerCtx = new Map(callee.ctx);
+					innerCtx.set(callee.lambda.param, argResult.sort);
+					return checkExpr(callee.lambda.body, innerCtx, depth + 1);
+				}
+			}
+
 			// Look up call path in context (e.g. "getItem()")
 			const path = getMemberPath(expr);
 			if (path) {
@@ -330,7 +365,9 @@ export const checkExpr = (expr: Expr, ctx: SortContext = new Map(), depth = 0): 
 				return fail1("declared function return sort", "untyped", path);
 			}
 
-			return OK("num");
+			// The callee is not statically known (e.g. a conditional function): its result
+			// sort cannot be inferred, so reject rather than guess.
+			return fail1("statically known function", "unknown", "call");
 		}
 
 		case "member": {
