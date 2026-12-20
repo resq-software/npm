@@ -1,6 +1,7 @@
 // Copyright 2026 ResQ Systems, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { VerticalSpeedIndicator } from "./vertical-speed-indicator";
@@ -58,5 +59,15 @@ describe("VerticalSpeedIndicator", () => {
 
 		expect(element.props.className).toContain("size-64");
 		expect(element.props.className).not.toContain("size-48");
+	});
+});
+
+describe("VerticalSpeedIndicator extreme full scale", () => {
+	it.each([1e308, Number.MAX_VALUE])("renders no NaN or Infinity for maxRate %s", (maxRate) => {
+		const markup = renderToStaticMarkup(
+			<VerticalSpeedIndicator maxRate={maxRate} verticalSpeed={maxRate / 2} />,
+		);
+
+		expect(markup).not.toMatch(/NaN|Infinity/);
 	});
 });

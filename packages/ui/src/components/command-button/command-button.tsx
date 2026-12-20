@@ -275,6 +275,14 @@ function CommandButton({
 	// the operator began under information that has since gone stale is precisely
 	// the press-through this control exists to prevent, so the dwell is abandoned
 	// and has to be started again against the new reading.
+	// A dwell exists only for a guarded button. If `confirm` goes away mid-hold the
+	// running interval has nothing left to complete, so it is stopped rather than
+	// left to fire a click nobody is holding for.
+	React.useEffect(() => {
+		if (guarded || timerRef.current === null) return;
+		stopDwell();
+	}, [guarded, stopDwell]);
+
 	React.useEffect(() => {
 		if (!refuses || timerRef.current === null) return;
 		stopDwell();
@@ -376,10 +384,12 @@ function CommandButton({
 
 	const handleKeyUp = React.useCallback(
 		(event: React.KeyboardEvent<HTMLButtonElement>) => {
-			if (guarded && HOLD_KEYS.has(event.key)) abandonDwell();
+			// Not gated on `guarded`: `confirm` can flip off mid-hold, and a release
+			// that is ignored then leaves the dwell running to completion.
+			if (HOLD_KEYS.has(event.key)) abandonDwell();
 			onKeyUp?.(event);
 		},
-		[abandonDwell, guarded, onKeyUp],
+		[abandonDwell, onKeyUp],
 	);
 
 	const handleBlur = React.useCallback(

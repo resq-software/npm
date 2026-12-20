@@ -206,3 +206,22 @@ describe("CameraFeed staleness", () => {
 		expect(textOf(element)).not.toContain("frozen");
 	});
 });
+
+describe("CameraFeed frame size", () => {
+	it.each([Number.NaN, Number.POSITIVE_INFINITY, -5, 0])(
+		"falls back to the 640x360 default for width/height %s",
+		(bad) => {
+			const video = find(CameraFeed({ ...BOW, height: bad, width: bad }), byType("video"));
+
+			expect(video?.width).toBe(640);
+			expect(video?.height).toBe(360);
+		},
+	);
+
+	it("keeps a valid width and height", () => {
+		const video = find(CameraFeed({ ...BOW, height: 100, width: 200 }), byType("video"));
+
+		expect(video?.width).toBe(200);
+		expect(video?.height).toBe(100);
+	});
+});

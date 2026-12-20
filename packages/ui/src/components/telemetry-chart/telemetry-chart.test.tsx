@@ -673,3 +673,41 @@ describe("TelemetryChart staleness", () => {
 		expect(element.props.className).not.toContain("opacity-45");
 	});
 });
+
+describe("TelemetryChart duplicate timestamps and out-of-range fixed bounds", () => {
+	it("still flags a clear outage when over a quarter of the intervals are zero", () => {
+		const samples: ChartSample[] = [];
+		let t = 0;
+		for (let index = 0; index < 40; index += 1) {
+			samples.push({ t, value: index });
+			// Pairs share a timestamp, so half of all intervals are zero.
+			if (index % 2 === 1) t += 100;
+			if (index === 20) t += 30_000;
+		}
+
+		expect(labelOf({ samples })).toContain("1 dropout");
+	});
+
+	it("keeps a high above a low when a fixed min sits above all the data", () => {
+		const props = { min: 5, samples: steady([1, 2]) };
+		const labels = [
+			textOf(props, "telemetry-chart-axis-high"),
+			textOf(props, "telemetry-chart-axis-low"),
+		];
+		const [high, low] = labels.map(Number) as [number, number];
+
+		expect(high).toBeGreaterThan(low);
+		expect(low).toBe(5);
+	});
+
+	it("keeps a low below a high when a fixed max sits below all the data", () => {
+		const props = { max: 0, samples: steady([1, 2]) };
+		const [high, low] = [
+			textOf(props, "telemetry-chart-axis-high"),
+			textOf(props, "telemetry-chart-axis-low"),
+		].map(Number) as [number, number];
+
+		expect(high).toBeGreaterThan(low);
+		expect(high).toBe(0);
+	});
+});

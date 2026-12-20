@@ -50,6 +50,9 @@ import { cn } from "../../lib/utils.js";
 /** Ordered worst-first; the rank below is the sort key. */
 export type AlertSeverity = "critical" | "warning" | "info";
 
+/** Rows shown when the caller does not (or cannot) say. */
+const DEFAULT_MAX_VISIBLE = 12;
+
 const SEVERITY_RANK: Record<AlertSeverity, number> = {
 	critical: 0,
 	info: 2,
@@ -101,6 +104,11 @@ export interface AlertListProps extends Omit<React.ComponentProps<"div">, "child
 
 //#region Helpers
 
+/** `value` when it is a finite number, otherwise 0. */
+function finiteOrZero(value: number | undefined): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
 /** Rank worst-first, then unacknowledged, then active, then oldest. */
 function compareAlerts(left: ConsoleAlert, right: ConsoleAlert): number {
 	const bySeverity = SEVERITY_RANK[left.severity] - SEVERITY_RANK[right.severity];
@@ -118,7 +126,10 @@ function compareAlerts(left: ConsoleAlert, right: ConsoleAlert): number {
 
 	// Oldest first. Never `lastSeen`: it changes on every repeat and would make
 	// rows jump while the operator is reaching for acknowledge.
-	return (left.firstSeen ?? 0) - (right.firstSeen ?? 0);
+	// A non-finite stamp (a malformed timestamp parsed to NaN) would make this
+	// comparator return NaN, which sorts as "equal" and leaves the order
+	// dependent on input order. Treat it as 0 so the order stays total.
+	return finiteOrZero(left.firstSeen) - finiteOrZero(right.firstSeen);
 }
 
 /** Screen-reader summary: counts, not a recital of every row. */
@@ -155,14 +166,16 @@ function formatAlertLabel(alerts: readonly ConsoleAlert[]): string {
 function AlertList({
 	alerts,
 	onAcknowledge,
-	maxVisible = 12,
+	maxVisible = DEFAULT_MAX_VISIBLE,
 	label,
 	className,
 	...props
 }: Readonly<AlertListProps>) {
 	// Spread first: sorting the caller's array in place would mutate a prop.
 	const ranked = [...(alerts ?? [])].sort(compareAlerts);
-	const shown = ranked.slice(0, Math.max(0, maxVisible));
+	// NaN (an unmeasured container, say) must not hide every alert behind "+N more".
+	const budget = Number.isNaN(maxVisible) ? DEFAULT_MAX_VISIBLE : Math.max(0, maxVisible);
+	const shown = ranked.slice(0, budget);
 	const hidden = ranked.length - shown.length;
 
 	return (

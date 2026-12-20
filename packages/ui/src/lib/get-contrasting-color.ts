@@ -17,7 +17,7 @@
 
 /**
  * @fileoverview Picks a readable foreground color (`#000` or `#fff`) for any CSS
- * color by computing perceived luminance, so overlaid text stays legible against
+ * color by comparing WCAG contrast ratios, so overlaid text stays legible against
  * arbitrary backgrounds.
  *
  * @module @resq-systems/ui/lib/get-contrasting-color
@@ -33,9 +33,9 @@ const toChannel = (n: number): Channel =>
 	(n < 0 ? 0 : n > 255 ? 255 : Math.round(n)) as Channel;
 
 /**
- * Returns a highly contrasting color (`"#000000"` or `"#ffffff"`) for a given
- * input color string, useful for ensuring text or UI elements remain visible
- * against varying backgrounds.
+ * Returns whichever of `"#000000"` and `"#ffffff"` has the higher WCAG 2.x
+ * contrast ratio against the input color, useful for ensuring text or UI
+ * elements remain visible against varying backgrounds.
  *
  * Requires a DOM: it normalizes `col` through a detached `<canvas>` 2D context
  * (`document.createElement`), so it returns `undefined` in any non-browser
@@ -56,7 +56,7 @@ const toChannel = (n: number): Channel =>
  * getContrastingColor('#FFFFFF'); // → "#000000"
  * getContrastingColor('navy');    // → "#ffffff"
  * ```
- * @see https://www.w3.org/WAI/ER/WD-AERT/#color-contrast
+ * @see https://www.w3.org/TR/WCAG21/#dfn-contrast-ratio
  */
 export function getContrastingColor(col: string) {
 	if (typeof window === "undefined") {
@@ -67,8 +67,8 @@ export function getContrastingColor(col: string) {
 }
 
 /**
- * Determines if black or white text provides better contrast over a given RGB color,
- * based on relative luminance and YIQ formula.
+ * Determines if black or white text provides the higher WCAG contrast ratio over a
+ * given RGB color, by comparing relative luminance with the black/white crossover.
  *
  * @param {RGB} rgb - The color to evaluate as RGB object or null
  * @returns {boolean | undefined} True if black should be used, false if white; undefined if rgb is invalid
@@ -79,14 +79,25 @@ function getColor(rgb: Rgb | null): boolean | undefined {
 		return undefined;
 	}
 
-	// Relative luminance (perceptual, per W3C AERT), normalized to 0–1. A zero
-	// channel is a valid value: the previous `if (r && g && b)` guard treated it
-	// as "absent", so pure red/green/blue and black skipped the math and always
-	// returned white. Use black text when the background is light (luminance > 0.5).
-	const { r, g, b } = rgb;
-	const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-	return luminance > 0.5;
+	// WCAG 2.x relative luminance on linearised sRGB. A zero channel is a valid
+	// value, so it is never treated as "absent". Black wins exactly when its
+	// contrast ratio beats white's, i.e. above the crossover luminance.
+	const luminance =
+		0.2126 * linearize(rgb.r) + 0.7152 * linearize(rgb.g) + 0.0722 * linearize(rgb.b);
+	return luminance > BLACK_WHITE_CROSSOVER;
 }
+
+/** Decode one gamma-encoded 8-bit sRGB channel to linear light (0–1). */
+function linearize(channel: number): number {
+	const c = channel / 255;
+	return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+/**
+ * Relative luminance at which black and white text have equal WCAG contrast:
+ * `(L + 0.05) / 0.05 = 1.05 / (L + 0.05)`, so `L = sqrt(1.05 * 0.05) - 0.05`.
+ */
+const BLACK_WHITE_CROSSOVER = Math.sqrt(1.05 * 0.05) - 0.05;
 
 /**
  * Standardizes any valid CSS color string to its computed form (e.g. converts "red" to "#ff0000").

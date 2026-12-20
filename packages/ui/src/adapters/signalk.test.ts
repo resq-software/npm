@@ -49,6 +49,13 @@ describe("flattenDelta", () => {
 		expect(paths.get("a")).toBe(9);
 	});
 
+	it("skips null update entries from malformed wire frames", () => {
+		const delta = {
+			updates: [null, { values: [{ path: "a.b", value: 1 }] }],
+		} as unknown as Parameters<typeof flattenDelta>[0];
+		expect(flattenDelta(delta).get("a.b")).toBe(1);
+	});
+
 	it("tolerates an empty or malformed delta", () => {
 		expect(flattenDelta({}).size).toBe(0);
 		expect(flattenDelta({ updates: [] }).size).toBe(0);

@@ -657,3 +657,39 @@ describe("CommandButton availability", () => {
 		expect(render(<CommandButton {...RTL} />).disabled).toBe(false);
 	});
 });
+
+describe("CommandButton confirm toggled mid-hold", () => {
+	it("sends nothing when confirm drops off during a held key that is then released", () => {
+		const onClick = vi.fn();
+		const button = render(<CommandButton {...DISARM} onClick={onClick} />);
+
+		keyDown(button, "Enter");
+		advance(DEFAULT_HOLD_MS / 4);
+
+		// The parent derives `confirm` from armed state and flips it mid-hold.
+		const host = container;
+		if (host === null || root === null) throw new Error("not mounted");
+		const current = root;
+		React.act(() => current.render(<CommandButton {...RTL} onClick={onClick} />));
+
+		keyUp(button, "Enter");
+		advance(DEFAULT_HOLD_MS * 2);
+
+		expect(onClick).not.toHaveBeenCalled();
+	});
+
+	it("stops the dwell when confirm drops off while the key is still held", () => {
+		const onClick = vi.fn();
+		const button = render(<CommandButton {...DISARM} onClick={onClick} />);
+
+		keyDown(button, "Enter");
+		advance(DEFAULT_HOLD_MS / 4);
+
+		const current = root;
+		if (current === null) throw new Error("not mounted");
+		React.act(() => current.render(<CommandButton {...RTL} onClick={onClick} />));
+		advance(DEFAULT_HOLD_MS * 2);
+
+		expect(onClick).not.toHaveBeenCalled();
+	});
+});
