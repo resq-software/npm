@@ -418,17 +418,18 @@ export class Distance {
 	 *
 	 * @param point1 - First point.
 	 * @param point2 - Second point.
-	 * @param p - Order of the norm; must be a positive finite number (or
+	 * @param p - Order of the norm; must be a positive number (finite, or
 	 *   `Infinity`). Defaults to `2` (Euclidean).
 	 * @returns The Minkowski distance in coordinate units.
-	 * @throws {ValidationError} If a point is non-finite or `p <= 0`.
+	 * @throws {ValidationError} If a point is non-finite, or `p` is `NaN` or `p <= 0`.
 	 */
 	static minkowski(point1: Coordinates2D, point2: Coordinates2D, p: number = 2): number {
 		validateCoordinates2D(point1, "point1");
 		validateCoordinates2D(point2, "point2");
 
-		if (!Number.isFinite(p) || p <= 0) {
-			throw new ValidationError("Minkowski parameter p must be a positive finite number");
+		// `Infinity` is a valid order (Chebyshev); NaN and non-positive values are not.
+		if (Number.isNaN(p) || p <= 0) {
+			throw new ValidationError("Minkowski parameter p must be a positive number or Infinity");
 		}
 
 		if (p === Infinity) {

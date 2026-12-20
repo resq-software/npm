@@ -144,4 +144,45 @@ describe("fractionalIndexing", () => {
 			}
 		});
 	});
+
+	describe("smallest valid integer key (TLA-verified regression)", () => {
+		const smallestValid = `A${"0".repeat(25)}1`;
+
+		it("returns a canonical key below the smallest valid integer", () => {
+			// Arrange / Act
+			const [key] = generateNKeysBetween(null, smallestValid, 1);
+
+			// Assert
+			expect(key).toBeDefined();
+			expect(() => validateOrderKey(key as string)).not.toThrow();
+			expect((key as string) < smallestValid).toBe(true);
+		});
+
+		it.each([2, 3, 5])("generates %i ordered canonical keys below it without throwing", (n) => {
+			// Arrange / Act
+			const keys = generateNKeysBetween(null, smallestValid, n);
+
+			// Assert
+			expect(keys).toHaveLength(n);
+			for (const key of keys) {
+				expect(() => validateOrderKey(key)).not.toThrow();
+				expect(key < smallestValid).toBe(true);
+			}
+			for (let i = 1; i < keys.length; i++) {
+				expect((keys[i - 1] as string) < (keys[i] as string)).toBe(true);
+			}
+		});
+
+		it("allows the generated key to be used as a bound again", () => {
+			// Arrange
+			const [below] = generateNKeysBetween(null, smallestValid, 1);
+
+			// Act
+			const between = generateNKeysBetween(null, below as string, 1);
+
+			// Assert
+			expect(() => validateOrderKey(between[0] as string)).not.toThrow();
+			expect((between[0] as string) < (below as string)).toBe(true);
+		});
+	});
 });

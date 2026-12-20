@@ -160,8 +160,8 @@ export class RabinKarp {
 			return [];
 		}
 
-		const normalizedText = this.caseInsensitive ? text.toLowerCase() : text;
-		const normalizedPattern = this.caseInsensitive ? pattern.toLowerCase() : pattern;
+		const normalizedText = this.caseInsensitive ? this.fold(text) : text;
+		const normalizedPattern = this.caseInsensitive ? this.fold(pattern) : pattern;
 
 		const matches: PatternMatch[] = [];
 		const n = normalizedText.length;
@@ -237,7 +237,9 @@ export class RabinKarp {
 		}
 
 		// Filter out patterns longer than text
-		const validPatterns = patterns.filter((p) => p.length <= text.length);
+		// Duplicates are collapsed: each distinct pattern appears once in the
+		// result map, so a repeated input must not double-count its matches.
+		const validPatterns = [...new Set(patterns)].filter((p) => p.length <= text.length);
 
 		// Group patterns by length for optimization
 		const patternsByLength = new Map<number, string[]>();
@@ -284,8 +286,8 @@ export class RabinKarp {
 			};
 		}
 
-		const normalizedText = this.caseInsensitive ? text.toLowerCase() : text;
-		const normalizedPattern = this.caseInsensitive ? pattern.toLowerCase() : pattern;
+		const normalizedText = this.caseInsensitive ? this.fold(text) : text;
+		const normalizedPattern = this.caseInsensitive ? this.fold(pattern) : pattern;
 
 		const matches: PatternMatch[] = [];
 		const n = normalizedText.length;
@@ -367,7 +369,7 @@ export class RabinKarp {
 		}
 
 		const hashToPatterns = new Map<number, string[]>();
-		const normalizedText = this.caseInsensitive ? text.toLowerCase() : text;
+		const normalizedText = this.caseInsensitive ? this.fold(text) : text;
 
 		let h = 1;
 		for (let i = 0; i < patternLength - 1; i++) {
@@ -378,14 +380,14 @@ export class RabinKarp {
 
 		for (let i = 0; i <= normalizedText.length - patternLength; i++) {
 			const pattern = text.substring(i, i + patternLength);
-			const normalizedPattern = this.caseInsensitive ? pattern.toLowerCase() : pattern;
+			const normalizedPattern = this.caseInsensitive ? this.fold(pattern) : pattern;
 
 			// Check for patterns with same hash
 			const existingPatterns = hashToPatterns.get(currentHash) ?? [];
 
 			let found = false;
 			for (const existing of existingPatterns) {
-				const normalizedExisting = this.caseInsensitive ? existing.toLowerCase() : existing;
+				const normalizedExisting = this.caseInsensitive ? this.fold(existing) : existing;
 				if (normalizedExisting === normalizedPattern) {
 					occurrences.set(existing, (occurrences.get(existing) ?? 1) + 1);
 					found = true;
@@ -421,6 +423,24 @@ export class RabinKarp {
 	}
 
 	// Private rolling-hash helpers.
+
+	/**
+	 * Length-preserving lower-casing used for case-insensitive matching.
+	 *
+	 * `String.prototype.toLowerCase` can change the UTF-16 length of a string
+	 * (for example U+0130 becomes two code units), which would shift every
+	 * index computed on the folded text away from the original text. Folding
+	 * code point by code point and keeping any character whose lower-case form
+	 * has a different length guarantees `fold(s).length === s.length`.
+	 */
+	private fold(value: string): string {
+		let out = "";
+		for (const ch of value) {
+			const lower = ch.toLowerCase();
+			out += lower.length === ch.length ? lower : ch;
+		}
+		return out;
+	}
 
 	private calculateHash(str: string, length: number): number {
 		let hash = 0;
@@ -488,7 +508,7 @@ export class RabinKarp {
 		length: number,
 	): Map<string, PatternMatch[]> {
 		const results = new Map<string, PatternMatch[]>();
-		const normalizedText = this.caseInsensitive ? text.toLowerCase() : text;
+		const normalizedText = this.caseInsensitive ? this.fold(text) : text;
 
 		// Initialize results
 		for (const pattern of patterns) {
@@ -498,7 +518,7 @@ export class RabinKarp {
 		// Calculate pattern hashes
 		const patternHashes = new Map<number, string[]>();
 		for (const pattern of patterns) {
-			const normalizedPattern = this.caseInsensitive ? pattern.toLowerCase() : pattern;
+			const normalizedPattern = this.caseInsensitive ? this.fold(pattern) : pattern;
 			const hash = this.calculateHash(normalizedPattern, length);
 			const existing = patternHashes.get(hash) ?? [];
 			existing.push(pattern);
@@ -520,7 +540,7 @@ export class RabinKarp {
 
 			if (matchingPatterns) {
 				for (const pattern of matchingPatterns) {
-					const normalizedPattern = this.caseInsensitive ? pattern.toLowerCase() : pattern;
+					const normalizedPattern = this.caseInsensitive ? this.fold(pattern) : pattern;
 
 					if (this.verifyMatch(normalizedText, normalizedPattern, i)) {
 						const matches = results.get(pattern) ?? [];

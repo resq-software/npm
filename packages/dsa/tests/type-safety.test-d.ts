@@ -83,7 +83,7 @@ test("Graph<T, M> yields typed metadata reads instead of unknown", () => {
 	const typed = new Graph<string, Meta>();
 	// Reads are the concrete `M`, not `Record<string, unknown>`.
 	expectTypeOf(typed.getVertexMetadata("x")).toEqualTypeOf<Meta | undefined>();
-	expectTypeOf(typed.getNeighbors("x")[0]).toEqualTypeOf<Edge<string, Meta> | undefined>();
+	expectTypeOf(typed.getNeighbors("x").at(0)).toEqualTypeOf<Edge<string, Meta> | undefined>();
 
 	// The default parameter keeps the legacy loose metadata shape.
 	const loose = new Graph<string>();

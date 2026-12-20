@@ -176,14 +176,22 @@ export class Graph<T, M = Record<string, unknown>> {
 	}
 
 	/**
-	 * Returns the total number of edges in the graph.
+	 * Returns the total number of edges in the graph. In an undirected graph
+	 * each edge is stored twice, except a self-loop which is stored once; both
+	 * are counted as one edge, so the result is always an integer.
 	 */
 	get edgeCount(): number {
 		let count = 0;
+		let loops = 0;
 		for (const vertex of this.adjacencyList.values()) {
 			count += vertex.edges.length;
+			if (!this.directed) {
+				for (const edge of vertex.edges) {
+					if (edge.target === vertex.value) loops++;
+				}
+			}
 		}
-		return this.directed ? count : count / 2;
+		return this.directed ? count : (count - loops) / 2 + loops;
 	}
 
 	/**
@@ -252,7 +260,10 @@ export class Graph<T, M = Record<string, unknown>> {
 			const targetVertex = this.adjacencyList.get(target);
 			if (targetVertex) {
 				const existingEdge = targetVertex.edges.find((e) => e.target === source);
-				if (!existingEdge) {
+				if (existingEdge) {
+					existingEdge.weight = weight;
+					existingEdge.metadata = metadata;
+				} else {
 					targetVertex.edges.push({ target: source, weight, metadata });
 				}
 			}
@@ -652,6 +663,19 @@ export class Graph<T, M = Record<string, unknown>> {
 		const visited = new Set<T>();
 		const components: T[][] = [];
 
+		// On a directed graph, also follow in-edges so the result does not
+		// depend on vertex insertion order.
+		const incoming = new Map<T, T[]>();
+		if (this.directed) {
+			for (const [source, vertex] of this.adjacencyList) {
+				for (const edge of vertex.edges) {
+					const sources = incoming.get(edge.target);
+					if (sources) sources.push(source);
+					else incoming.set(edge.target, [source]);
+				}
+			}
+		}
+
 		for (const vertex of this.adjacencyList.keys()) {
 			if (!visited.has(vertex)) {
 				const component: T[] = [];
@@ -666,6 +690,9 @@ export class Graph<T, M = Record<string, unknown>> {
 
 					for (const edge of this.getNeighbors(current)) {
 						if (!visited.has(edge.target)) queue.push(edge.target);
+					}
+					for (const source of incoming.get(current) ?? []) {
+						if (!visited.has(source)) queue.push(source);
 					}
 				}
 
@@ -685,7 +712,9 @@ export class Graph<T, M = Record<string, unknown>> {
 
 	/**
 	 * Converts the graph to a dense adjacency-matrix representation. Absent
-	 * edges are `Infinity` and the diagonal is `0`.
+	 * edges are `Infinity` and the diagonal is always `0`; self-loop edges are
+	 * not reflected in the matrix (0 is the shortest-path convention for a
+	 * vertex reaching itself).
 	 *
 	 * @returns The vertex order and the corresponding weight matrix.
 	 */
@@ -713,7 +742,9 @@ export class Graph<T, M = Record<string, unknown>> {
 
 			for (const edge of data.edges) {
 				const targetIndex = indexMap.get(edge.target);
-				if (targetIndex !== undefined) {
+				// Self-loops are skipped so the diagonal stays 0 as documented
+				// (a vertex reaches itself at zero cost).
+				if (targetIndex !== undefined && targetIndex !== sourceIndex) {
 					const row = matrix[sourceIndex];
 					if (row) row[targetIndex] = edge.weight;
 				}

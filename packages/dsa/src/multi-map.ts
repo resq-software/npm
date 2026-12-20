@@ -75,7 +75,8 @@ export class MultiMap<K, V> {
 
 	/**
 	 * Remove every occurrence of `value` from `key`'s list, keeping the remaining
-	 * values. The key itself is dropped once its list becomes empty, so
+	 * values. Values are compared with SameValueZero (like {@link hasValue}), so
+	 * `NaN` can be removed. The key itself is dropped once its list becomes empty, so
 	 * {@link has} reports `false` afterwards (no lingering empty lists).
 	 */
 	public delete(key: K, value: V): void {
@@ -83,7 +84,9 @@ export class MultiMap<K, V> {
 		if (!values) {
 			return;
 		}
-		const remaining = values.filter((candidate) => candidate !== value);
+		const remaining = values.filter(
+			(candidate) => !(candidate === value || (Number.isNaN(candidate) && Number.isNaN(value))),
+		);
 		if (remaining.length) {
 			this.map.set(key, remaining);
 		} else {

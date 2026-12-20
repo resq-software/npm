@@ -187,3 +187,13 @@ describe("BloomFilter", () => {
 		});
 	});
 });
+
+describe("BloomFilter numeric validation (round 2)", () => {
+	it.each([Number.NaN, Number.POSITIVE_INFINITY])("rejects capacity %s", (capacity) => {
+		expect(() => new BloomFilter(capacity)).toThrow(RangeError);
+	});
+
+	it("rejects a NaN errorRate", () => {
+		expect(() => new BloomFilter(10, Number.NaN as Probability)).toThrow(RangeError);
+	});
+});

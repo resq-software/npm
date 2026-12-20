@@ -59,6 +59,13 @@ export class WeakCache<K extends object, V> {
 	 * again. Mutates the backing map as a side effect of caching a computed
 	 * value.
 	 *
+	 * Re-entrancy: if `cb` itself calls `get` for the *same* key (a recursive
+	 * memoizing loader) the inner call runs its own loader and stores its result;
+	 * when the outer `cb` returns, the already-stored value is kept and returned
+	 * instead of being overwritten, so the cache never changes value once set.
+	 * A loader that unconditionally re-enters on the same key recurses without
+	 * bound, so guard against that in the loader. If `cb` throws, nothing is cached.
+	 *
 	 * @template P - The concrete key subtype, preserved so `cb` receives `item`
 	 *   at its exact type rather than the widened `K`.
 	 * @param item - The object key to read (and cache under on a miss).
@@ -66,10 +73,15 @@ export class WeakCache<K extends object, V> {
 	 * @returns The cached value, or the value freshly computed by `cb`.
 	 */
 	get<P extends K>(item: P, cb: (item: P) => V): V {
-		if (!this.items.has(item)) {
-			this.items.set(item, cb(item));
-		}
+		if (this.items.has(item)) return this.items.get(item)!;
 
-		return this.items.get(item)!;
+		const computed = cb(item);
+
+		// `cb` may have re-entered `get` for the same key and stored a value; the
+		// first stored value wins so every caller observes one stable result.
+		if (this.items.has(item)) return this.items.get(item)!;
+
+		this.items.set(item, computed);
+		return computed;
 	}
 }

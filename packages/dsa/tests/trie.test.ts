@@ -159,6 +159,20 @@ describe("Trie", () => {
 			expect(results.length).toBe(3);
 		});
 
+		it("returns the top-ranked words when the limit is smaller than the match count", () => {
+			// Arrange: scores for prefix "a" are ab=1, ac=2, acd=1.
+			const ranked = new Trie<TestData>({ caseInsensitive: false });
+			ranked.insert("ab", { id: "1", name: "ab" });
+			ranked.insert("ac", { id: "2", name: "ac" });
+			ranked.insert("acd", { id: "3", name: "acd" });
+
+			// Act
+			const results = ranked.searchByPrefix("a", 1);
+
+			// Assert
+			expect(results.map((r) => r.word)).toEqual(["ac"]);
+		});
+
 		it("respects limit parameter", () => {
 			expect(trie.searchByPrefix("al", 2).length).toBe(2);
 		});
@@ -188,6 +202,30 @@ describe("Trie", () => {
 			trie.insert("foobar", { id: "2", name: "Foobar" });
 		});
 
+		it("deletes words containing astral characters and keeps scores consistent", () => {
+			const t = new Trie<number>();
+			t.insert("\u{1F600}", 1);
+			t.insert("\u{1F600}x", 2);
+			t.insert("a\u{1F600}b", 3);
+			t.insert("a\u{1F600}c", 4);
+
+			expect(t.delete("\u{1F600}")).toBe(true);
+			expect(t.has("\u{1F600}")).toBe(false);
+			expect(t.has("\u{1F600}x")).toBe(true);
+			expect(t.length).toBe(3);
+
+			expect(t.delete("\u{1F600}x")).toBe(true);
+			expect(t.startsWith("\u{1F600}")).toBe(false);
+			expect(t.length).toBe(2);
+
+			expect(t.delete("a\u{1F600}b")).toBe(true);
+			expect(t.has("a\u{1F600}b")).toBe(false);
+			expect(t.has("a\u{1F600}c")).toBe(true);
+			expect(t.searchByPrefix("a").map((r) => [r.word, r.score])).toEqual([["a\u{1F600}c", 1]]);
+			expect(t.delete("a\u{1F600}b")).toBe(false);
+			expect(t.length).toBe(1);
+		});
+
 		it("deletes a word", () => {
 			trie.delete("foo");
 			expect(trie.length).toBe(1);
@@ -200,6 +238,46 @@ describe("Trie", () => {
 
 		it("returns false for empty string", () => {
 			expect(trie.delete("")).toBe(false);
+		});
+
+		it("returns true when deleting a word that is a prefix of another word", () => {
+			// Arrange: "foo" and "foobar" are both present (see beforeEach).
+			// Act
+			const deleted = trie.delete("foo");
+
+			// Assert
+			expect(deleted).toBe(true);
+			expect(trie.has("foo")).toBe(false);
+			expect(trie.has("foobar")).toBe(true);
+		});
+
+		it("returns true when deleting a leaf word that leaves other words in the trie", () => {
+			expect(trie.delete("foobar")).toBe(true);
+			expect(trie.has("foo")).toBe(true);
+		});
+
+		it("does not corrupt prefix scores when deleting an absent word", () => {
+			// Arrange
+			const fresh = new Trie<TestData>({ caseInsensitive: false });
+			fresh.insert("a", { id: "1", name: "A" });
+
+			// Act: "ab" shares the existing "a" prefix path but was never inserted.
+			const deleted = fresh.delete("ab");
+
+			// Assert
+			expect(deleted).toBe(false);
+			expect(fresh.searchByPrefix("a").map((r) => r.score)).toEqual([1]);
+		});
+
+		it("does not corrupt prefix scores on repeated absent deletes", () => {
+			const fresh = new Trie<TestData>({ caseInsensitive: false });
+			fresh.insert("a", { id: "1", name: "A" });
+
+			fresh.delete("ab");
+			fresh.delete("ab");
+
+			expect(fresh.searchByPrefix("a")[0]?.score).toBe(1);
+			expect(fresh.length).toBe(1);
 		});
 	});
 
@@ -238,6 +316,14 @@ describe("Trie", () => {
 });
 
 describe("rabinKarp", () => {
+	it("finds matches when text or pattern contains characters below 'a'", () => {
+		// Arrange / Act / Assert
+		expect(rabinKarp("aAa", "Aa")).toEqual([1]);
+		expect(rabinKarp("Hello, World", "World")).toEqual([7]);
+		expect(rabinKarp("a b a b", " b")).toEqual([1, 5]);
+		expect(rabinKarp("x\u{FFFF}y\u{FFFF}", "\u{FFFF}")).toEqual([1, 3]);
+	});
+
 	it("finds single match", () => {
 		expect(rabinKarp("hello world", "world")).toEqual([6]);
 	});
@@ -252,5 +338,99 @@ describe("rabinKarp", () => {
 
 	it("handles pattern longer than text", () => {
 		expect(rabinKarp("hi", "hello")).toEqual([]);
+	});
+});
+
+describe("Trie duplicate inserts and null data (round 2)", () => {
+	it("does not inflate prefix scores when an existing word is re-inserted", () => {
+		// Arrange
+		const trie = new Trie<number>({ caseInsensitive: false });
+		trie.insert("a", 1);
+
+		// Act
+		trie.insert("a", 1);
+
+		// Assert
+		expect(trie.length).toBe(1);
+		expect(trie.searchByPrefix("a").map((r) => r.score)).toEqual([1]);
+	});
+
+	it("updates the stored data on re-insert and keeps frequencies symmetric with delete", () => {
+		// Arrange
+		const trie = new Trie<number>({ caseInsensitive: false });
+		trie.insert("ab", 1);
+		trie.insert("ac", 2);
+
+		// Act
+		trie.insert("ab", 10);
+		trie.insert("ab", 11);
+		trie.delete("ab");
+
+		// Assert
+		expect(trie.search("ab")).toBeNull();
+		expect(trie.searchByPrefix("a")).toEqual([{ word: "ac", data: 2, score: 1 }]);
+	});
+
+	it("lists words stored with null data in getAllWords and searchByPrefix", () => {
+		// Arrange
+		const trie = new Trie<number | null>({ caseInsensitive: false });
+		trie.insert("a", null);
+		trie.insert("ab", 2);
+
+		// Act
+		const all = trie.getAllWords().sort((x, y) => x.word.localeCompare(y.word));
+		const byPrefix = trie.searchByPrefix("a");
+
+		// Assert
+		expect(trie.length).toBe(2);
+		expect(trie.has("a")).toBe(true);
+		expect(all).toEqual([
+			{ word: "a", data: null },
+			{ word: "ab", data: 2 },
+		]);
+		expect(byPrefix.map((r) => r.word).sort()).toEqual(["a", "ab"]);
+	});
+});
+
+describe("Trie.searchByPrefix bounded top-N (round 2)", () => {
+	it("matches a full stable sort for every limit, including ties", () => {
+		// Arrange
+		const trie = new Trie<number>({ caseInsensitive: false });
+		const words = ["pa", "pb", "pc", "pca", "pcb", "pcc", "pd", "pda", "pe", "pf", "pfa", "pfb"];
+		words.forEach((w, i) => trie.insert(w, i));
+		const full = trie.searchByPrefix("p", 1000);
+
+		// Act / Assert
+		expect(full).toHaveLength(words.length);
+		for (let limit = 1; limit <= words.length + 2; limit++) {
+			expect(trie.searchByPrefix("p", limit)).toEqual(full.slice(0, limit));
+		}
+		const scores = full.map((r) => r.score);
+		expect(scores).toEqual([...scores].sort((a, b) => b - a));
+	});
+
+	it("agrees with a reference stable sort on a larger deterministic corpus", () => {
+		// Arrange: a seeded LCG keeps the corpus deterministic.
+		let state = 12345;
+		const next = (): number => {
+			state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+			return state;
+		};
+		const trie = new Trie<number>({ caseInsensitive: false });
+		for (let i = 0; i < 400; i++) {
+			const len = 1 + (next() % 6);
+			let word = "k";
+			for (let c = 0; c < len; c++) word += String.fromCharCode(97 + (next() % 4));
+			trie.insert(word, i);
+		}
+		const reference = trie.searchByPrefix("k", 10_000);
+
+		// Act / Assert
+		for (const limit of [1, 2, 3, 7, 25, 100, 399]) {
+			expect(trie.searchByPrefix("k", limit)).toEqual(reference.slice(0, limit));
+		}
+		expect(reference.map((r) => r.score)).toEqual(
+			[...reference.map((r) => r.score)].sort((a, b) => b - a),
+		);
 	});
 });

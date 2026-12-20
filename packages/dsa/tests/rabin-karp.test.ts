@@ -120,6 +120,18 @@ describe("RabinKarp", () => {
 	});
 
 	describe("searchMultiple", () => {
+		it("does not double-count matches when a pattern is passed twice", () => {
+			// Arrange
+			const matcher = new RabinKarp({ caseInsensitive: false });
+
+			// Act
+			const results = matcher.searchMultiple("a", ["a", "a"]);
+
+			// Assert
+			expect(results.size).toBe(1);
+			expect(results.get("a")).toHaveLength(1);
+		});
+
 		it("should search for multiple patterns", () => {
 			const matcher = new RabinKarp();
 			const text = "The quick brown fox jumps over the lazy dog";
@@ -148,6 +160,28 @@ describe("RabinKarp", () => {
 			const matcher = new RabinKarp();
 			const results = matcher.searchMultiple("Hi", ["Hello world", "Hi"]);
 			expect(results.get("Hi")?.length).toBe(1);
+		});
+	});
+
+	describe("case-insensitive folding", () => {
+		it("keeps indexes aligned with the original text for U+0130 in case-insensitive mode", () => {
+			// Arrange: U+0130 lower-cases to two UTF-16 units.
+			const matcher = new RabinKarp({ caseInsensitive: true });
+			const text = "\u0130a";
+
+			// Act
+			const matches = matcher.search(text, "a");
+
+			// Assert
+			expect(matches.map((m) => [m.index, m.match])).toEqual([[1, "a"]]);
+		});
+
+		it("counts repeated patterns in text containing U+0130", () => {
+			const matcher = new RabinKarp({ caseInsensitive: true });
+
+			const repeated = matcher.findRepeatedPatterns("\u0130\u0130", 1, 2);
+
+			expect([...repeated.values()]).toEqual([2]);
 		});
 	});
 

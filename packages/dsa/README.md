@@ -170,7 +170,11 @@ The `VertexId` brand (`VertexIdSchema`) and the generic decoders `validate`, `va
 - `BoundedHeap` keeps a sorted array — optimal when `limit` is small (k-NN style use).
 - `PriorityQueue` is a binary heap with O(log n) `enqueue`/`dequeue`.
 - `Graph.aStar` returns the number of expanded nodes for benchmarking heuristics.
-- `BloomFilter` sizing follows `m = -n · ln(p) / (ln 2)²`, `k = (m/n) · ln 2`.
+- `BloomFilter` sizing follows `m = -n · ln(p) / (ln 2)²`, `k = (m/n) · ln 2`. `capacity` must be a finite number `> 0` and `errorRate` in `(0, 1)`; `NaN` is rejected with a `RangeError`.
+- `CountMinSketch.increment` requires a finite integer count (`RangeError` otherwise) and counters are clamped to `[0, 2³² − 1]` instead of wrapping: increments saturate, so `estimate` never under-counts; negative counts are allowed but floor at `0` and weaken that guarantee.
+- `Trie.searchByPrefix(prefix, limit)` selects the top `limit` matches with a bounded heap: `O(S log limit)` time, `O(limit)` memory for a subtree of `S` nodes. Re-inserting a word replaces its data without changing `length` or scores, and words stored with `null` data are listed like any other.
+- `LRUCache.onEvict` may re-enter the cache (`get`/`set`/`delete`); `size` never exceeds `maxSize` once the outermost `set` returns. `WeakCache.get` keeps the first value stored when the loader re-enters for the same key.
+- `Graph.toAdjacencyMatrix` always has a `0` diagonal; self-loop edges are not reflected.
 
 ## Development
 
