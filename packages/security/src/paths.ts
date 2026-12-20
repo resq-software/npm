@@ -153,11 +153,28 @@ const MAX_FILENAME_LENGTH = 255;
 const MAX_PRESERVED_EXTENSION = 16;
 
 /**
+ * Strip every leading and trailing run of dots and Unicode whitespace.
+ *
+ * One scan from each end, so the result is a fixed point (no dot is exposed by a later
+ * trim, which made `NBSP + ".."` come back as `".."`) and the cost is linear (a
+ * `/[. ]+$/` regex restarts at every dot of a long run).
+ */
+function trimDotsAndSpace(value: string): string {
+	const strippable = (char: string | undefined): boolean =>
+		char === "." || (char !== undefined && char.trim() === "");
+	let start = 0;
+	let end = value.length;
+	while (start < end && strippable(value[start])) start += 1;
+	while (end > start && strippable(value[end - 1])) end -= 1;
+	return value.slice(start, end);
+}
+
+/**
  * Reduce an untrusted string to a single safe path segment.
  *
  * Strips directory separators, control characters, and Windows-reserved characters;
- * removes leading dots so the result cannot become `.`/`..` or a hidden file; trims
- * the trailing dots and spaces Windows silently drops (which is how `evil.php.`
+ * removes leading dots and whitespace so the result cannot become `.`/`..` or a hidden
+ * file; trims the trailing dots and whitespace Windows silently drops (which is how `evil.php.`
  * becomes `evil.php` after the fact); and refuses reserved device names.
  *
  * The output is a *segment*, never a path. Join it onto a base directory yourself and
@@ -178,19 +195,16 @@ const MAX_PRESERVED_EXTENSION = 16;
 export function sanitizeFilename(filename: string, fallback = "file"): string {
 	if (typeof filename !== "string" || filename.length === 0) return fallback;
 
-	let safe = filename
-		.normalize("NFC")
-		.replace(UNSAFE_FILENAME_CHARS, "")
-		.replace(/^\.+/, "")
-		.replace(/[. ]+$/, "")
-		.trim();
+	let safe = trimDotsAndSpace(filename.normalize("NFC").replace(UNSAFE_FILENAME_CHARS, ""));
 
 	if (safe.length === 0) return fallback;
 	if (RESERVED_WINDOWS_NAMES.test(safe)) return fallback;
 
 	if (safe.length > MAX_FILENAME_LENGTH) {
 		const extension = path.extname(safe).slice(0, MAX_PRESERVED_EXTENSION);
-		safe = safe.slice(0, MAX_FILENAME_LENGTH - extension.length) + extension;
+		// Cutting can expose a dot or space at the end (or in the extension), so trim again.
+		safe = trimDotsAndSpace(safe.slice(0, MAX_FILENAME_LENGTH - extension.length) + extension);
+		if (safe.length === 0 || RESERVED_WINDOWS_NAMES.test(safe)) return fallback;
 	}
 
 	return safe;

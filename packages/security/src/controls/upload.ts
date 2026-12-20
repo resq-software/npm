@@ -235,9 +235,14 @@ export function detectFileSignature(headBytes: Uint8Array): FileTypeName | null 
 	}
 
 	const head = headBytes.subarray(0, TEXT_SNIFF_LENGTH);
+	// Truncating at TEXT_SNIFF_LENGTH can split a multi-byte character. `stream: true`
+	// holds an incomplete trailing sequence back instead of treating it as invalid, so only
+	// genuinely malformed bytes fail the fatal decode. When the whole input was shorter
+	// than the window, nothing was truncated and a dangling sequence must still fail.
+	const truncated = headBytes.length > head.length;
 	let decoded: string;
 	try {
-		decoded = new TextDecoder("utf-8", { fatal: true }).decode(head);
+		decoded = new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: truncated });
 	} catch {
 		return null;
 	}

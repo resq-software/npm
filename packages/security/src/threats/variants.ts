@@ -160,16 +160,16 @@ export function tryPercentDecode(input: string): string | null {
 /**
  * Build the representations to scan.
  *
- * Always includes `raw`. Adds `nfc`, `percent_decoded`, and `html_decoded` only when
+ * Always includes `raw`. Adds `nfc`, `nfkc`, `percent_decoded`, and `html_decoded` only when
  * that transformation actually changes the string, so a plain ASCII value costs one
- * pass rather than four.
+ * pass rather than five.
  *
  * The original input is never mutated or replaced — callers keep the raw value for
  * storage and display, and the variants exist solely so a rule can observe what the
  * value would become at a decoding sink.
  *
  * @param input - Raw untrusted string.
- * @returns One to four distinct representations, `raw` first.
+ * @returns One to five distinct representations, `raw` first.
  *
  * @example
  * ```ts

@@ -81,8 +81,10 @@ const DEFAULT_LIMITS = {
  *
  * Without it, a payload nested 200 000 deep grows 200 000 entries of scanner state — the
  * same unbounded allocation this function exists to prevent, moved one layer down. Depth
- * is still counted past the cap; only per-container entry counts stop being tracked, and
- * a payload that deep has already exceeded `maxDepth` by a wide margin.
+ * is still counted past the cap. Containers beyond it share one overflow counter that
+ * follows the innermost open container, so a caller who raises `maxDepth` above the cap
+ * still gets a correctly-labelled entry count for the deepest container; entries of
+ * outer containers opened past the cap are not tracked once an inner one closes.
  */
 const MAX_COUNTER_STACK = 512;
 
@@ -143,6 +145,9 @@ export function checkJsonPayloadLimits(
 
 	/** Entry counts for the containers currently open, innermost last. */
 	const counters: { isArray: boolean; count: number }[] = [];
+	// Containers opened past MAX_COUNTER_STACK, and the counter of the innermost of them.
+	let overflowDepth = 0;
+	let overflow: { isArray: boolean; count: number } | undefined;
 	let inString = false;
 	let escaped = false;
 	let stringStart = 0;
@@ -175,15 +180,25 @@ export function checkJsonPayloadLimits(
 		if (char === "{" || char === "[") {
 			depth++;
 			if (depth > deepest) deepest = depth;
-			if (counters.length < MAX_COUNTER_STACK) {
+			if (counters.length < MAX_COUNTER_STACK && overflowDepth === 0) {
 				counters.push({ isArray: char === "[", count: 0 });
+			} else {
+				overflowDepth++;
+				overflow = { isArray: char === "[", count: 0 };
 			}
 			sawContent = false;
 			continue;
 		}
 
 		if (char === "}" || char === "]") {
-			const container = counters.pop();
+			let container: { isArray: boolean; count: number } | undefined;
+			if (overflowDepth > 0) {
+				container = overflow;
+				overflow = undefined;
+				overflowDepth--;
+			} else {
+				container = counters.pop();
+			}
 			if (container !== undefined) {
 				// A container holding any content has one more entry than it has commas.
 				const entries = sawContent || container.count > 0 ? container.count + 1 : 0;
@@ -199,7 +214,7 @@ export function checkJsonPayloadLimits(
 		}
 
 		if (char === ",") {
-			const container = counters[counters.length - 1];
+			const container = overflowDepth > 0 ? overflow : counters[counters.length - 1];
 			if (container !== undefined) container.count++;
 			sawContent = false;
 			continue;

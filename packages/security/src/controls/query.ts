@@ -130,6 +130,9 @@ const DEFAULT_LIMITS = {
 /** Word characters, for the field-token counter. */
 const WORD_CHARACTER = /[A-Za-z0-9_]/;
 
+/** GraphQL ignored tokens that can sit between an alias and its colon. */
+const IGNORED_TOKEN = /[\s,\uFEFF]/;
+
 /**
  * Measure a GraphQL-shaped query against structural limits.
  *
@@ -172,14 +175,27 @@ export function analyzeQueryComplexity(
 	let aliases = 0;
 	let fields = 0;
 	let inString = false;
+	let inBlockString = false;
 	let inComment = false;
 	let previousWasWord = false;
+	// The last significant token was a name. Unlike `previousWasWord` it survives ignored
+	// tokens (whitespace, commas), so `alias : field` counts the same as `alias: field`.
+	let afterName = false;
 
 	for (let i = 0; i < query.length; i++) {
 		const char = query[i] as string;
 
 		if (inComment) {
 			if (char === "\n") inComment = false;
+			continue;
+		}
+		if (inBlockString) {
+			// Inside a block string only `\"""` is an escape, and only `"""` ends it.
+			if (query.startsWith('\\"""', i)) i += 3;
+			else if (query.startsWith('"""', i)) {
+				inBlockString = false;
+				i += 2;
+			}
 			continue;
 		}
 		if (inString) {
@@ -189,8 +205,14 @@ export function analyzeQueryComplexity(
 		}
 
 		if (char === '"') {
-			inString = true;
+			if (query.startsWith('"""', i)) {
+				inBlockString = true;
+				i += 2;
+			} else {
+				inString = true;
+			}
 			previousWasWord = false;
+			afterName = false;
 			continue;
 		}
 		if (char === "#") {
@@ -202,25 +224,32 @@ export function analyzeQueryComplexity(
 			depth++;
 			if (depth > deepest) deepest = depth;
 			previousWasWord = false;
+			afterName = false;
 			continue;
 		}
 		if (char === "}") {
 			if (depth > 0) depth--;
 			previousWasWord = false;
+			afterName = false;
 			continue;
 		}
 		if (char === ":") {
-			if (previousWasWord) aliases++;
+			if (afterName) aliases++;
 			previousWasWord = false;
+			afterName = false;
 			continue;
 		}
 
 		if (WORD_CHARACTER.test(char)) {
 			if (!previousWasWord) fields++;
 			previousWasWord = true;
+			afterName = true;
 			continue;
 		}
 		previousWasWord = false;
+		// Whitespace and commas are ignored tokens in GraphQL; any other punctuation ends
+		// the name.
+		if (!IGNORED_TOKEN.test(char)) afterName = false;
 	}
 
 	const exceeded: string[] = [];

@@ -210,11 +210,22 @@ const IPV6_RANGES: readonly (readonly [readonly number[], number, AddressClassif
 	[[0, 0, 0, 0, 0, 0, 0, 1], 128, "loopback"],
 	[[0, 0, 0, 0, 0, 0, 0, 0], 128, "unspecified"],
 	[[0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96, "nat64"],
+	// Local-use NAT64 (RFC 8215): a local gateway maps the low 32 bits to any IPv4 address,
+	// internal ones included.
+	[[0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48, "nat64"],
 	[[0x100, 0, 0, 0, 0, 0, 0, 0], 64, "reserved"],
 	[[0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32, "documentation"],
 	// Teredo. Absent from the first draft of this table, which classified it public.
 	[[0x2001, 0, 0, 0, 0, 0, 0, 0], 32, "teredo"],
+	// IETF protocol assignments (2001::/23) other than Teredo: benchmarking (2001:2::/48),
+	// ORCHID and its successors (2001:10::/28, 2001:20::/28) and the unassigned remainder.
+	[[0x2001, 0x0002, 0, 0, 0, 0, 0, 0], 48, "benchmarking"],
+	[[0x2001, 0x0010, 0, 0, 0, 0, 0, 0], 28, "reserved"],
+	[[0x2001, 0x0020, 0, 0, 0, 0, 0, 0], 28, "reserved"],
 	[[0x2002, 0, 0, 0, 0, 0, 0, 0], 16, "six_to_four"],
+	// Documentation (RFC 9637) and SRv6 SIDs (RFC 9602): not globally reachable.
+	[[0x3fff, 0, 0, 0, 0, 0, 0, 0], 20, "documentation"],
+	[[0x5f00, 0, 0, 0, 0, 0, 0, 0], 16, "reserved"],
 	[[0xfc00, 0, 0, 0, 0, 0, 0, 0], 7, "unique_local"],
 	[[0xfe80, 0, 0, 0, 0, 0, 0, 0], 10, "link_local"],
 	[[0xff00, 0, 0, 0, 0, 0, 0, 0], 8, "multicast"],
