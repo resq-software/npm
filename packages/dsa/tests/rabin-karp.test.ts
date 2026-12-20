@@ -185,6 +185,30 @@ describe("RabinKarp", () => {
 		});
 	});
 
+	describe("Greek final sigma folding", () => {
+		it("matches an upper-case sigma pattern against a final-sigma text", () => {
+			const matcher = new RabinKarp({ caseInsensitive: true });
+
+			expect(matcher.search("\u03BF\u03C2", "\u039F\u03A3").map((m) => m.index)).toEqual([0]);
+		});
+
+		it("matches a final-sigma pattern against an upper-case sigma text", () => {
+			const matcher = new RabinKarp({ caseInsensitive: true });
+
+			expect(matcher.search("\u039F\u03A3", "\u03BF\u03C2").map((m) => m.index)).toEqual([0]);
+		});
+
+		it("applies the same folding in searchMultiple and findRepeatedPatterns", () => {
+			const matcher = new RabinKarp({ caseInsensitive: true });
+
+			const multi = matcher.searchMultiple("\u03BF\u03C2", ["\u039F\u03A3"]);
+			expect(multi.get("\u039F\u03A3")?.length).toBe(1);
+
+			const repeated = matcher.findRepeatedPatterns("\u03BF\u03C2 \u039F\u03A3", 2, 2);
+			expect([...repeated.values()]).toContain(2);
+		});
+	});
+
 	describe("searchWithStats", () => {
 		it("should return matches with statistics", () => {
 			const matcher = new RabinKarp();

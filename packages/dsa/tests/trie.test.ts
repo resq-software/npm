@@ -173,6 +173,17 @@ describe("Trie", () => {
 			expect(results.map((r) => r.word)).toEqual(["ac"]);
 		});
 
+		it("does not overflow the stack on a very deep matching chain", () => {
+			const deep = new Trie<number>({ caseInsensitive: false });
+			deep.insert("a", 1);
+			deep.insert(`a${"x".repeat(20_000)}`, 2);
+
+			const results = deep.searchByPrefix("a", 1);
+
+			expect(results.map((r) => r.word)).toEqual(["a"]);
+			expect(deep.getAllWords()).toHaveLength(2);
+		});
+
 		it("respects limit parameter", () => {
 			expect(trie.searchByPrefix("al", 2).length).toBe(2);
 		});

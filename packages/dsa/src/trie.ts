@@ -271,9 +271,11 @@ export class Trie<T> {
 	/**
 	 * Finds all words starting with the given prefix, ranked by frequency.
 	 *
-	 * Cost: `O(S log limit)` time and `O(limit)` extra memory, where `S` is the
-	 * number of nodes in the prefix's subtree; the top `limit` results are kept
-	 * in a bounded heap rather than sorting every match. Ties keep traversal
+	 * Cost: `O(S log limit)` time, where `S` is the number of nodes in the
+	 * prefix's subtree. The top `limit` results are kept in a bounded heap
+	 * (`O(limit)` result storage) rather than sorting every match; the
+	 * traversal itself is iterative, with an explicit stack bounded by the
+	 * subtree's branching (not by call-stack depth), so deep keys are safe. Ties keep traversal
 	 * order, identical to a stable full sort.
 	 *
 	 * @param prefix - The prefix to search for.
@@ -356,19 +358,29 @@ export class Trie<T> {
 		return current;
 	}
 
+	/**
+	 * Visits every stored word at or below `node` in depth-first, insertion
+	 * order. Iterative (explicit stack) so a very deep chain of nodes cannot
+	 * exhaust the native call stack.
+	 */
 	private collectWords(
 		node: TrieNode<T>,
 		currentWord: string,
 		visit: (word: string, data: T, score: number) => void,
 	): void {
-		// A word is marked by `isEndOfWord`, never by `data !== null`: `null` is a
-		// legal payload when `T` includes it, and `length`/`has` already count it.
-		if (node.isEndOfWord) {
-			visit(currentWord, node.data as T, node.frequency);
-		}
-
-		for (const [char, childNode] of node.children) {
-			this.collectWords(childNode, currentWord + char, visit);
+		const stack: Array<{ node: TrieNode<T>; word: string }> = [{ node, word: currentWord }];
+		for (let frame = stack.pop(); frame !== undefined; frame = stack.pop()) {
+			// A word is marked by `isEndOfWord`, never by `data !== null`: `null` is a
+			// legal payload when `T` includes it, and `length`/`has` already count it.
+			if (frame.node.isEndOfWord) {
+				visit(frame.word, frame.node.data as T, frame.node.frequency);
+			}
+			// Push children reversed so they pop in map (insertion) order.
+			const children = Array.from(frame.node.children);
+			for (let i = children.length - 1; i >= 0; i--) {
+				const [char, child] = children[i]!;
+				stack.push({ node: child, word: frame.word + char });
+			}
 		}
 	}
 

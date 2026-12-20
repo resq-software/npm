@@ -64,7 +64,9 @@ export class WeakCache<K extends object, V> {
 	 * when the outer `cb` returns, the already-stored value is kept and returned
 	 * instead of being overwritten, so the cache never changes value once set.
 	 * A loader that unconditionally re-enters on the same key recurses without
-	 * bound, so guard against that in the loader. If `cb` throws, nothing is cached.
+	 * bound, so guard against that in the loader. If `cb` throws, the failing call does not cache a result of its own, but
+	 * values already stored by completed inner (re-entrant) calls remain; there
+	 * is no rollback.
 	 *
 	 * @template P - The concrete key subtype, preserved so `cb` receives `item`
 	 *   at its exact type rather than the widened `K`.

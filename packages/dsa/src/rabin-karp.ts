@@ -432,12 +432,17 @@ export class RabinKarp {
 	 * index computed on the folded text away from the original text. Folding
 	 * code point by code point and keeping any character whose lower-case form
 	 * has a different length guarantees `fold(s).length === s.length`.
+	 *
+	 * Greek final sigma (U+03C2) is additionally folded to the medial sigma
+	 * (U+03C3), so `"ΟΣ"` (which lower-cases to `"οσ"`) matches `"ος"`. Both
+	 * are a single UTF-16 unit, so the length guarantee still holds.
 	 */
 	private fold(value: string): string {
 		let out = "";
 		for (const ch of value) {
 			const lower = ch.toLowerCase();
-			out += lower.length === ch.length ? lower : ch;
+			const folded = lower === "\u03C2" ? "\u03C3" : lower;
+			out += folded.length === ch.length ? folded : ch;
 		}
 		return out;
 	}

@@ -88,8 +88,10 @@ export class CountMinSketch {
 	 *
 	 * Counters live in unsigned 32-bit lanes and are clamped to
 	 * `[0, 2³² − 1]` rather than wrapping: an increment **saturates** at the
-	 * ceiling (so `estimate` never drops below the true count, it simply stops
-	 * growing) and a decrement **floors** at `0`.
+	 * ceiling (so `estimate` never wraps to a small value, it simply stops
+	 * growing) and a decrement **floors** at `0`. Once a counter has saturated,
+	 * the `estimate ≥ trueCount` guarantee no longer holds for keys whose true
+	 * count exceeds `2³² − 1`: the estimate is capped at that ceiling.
 	 *
 	 * @param key - The item being counted.
 	 * @param count - Increment amount; defaults to `1`. Must be a finite
@@ -113,7 +115,10 @@ export class CountMinSketch {
 
 	/**
 	 * @returns An over-estimate of the number of times `key` has been
-	 *   incremented. Never returns less than the true count.
+	 *   incremented, capped at `2³² − 1`. Never returns less than the true count
+	 *   while the true count is at most `2³² − 1` and only non-negative
+	 *   increments were used; above that ceiling (saturation) or after negative
+	 *   counts the guarantee does not hold.
 	 */
 	estimate(key: string): number {
 		let min = Infinity;
