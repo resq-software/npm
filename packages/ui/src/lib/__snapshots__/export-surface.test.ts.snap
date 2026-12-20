@@ -113,6 +113,8 @@ exports[`Export surface > barrel exports all expected public symbols 1`] = `
   "ContextMenuSubContent",
   "ContextMenuSubTrigger",
   "ContextMenuTrigger",
+  "CopyButton",
+  "DataTable",
   "DepthGauge",
   "Dialog",
   "DialogClose",

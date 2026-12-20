@@ -157,6 +157,16 @@
 			"import": "./lib/components/context-menu/index.js",
 			"default": "./lib/components/context-menu/index.js"
 		},
+		"./copy-button": {
+			"types": "./lib/components/copy-button/index.d.ts",
+			"import": "./lib/components/copy-button/index.js",
+			"default": "./lib/components/copy-button/index.js"
+		},
+		"./data-table": {
+			"types": "./lib/components/data-table/index.d.ts",
+			"import": "./lib/components/data-table/index.js",
+			"default": "./lib/components/data-table/index.js"
+		},
 		"./depth-gauge": {
 			"types": "./lib/components/depth-gauge/index.d.ts",
 			"import": "./lib/components/depth-gauge/index.js",
@@ -463,6 +473,7 @@
 		"@phosphor-icons/react": "^2.1.10",
 		"@resq-systems/nav": "^0.2.0",
 		"@resq-systems/types": "^0.2.0",
+		"@tanstack/react-table": "^8.21.3",
 		"class-variance-authority": "^0.7.1",
 		"clsx": "^2.1.1",
 		"cmdk": "^1.1.1",
