@@ -86,6 +86,10 @@ export interface IRateLimitStore {
 	 * Atomically increment the counter for `key` within a sliding window
 	 * of `windowMs` and decide whether to allow the request.
 	 *
+	 * The window is a sliding-window *counter* (an approximation), not a strict
+	 * sliding log: a burst straddling a window boundary can admit up to roughly
+	 * `2 * maxRequests` within one true `windowMs`.
+	 *
 	 * This is **not** a pure query: an allowed request is recorded (the
 	 * counter is advanced) as a side effect, so calling `check` twice
 	 * consumes two slots. Reads the wall clock to place the window.
@@ -130,7 +134,13 @@ export interface IRateLimitStore {
  * ```
  */
 export class RedisRateLimitStore implements IRateLimitStore {
-	private readonly limiters = new Map<string, Ratelimit>();
+	/** `check()` limiters, one per `(windowMs, maxRequests)` pair. */
+	private readonly limiters = new Map<string, CachedLimiter>();
+	/**
+	 * Limiter used only by `reset()` when no `check()` limiter exists yet. Kept
+	 * out of {@link limiters} so it never serves decisions.
+	 */
+	private resetFallback: CachedLimiter | undefined;
 	private readonly redis: Redis;
 
 	/**
@@ -141,18 +151,30 @@ export class RedisRateLimitStore implements IRateLimitStore {
 		this.redis = redisClient;
 	}
 
+	/**
+	 * Builds a limiter whose local "blocked" cache is a `Map` this store owns, so
+	 * `reset()` can drop the exact entry for a key (`@upstash/ratelimit` only
+	 * drops the entry for the identifier it was handed, which `reset()` escapes).
+	 */
+	private createLimiter(windowMs: number, maxRequests: number): CachedLimiter {
+		const blocked = new Map<string, number>();
+		const limiter = new Ratelimit({
+			redis: this.redis,
+			limiter: Ratelimit.slidingWindow(maxRequests, `${windowMs} ms`),
+			prefix: REDIS_KEY_PREFIX,
+			ephemeralCache: blocked,
+		});
+		return { limiter, blocked };
+	}
+
 	private getLimiter(windowMs: number, maxRequests: number): Ratelimit {
 		const key = `${windowMs}:${maxRequests}`;
-		let limiter = this.limiters.get(key);
-		if (!limiter) {
-			limiter = new Ratelimit({
-				redis: this.redis,
-				limiter: Ratelimit.slidingWindow(maxRequests, `${windowMs} ms`),
-				prefix: "@resq/ratelimit",
-			});
-			this.limiters.set(key, limiter);
+		let cached = this.limiters.get(key);
+		if (!cached) {
+			cached = this.createLimiter(windowMs, maxRequests);
+			this.limiters.set(key, cached);
 		}
-		return limiter;
+		return cached.limiter;
 	}
 
 	/**
@@ -187,16 +209,82 @@ export class RedisRateLimitStore implements IRateLimitStore {
 	/**
 	 * @inheritdoc
 	 *
-	 * **Currently a no-op.** `@upstash/ratelimit` distributes counters
-	 * across multiple sliding-window keys per limiter, and there is no
-	 * single delete that resets all of them. Provided for interface
-	 * conformance; future versions may scan the prefix and clear all
-	 * matching keys.
+	 * Clears `key`'s counters in Redis via `@upstash/ratelimit`'s
+	 * `resetUsedTokens`, on every cached limiter, and drops `key` from each
+	 * limiter's local "blocked" cache. When no limiter has been created yet
+	 * (e.g. a fresh process resetting a key that other nodes counted), a
+	 * dedicated fallback limiter sharing the same key prefix performs the Redis
+	 * deletion; it is never used for `check()`. All `(windowMs, maxRequests)`
+	 * configurations of `key` are cleared at once.
+	 *
+	 * `resetUsedTokens` deletes keys matching the Redis `SCAN MATCH` pattern
+	 * `<prefix>:<key>:*`. Glob metacharacters in `key` (`*`, `?`, `[`, `]`, `\`)
+	 * are escaped first, so a key such as `"login:*"` resets only itself and can
+	 * never act as a wildcard over other identifiers. Because the pattern ends in
+	 * `:*`, resetting `"a"` also clears identifiers that extend it with a colon
+	 * segment (`"a:b"`); avoid keys that are colon-prefixes of other keys if that
+	 * matters.
+	 *
+	 * Unlike {@link MemoryRateLimitStore.reset} this does network I/O and
+	 * **rejects** if Redis is unreachable (the local caches are still cleared).
+	 * `@upstash/ratelimit` issues the delete script without awaiting its
+	 * completion, so the deletion may land shortly after the returned `Promise`
+	 * resolves.
+	 *
+	 * @throws {Error} If the underlying Redis call fails.
 	 */
-	async reset(_key: string): Promise<void> {
-		// A single delete cannot clear the multiple sliding-window keys that
-		// @upstash/ratelimit maintains per limiter, so reset is intentionally a no-op.
+	async reset(key: string): Promise<void> {
+		let targets = [...this.limiters.values()];
+		if (targets.length === 0) {
+			this.resetFallback ??= this.createLimiter(1000, 1);
+			targets = [this.resetFallback];
+		}
+		const blockedKey = `${REDIS_KEY_PREFIX}:${key}`;
+		for (const { blocked } of targets) blocked.delete(blockedKey);
+		const pattern = escapeRedisGlob(key);
+		await Promise.all(targets.map(({ limiter }) => limiter.resetUsedTokens(pattern)));
 	}
+}
+
+/** Key prefix every {@link RedisRateLimitStore} limiter writes under. */
+const REDIS_KEY_PREFIX = "@resq/ratelimit";
+
+/** A cached `Ratelimit` plus the local "blocked" cache it was built with. */
+interface CachedLimiter {
+	readonly limiter: Ratelimit;
+	readonly blocked: Map<string, number>;
+}
+
+/**
+ * Escapes Redis glob metacharacters so `value` matches only itself inside a
+ * `SCAN MATCH` pattern.
+ *
+ * @param value - Raw text to embed in a glob pattern.
+ * @returns `value` with `\`, `*`, `?`, `[` and `]` backslash-escaped.
+ */
+function escapeRedisGlob(value: string): string {
+	return value.replace(/[\\*?[\]]/g, "\\$&");
+}
+
+/**
+ * Weighted request count of `counter` at time `now`, rolled forward to the
+ * window containing `now` and decayed by the same interpolation `check` uses.
+ * Pure: does not mutate `counter`.
+ */
+function decayedCount(
+	counter: { current: number; previous: number; windowStart: number; windowMs: number },
+	now: number,
+): number {
+	const { windowMs } = counter;
+	if (counter.windowStart + windowMs * 2 <= now) return 0;
+
+	const windowStart = Math.floor(now / windowMs) * windowMs;
+	let { current, previous } = counter;
+	if (counter.windowStart < windowStart) {
+		previous = counter.windowStart === windowStart - windowMs ? current : 0;
+		current = 0;
+	}
+	return previous * (1 - (now - windowStart) / windowMs) + current;
 }
 
 /**
@@ -206,6 +294,21 @@ export class RedisRateLimitStore implements IRateLimitStore {
  * deployment will under-count because each instance sees only its own
  * traffic. Use {@link RedisRateLimitStore} (or another distributed
  * backend) in production when more than one node serves traffic.
+ *
+ * **Approximate window.** The limit is a sliding-window *counter*: it weights the
+ * previous window's count by how much of it still overlaps the trailing
+ * `windowMs`, assuming that traffic was spread evenly. A burst at the end of one
+ * window followed by a burst at the start of the next can therefore admit up to
+ * roughly `2 * maxRequests` inside a single true `windowMs` span. Use a true
+ * sliding log (not provided here) when a strict per-span cap is required.
+ *
+ * **Eviction forgets counters.** At most `maxSize` keys (default 10000) are
+ * tracked; the least-recently-used key is evicted when the bound is exceeded and
+ * an evicted key starts a fresh window on its next check. Under key churn
+ * beyond `maxSize` (for example an attacker rotating many distinct keys) a
+ * limited key can therefore be admitted again early — the store fails open
+ * rather than growing without bound. Size `maxSize` above the number of
+ * concurrently active keys.
  *
  * Counters are reset *implicitly* once the window expires — the next
  * `check()` past `resetAt` starts a fresh window. There is no
@@ -219,6 +322,11 @@ export class MemoryRateLimitStore implements IRateLimitStore {
 		{ current: number; previous: number; windowStart: number; windowMs: number }
 	>;
 
+	/**
+	 * @param options - `maxSize` (default 10000) bounds the tracked keys; the
+	 *   least-recently-used key is evicted beyond it and restarts with a fresh
+	 *   window (fail-open under key churn above `maxSize`).
+	 */
 	constructor(options?: { maxSize?: number }) {
 		this.store = new LRUCache({ maxSize: options?.maxSize ?? 10000 });
 	}
@@ -231,7 +339,11 @@ export class MemoryRateLimitStore implements IRateLimitStore {
 	 * fail on, so it never rejects. The `async` signature exists only to
 	 * satisfy {@link IRateLimitStore}. Concurrent calls are safe within a
 	 * single JS event loop, but two processes each keep independent counters
-	 * (hence the single-process caveat on the class).
+	 * (hence the single-process caveat on the class). A key is tracked by one
+	 * counter: when it is checked under a different `windowMs` than before, its
+	 * current weighted request count is carried over into the new window (it is
+	 * never reset), so one key cannot exceed its limit by alternating window
+	 * lengths. Use distinct keys to keep configurations fully independent.
 	 */
 	async check(key: string, windowMs: number, maxRequests: number): Promise<RateLimitDecision> {
 		const now = Date.now();
@@ -240,7 +352,16 @@ export class MemoryRateLimitStore implements IRateLimitStore {
 
 		let counter = this.store.get(key);
 
-		if (!counter || counter.windowMs !== windowMs || counter.windowStart + windowMs * 2 <= now) {
+		if (counter && counter.windowMs !== windowMs) {
+			// The key is now checked under a different window length. Carry the
+			// requests it has already accumulated into the new window instead of
+			// discarding them, otherwise alternating `windowMs` values would
+			// reset the counter on every call and bypass the limit.
+			const carried = decayedCount(counter, now);
+			counter = carried > 0 ? { current: carried, previous: 0, windowStart, windowMs } : undefined;
+		}
+
+		if (!counter || counter.windowStart + windowMs * 2 <= now) {
 			counter = { current: 0, previous: 0, windowStart, windowMs };
 		} else if (counter.windowStart < windowStart) {
 			if (counter.windowStart === previousWindowStart) {

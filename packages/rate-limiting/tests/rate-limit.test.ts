@@ -15,12 +15,43 @@
  * limitations under the License.
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import type { Redis } from "@upstash/redis";
 import {
 	type IRateLimitStore,
 	MemoryRateLimitStore,
 	RATE_LIMIT_PRESETS,
+	RedisRateLimitStore,
 } from "../src/rate-limit.js";
+
+// A fake `@upstash/ratelimit` so RedisRateLimitStore can be exercised without Redis.
+const fakeLimiters = vi.hoisted(() => ({
+	instances: [] as Array<{
+		config: { prefix?: string; limiter: string; ephemeralCache?: Map<string, number> | false };
+		limit: Mock;
+		resetUsedTokens: Mock;
+	}>,
+}));
+
+vi.mock("@upstash/ratelimit", () => {
+	class FakeRatelimit {
+		static slidingWindow(tokens: number, window: string): string {
+			return `sliding:${tokens}:${window}`;
+		}
+		readonly limit = vi.fn(async () => ({ success: true, limit: 0, remaining: 0, reset: 0 }));
+		readonly resetUsedTokens = vi.fn(async () => undefined);
+		constructor(
+			readonly config: {
+				prefix?: string;
+				limiter: string;
+				ephemeralCache?: Map<string, number> | false;
+			},
+		) {
+			fakeLimiters.instances.push(this);
+		}
+	}
+	return { Ratelimit: FakeRatelimit };
+});
 
 // ------------------------------------------------------------------
 // MemoryRateLimitStore
@@ -202,5 +233,187 @@ describe("RATE_LIMIT_PRESETS", () => {
 
 	it("auth preset is more restrictive than api preset", () => {
 		expect(RATE_LIMIT_PRESETS.auth.maxRequests).toBeLessThan(RATE_LIMIT_PRESETS.api.maxRequests);
+	});
+});
+
+describe("MemoryRateLimitStore mixed window configurations", () => {
+	it("does not reset a key's counter when another windowMs is used for the same key", async () => {
+		// Arrange
+		vi.useFakeTimers();
+		vi.setSystemTime(10_000);
+		try {
+			const store = new MemoryRateLimitStore();
+
+			// Act: alternate windows for one key at a single instant, max 1
+			const results = [
+				await store.check("a", 2000, 1),
+				await store.check("a", 3000, 1),
+				await store.check("a", 3000, 1),
+				await store.check("a", 2000, 1),
+			];
+
+			// Assert: only the first request is admitted
+			expect(results.map((r) => r.allowed)).toEqual([true, false, false, false]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("lets the carried-over count decay once the old window has passed", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(10_000);
+		try {
+			const store = new MemoryRateLimitStore();
+			await store.check("a", 1000, 1);
+			expect((await store.check("a", 3000, 1)).allowed).toBe(false);
+
+			vi.setSystemTime(10_000 + 7000);
+
+			expect((await store.check("a", 3000, 1)).allowed).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps different keys independent across window changes", async () => {
+		const store = new MemoryRateLimitStore();
+		await store.check("a", 60_000, 1);
+
+		expect((await store.check("b", 120_000, 1)).allowed).toBe(true);
+	});
+});
+
+// ------------------------------------------------------------------
+// RedisRateLimitStore (fake limiter)
+// ------------------------------------------------------------------
+
+describe("RedisRateLimitStore", () => {
+	const redis = {} as Redis;
+
+	beforeEach(() => {
+		fakeLimiters.instances.length = 0;
+	});
+
+	it("maps a successful limit() result into an allowed decision", async () => {
+		const store = new RedisRateLimitStore(redis);
+		await store.check("k", 1000, 3); // creates the limiter
+		fakeLimiters.instances[0]?.limit.mockResolvedValueOnce({
+			success: true,
+			limit: 3,
+			remaining: 2,
+			reset: 5000,
+		});
+
+		const decision = await store.check("k", 1000, 3);
+
+		expect(decision).toEqual({ allowed: true, remaining: 2, limit: 3, resetAt: 5000 });
+	});
+
+	it("maps a denied limit() result to remaining 0 with the reset timestamp in ms", async () => {
+		const store = new RedisRateLimitStore(redis);
+		await store.check("k", 1000, 3);
+		fakeLimiters.instances[0]?.limit.mockResolvedValueOnce({
+			success: false,
+			limit: 3,
+			remaining: 7,
+			reset: 9000,
+		});
+
+		const decision = await store.check("k", 1000, 3);
+
+		expect(decision).toEqual({ allowed: false, remaining: 0, limit: 3, resetAt: 9000 });
+	});
+
+	it("propagates a limiter failure as a rejection instead of failing open", async () => {
+		const store = new RedisRateLimitStore(redis);
+		await store.check("k", 1000, 3);
+		fakeLimiters.instances[0]?.limit.mockRejectedValueOnce(new Error("redis down"));
+
+		await expect(store.check("k", 1000, 3)).rejects.toThrow("redis down");
+	});
+
+	it("reset clears the key's counters on every cached limiter", async () => {
+		const store = new RedisRateLimitStore(redis);
+		await store.check("user:1", 1000, 3);
+		await store.check("user:1", 60_000, 100);
+
+		await store.reset("user:1");
+
+		expect(fakeLimiters.instances).toHaveLength(2);
+		for (const limiter of fakeLimiters.instances) {
+			expect(limiter.resetUsedTokens).toHaveBeenCalledWith("user:1");
+		}
+	});
+
+	it("reset clears the key even before any check created a limiter", async () => {
+		const store = new RedisRateLimitStore(redis);
+
+		await store.reset("user:2");
+
+		const [limiter] = fakeLimiters.instances;
+		expect(limiter?.config.prefix).toBe("@resq/ratelimit");
+		expect(limiter?.resetUsedTokens).toHaveBeenCalledWith("user:2");
+	});
+
+	it("reset rejects when the backend fails", async () => {
+		const store = new RedisRateLimitStore(redis);
+		await store.check("k", 1000, 3);
+		fakeLimiters.instances[0]?.resetUsedTokens.mockRejectedValueOnce(new Error("redis down"));
+
+		await expect(store.reset("k")).rejects.toThrow("redis down");
+	});
+
+	// `resetUsedTokens` deletes keys via `SCAN MATCH <prefix>:<identifier>:*`, so an
+	// unescaped `*`, `?`, `[`, `]` or `\` in the key would act as a wildcard and wipe
+	// other identifiers' counters (e.g. a user named "*" resetting every login limit).
+	it.each([
+		["login:*", "login:\\*"],
+		["login:a?c", "login:a\\?c"],
+		["login:[ab]", "login:\\[ab\\]"],
+		["login:back\\slash", "login:back\\\\slash"],
+	])("reset passes %j to Redis as the literal pattern %j", async (key, expected) => {
+		// Arrange
+		const store = new RedisRateLimitStore(redis);
+		await store.check(key, 1000, 3);
+
+		// Act
+		await store.reset(key);
+
+		// Assert
+		expect(fakeLimiters.instances[0]?.resetUsedTokens).toHaveBeenCalledWith(expected);
+	});
+
+	it("reset drops the local blocked-cache entry for the raw key, including glob characters", async () => {
+		// Arrange: simulate the limiter having blocked "login:*" in this process.
+		const store = new RedisRateLimitStore(redis);
+		await store.check("login:*", 1000, 3);
+		const blocked = fakeLimiters.instances[0]?.config.ephemeralCache;
+		expect(blocked).toBeInstanceOf(Map);
+		if (!(blocked instanceof Map)) return;
+		blocked.set("@resq/ratelimit:login:*", Number.MAX_SAFE_INTEGER);
+		blocked.set("@resq/ratelimit:login:other", Number.MAX_SAFE_INTEGER);
+
+		// Act
+		await store.reset("login:*");
+
+		// Assert: only the reset key is unblocked locally.
+		expect(blocked.has("@resq/ratelimit:login:*")).toBe(false);
+		expect(blocked.has("@resq/ratelimit:login:other")).toBe(true);
+	});
+
+	it("reset with no cached limiter does not add its fallback limiter to the check cache", async () => {
+		// Arrange
+		const store = new RedisRateLimitStore(redis);
+		await store.reset("user:3");
+		await store.check("user:3", 60_000, 100);
+		const checkLimiter = fakeLimiters.instances.at(-1);
+
+		// Act
+		await store.reset("user:3");
+
+		// Assert: the second reset only touches the limiter that check() created.
+		expect(fakeLimiters.instances).toHaveLength(2);
+		expect(fakeLimiters.instances[0]?.resetUsedTokens).toHaveBeenCalledTimes(1);
+		expect(checkLimiter?.resetUsedTokens).toHaveBeenCalledTimes(1);
 	});
 });
