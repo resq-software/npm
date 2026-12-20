@@ -507,6 +507,19 @@ describe("isPlainObject", () => {
 		expect(isPlainObject(spoof("Widget"))).toBe(false);
 	});
 
+	test("rejects a custom prototype chain rooted in null", () => {
+		const mid: object = Object.assign(Object.create(null), { inherited: () => 1 });
+		expect(isPlainObject(Object.create(mid))).toBe(false);
+
+		class Rooted {
+			method(): number {
+				return 1;
+			}
+		}
+		Object.setPrototypeOf(Rooted.prototype, null);
+		expect(isPlainObject(new Rooted())).toBe(false);
+	});
+
 	test("rejects null, functions, and primitives", () => {
 		expect(isPlainObject(null)).toBe(false);
 		expect(isPlainObject(() => undefined)).toBe(false);
