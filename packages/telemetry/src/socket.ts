@@ -185,22 +185,26 @@ export class TelemetrySocket {
 		try {
 			this.#open(true);
 		} catch {
-			// Factory failed (e.g. transient): keep retrying on the schedule.
-			this.#timer.schedule();
+			// Factory failed (e.g. transient): keep retrying on the schedule,
+			// unless `close()` ran in the meantime.
+			if (!this.#closedByUser) this.#timer.schedule();
 		}
 	}
 
 	#open(reconnecting: boolean): void {
 		const previous = this.#state;
-		this.#setState(reconnecting ? "reconnecting" : "connecting");
+		const attempt = reconnecting ? "reconnecting" : "connecting";
+		this.#setState(attempt);
 		let ws: WebSocketLike;
 		try {
 			ws = this.#factory(this.#url);
 		} catch (error) {
 			// No socket exists, so nothing will ever move the state off
 			// "connecting". Restore it so `connect()` can be retried, then let the
-			// caller (or `#reconnect`, which reschedules) see the failure.
-			this.#setState(previous);
+			// caller (or `#reconnect`, which reschedules) see the failure. Restore
+			// only while this attempt still owns the state: a `close()` made by a
+			// subscriber or the factory in the meantime must not be overwritten.
+			if (this.#state === attempt) this.#setState(previous);
 			throw error;
 		}
 		this.#ws = ws;
@@ -222,7 +226,8 @@ export class TelemetrySocket {
 				return;
 			}
 			this.#setState("reconnecting");
-			this.#timer.schedule();
+			// A subscriber may have called `close()` from the state notification.
+			if (!this.#closedByUser) this.#timer.schedule();
 		};
 		// Errors are followed by a close on every real implementation, so the
 		// reconnect runs from onclose; swallow the error event itself.

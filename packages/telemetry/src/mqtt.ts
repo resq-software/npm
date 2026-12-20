@@ -276,8 +276,9 @@ export class MqttTelemetrySource {
 		} catch (error) {
 			// No client exists, so no event will ever move the state off
 			// "connecting". Restore it so `connect()` can be retried, and surface
-			// the failure to the caller.
-			this.#setState(previous);
+			// the failure to the caller. Restore only while this attempt still owns
+			// the state: an intervening `close()` must not be overwritten.
+			if (this.#state === "connecting") this.#setState(previous);
 			throw error;
 		}
 		this.#client = client;

@@ -524,3 +524,30 @@ describe("MqttTelemetrySource factory failure and shared subscriptions", () => {
 		expect(source.state).toBe("reconnecting");
 	});
 });
+
+describe("MqttTelemetrySource factory failure vs intervening close()", () => {
+	it("keeps the closed state when a subscriber closes during the failed attempt", () => {
+		// Arrange
+		const source = new MqttTelemetrySource({
+			connect: () => {
+				throw new Error("bad url");
+			},
+			url: "wss://broker.invalid/mqtt",
+		});
+		const states: string[] = [];
+		source.subscribe({
+			topic: "a/#",
+			onStateChange: (s) => {
+				states.push(s);
+				if (s === "connecting") source.close();
+			},
+		});
+
+		// Act
+		expect(() => source.connect()).toThrow("bad url");
+
+		// Assert
+		expect(source.state).toBe("closed");
+		expect(states).toEqual(["connecting", "closed"]);
+	});
+});

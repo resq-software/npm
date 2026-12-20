@@ -366,3 +366,67 @@ describe("TelemetrySocket", () => {
 		}
 	});
 });
+
+describe("TelemetrySocket factory failure vs intervening close()", () => {
+	it("keeps the closed state when a subscriber closes during the failed attempt", () => {
+		// Arrange
+		const socket = new TelemetrySocket({
+			connect: () => {
+				throw new Error("no WebSocket");
+			},
+			url: "wss://host/fleet/ws",
+		});
+		const states: string[] = [];
+		socket.subscribe({
+			onStateChange: (s) => {
+				states.push(s);
+				if (s === "connecting") socket.close();
+			},
+		});
+
+		// Act
+		expect(() => socket.connect()).toThrow("no WebSocket");
+
+		// Assert
+		expect(socket.state).toBe("closed");
+		expect(states).toEqual(["connecting", "closed"]);
+	});
+});
+
+describe("TelemetrySocket reconnect failure vs intervening close()", () => {
+	beforeEach(() => {
+		FakeWebSocket.instances = [];
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("does not reschedule after a close() issued during a failed reconnect", () => {
+		// Arrange
+		let calls = 0;
+		let failing = false;
+		const socket = new TelemetrySocket({
+			connect: (url) => {
+				calls++;
+				if (failing) {
+					socket.close();
+					throw new Error("transient");
+				}
+				return new FakeWebSocket(url);
+			},
+			url: "wss://host/fleet/ws",
+		});
+		socket.connect();
+		FakeWebSocket.instances[0].triggerOpen();
+		failing = true;
+		FakeWebSocket.instances[0].triggerClose();
+
+		// Act
+		vi.advanceTimersByTime(60_000);
+
+		// Assert
+		expect(socket.state).toBe("closed");
+		expect(calls).toBe(2);
+	});
+});
