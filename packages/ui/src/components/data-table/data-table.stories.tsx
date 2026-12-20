@@ -98,11 +98,17 @@ export const Empty: Story = {
 	args: { ...base, data: [], emptyState: "No events recorded yet." },
 };
 
+/*
+ * Hooks live in a component, not in `render`: tooling such as the axe audit
+ * calls `render(args)` as a plain function, outside a React render.
+ */
+function ControlledDensityTable(props: React.ComponentProps<typeof DataTable<LogEntry>>) {
+	const [density, setDensity] = React.useState<DataTableDensity>("compact");
+	return <DataTable<LogEntry> {...props} density={density} onDensityChange={setDensity} />;
+}
+
 /** Density held by the host, as an app would persist it. */
 export const ControlledDensity: Story = {
-	render: (args) => {
-		const [density, setDensity] = React.useState<DataTableDensity>("compact");
-		return <DataTable {...args} density={density} onDensityChange={setDensity} />;
-	},
+	render: (args) => <ControlledDensityTable {...args} />,
 	args: base,
 };
