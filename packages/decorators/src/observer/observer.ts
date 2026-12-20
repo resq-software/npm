@@ -26,12 +26,23 @@
 import { isFunction } from "../_utils.js";
 import type { ObserverCallback } from "./index.js";
 
+/** Notifier for one observed property: runs the callback or the default log. */
+type Notify = (newValue: unknown) => void;
+
+/**
+ * Observed properties per prototype, so {@link observed} can find the fields
+ * that define semantics turned into shadowing own data properties.
+ */
+const observedProperties = new WeakMap<object, Map<string | symbol, Notify>>();
+
 /**
  * Builds a property decorator that observes assignments to the decorated
  * property, invoking `cb` (or logging) on each new value.
  *
  * The single `value` closure is shared by the prototype, so every instance reads
- * and writes the same backing slot.
+ * and writes the same backing slot. The property is also recorded so the
+ * companion {@link observed} class decorator can re-install the observer on
+ * instances whose field initialiser shadowed the prototype accessor.
  *
  * @template T - The type of the property value.
  * @param cb - Callback to invoke on each assignment; when omitted, assignments
@@ -42,20 +53,125 @@ function factory<T>(cb?: ObserverCallback<T>): PropertyDecorator {
 	return (target: object, propertyKey: string | symbol) => {
 		let value: T;
 		const { name } = target.constructor;
+		const notify: Notify = (newValue) => {
+			if (cb) {
+				cb(newValue as T);
+			} else {
+				console.log(`setting property ${name}#${String(propertyKey)} = ${newValue}`);
+			}
+		};
 		Object.defineProperty(target, propertyKey, {
 			set(newValue: T) {
 				value = newValue;
-				if (cb) {
-					cb(newValue);
-				} else {
-					console.log(`setting property ${name}#${String(propertyKey)} = ${newValue}`);
-				}
+				notify(newValue);
 			},
 			get() {
 				return value;
 			},
 		});
+		const registered = observedProperties.get(target) ?? new Map<string | symbol, Notify>();
+		registered.set(propertyKey, notify);
+		observedProperties.set(target, registered);
 	};
+}
+
+/**
+ * Convert every observed own data property of `instance` into an own accessor
+ * with per-instance storage that notifies on assignment.
+ *
+ * Walks the instance's prototype chain for registered observed properties. A
+ * property that is not an own data property (assign semantics left it to the
+ * prototype accessor, or it is already an own accessor) is skipped, which makes
+ * the conversion idempotent.
+ *
+ * @param instance - The freshly constructed instance.
+ * @throws {TypeError} When an observed own property cannot be converted because it
+ * is non-configurable or non-writable, so observation would silently not work.
+ */
+function observeOwnProperties(instance: object): void {
+	for (
+		let proto = Object.getPrototypeOf(instance);
+		proto !== null;
+		proto = Object.getPrototypeOf(proto)
+	) {
+		const registered = observedProperties.get(proto);
+		if (!registered) continue;
+		for (const [propertyKey, notify] of registered) {
+			const descriptor = Object.getOwnPropertyDescriptor(instance, propertyKey);
+			if (!descriptor || !("value" in descriptor)) continue;
+			if (!descriptor.configurable || !descriptor.writable) {
+				throw new TypeError(
+					`@observed: cannot observe ${String(propertyKey)} because the own property is non-${
+						descriptor.configurable ? "writable" : "configurable"
+					}`,
+				);
+			}
+			let current: unknown = descriptor.value;
+			Object.defineProperty(instance, propertyKey, {
+				configurable: true,
+				enumerable: descriptor.enumerable,
+				get() {
+					return current;
+				},
+				set(newValue: unknown) {
+					current = newValue;
+					notify(newValue);
+				},
+			});
+		}
+	}
+}
+
+/**
+ * Companion class decorator that makes {@link observe} work when class fields use
+ * define semantics (`useDefineForClassFields`, or any ES2022+ target).
+ *
+ * Under define semantics an initialised (or even bare) field is created as an own
+ * data property on each instance, which shadows the accessor `@observe` installs
+ * on the prototype, so assignments are never reported. `@observed` wraps the
+ * class so that, right after construction, every `@observe`d own data property is
+ * replaced by an own accessor (same enumerability, per-instance storage) that
+ * reports each later assignment. It is a no-op for properties that assign
+ * semantics already routed through the prototype accessor, so it is safe under
+ * both settings.
+ *
+ * Differences and limits:
+ * - The field's initial value is stored, not reported: under define semantics an
+ *   initialiser is not an assignment, and a bare field is indistinguishable from
+ *   one initialised to `undefined`.
+ * - Apply it to every class that declares `@observe`d fields; a subclass's own
+ *   fields are defined after the base wrapper has run, so an observed subclass
+ *   needs its own `@observed`.
+ * - The returned subclass keeps the original `name`, prototype chain and static
+ *   members.
+ * - A property that is non-configurable or non-writable cannot be observed and
+ *   makes construction throw a `TypeError` rather than silently not observing.
+ *
+ * @template C - The decorated class constructor type.
+ * @param target - The class to wrap.
+ * @returns A subclass of `target` that installs the observers after construction.
+ * @example
+ * ```ts
+ * @observed
+ * class Counter {
+ *   @observe((v: number) => metrics.gauge("counter", v))
+ *   value: number = 0; // Works even with useDefineForClassFields.
+ * }
+ *
+ * const counter = new Counter();
+ * counter.value = 5; // Reports 5.
+ * ```
+ */
+export function observed<C extends new (...args: never[]) => object>(target: C): C {
+	const Base = target as unknown as new (...args: unknown[]) => object;
+	class Observed extends Base {
+		constructor(...args: unknown[]) {
+			super(...args);
+			observeOwnProperties(this);
+		}
+	}
+	Object.defineProperty(Observed, "name", { value: target.name, configurable: true });
+	return Observed as unknown as C;
 }
 
 /**
@@ -65,6 +181,14 @@ function factory<T>(cb?: ObserverCallback<T>): PropertyDecorator {
  * `Object.defineProperty`, and writes to `console.log` on every assignment. The
  * backing value is held in a single closure shared by the prototype, so all
  * instances read and write the same slot rather than getting per-instance storage.
+ *
+ * Works as-is under assign semantics for class fields (`useDefineForClassFields:
+ * false`, or a target below ES2022 with `experimentalDecorators`). Under define
+ * semantics an initialised field is created as an own data property on each
+ * instance, which shadows the prototype accessor, so the setter and callback never
+ * run — a legacy property decorator cannot prevent that, so also decorate the class
+ * with {@link observed}, which re-installs the observer on each instance after
+ * construction.
  *
  * @param target - The class prototype.
  * @param propertyKey - The property key.

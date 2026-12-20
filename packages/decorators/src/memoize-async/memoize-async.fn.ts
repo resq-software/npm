@@ -23,7 +23,7 @@
  * @module @resq-systems/decorators/memoize-async/memoize-async.fn
  */
 
-import { isFunction, isNumber, TaskExec } from "../_utils.js";
+import { defaultMemoKey, isFunction, isNumber, TaskExec } from "../_utils.js";
 import type { AsyncMethod } from "../types.js";
 import type { KeyResolver } from "../memoize/memoize.types.js";
 import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
@@ -45,7 +45,9 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  *   (the cache lookup gates on `!= null`), so such results are recomputed rather
  *   than served from cache.
  * - `TaskExec` schedules a timer to evict each entry after `expirationTimeMs`
- *   (a clock/timer effect); the TTL runs from insertion.
+ *   (a clock/timer effect); the TTL runs from insertion. A write supersedes any
+ *   earlier pending eviction for the same key, so a stale timer never removes a
+ *   newer entry early.
  * - Cancellation is not supported (no `AbortSignal`); failure is always a
  *   rejected promise, never a resolved error-shaped value.
  *
@@ -109,6 +111,10 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 	};
 	const runner = new TaskExec();
 	const promCache = new Map<string, Promise<D>>();
+	// Latest write token per key: an eviction timer only deletes the entry it was
+	// scheduled for, never a newer one written after it (e.g. a real value that
+	// replaced an earlier null result whose timer has not fired yet).
+	const writeTokens = new Map<string, symbol>();
 	let resolvedConfig = {
 		...defaultConfig,
 	} as AsyncMemoizeConfig<T, D>;
@@ -135,7 +141,7 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 			keyResolver = isFunction(named) ? (named.bind(this) as KeyResolver) : undefined;
 		}
 
-		const key = keyResolver ? keyResolver(...args) : JSON.stringify(args);
+		const key = keyResolver ? keyResolver(...args) : defaultMemoKey(args);
 
 		if (promCache.has(key)) {
 			return promCache.get(key) as Promise<D>;
@@ -158,7 +164,11 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 			await resolvedConfig.cache?.set(key, data);
 
 			if (resolvedConfig.expirationTimeMs !== undefined) {
+				const token = Symbol(key);
+				writeTokens.set(key, token);
 				runner.exec(() => {
+					if (writeTokens.get(key) !== token) return;
+					writeTokens.delete(key);
 					resolvedConfig.cache?.delete(key);
 				}, resolvedConfig.expirationTimeMs);
 			}

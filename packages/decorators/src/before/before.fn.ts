@@ -23,7 +23,7 @@
  * @module @resq-systems/decorators/before/before.fn
  */
 
-import { isFunction } from "../_utils.js";
+import { isFunction, runDetached } from "../_utils.js";
 import type { Method } from "../types.js";
 import type { BeforeConfig } from "./before.types.js";
 
@@ -97,7 +97,7 @@ export function beforeFn<T = unknown, D = unknown, A extends unknown[] = unknown
 			return originalMethod.apply(this, args);
 		}
 
-		beforeFunc();
+		runDetached(beforeFunc);
 		return originalMethod.apply(this, args);
 	};
 }

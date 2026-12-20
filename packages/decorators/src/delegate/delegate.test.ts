@@ -70,7 +70,7 @@ describe("delegate", () => {
 					await new Promise((r) => setTimeout(r, 50));
 					return obj.id;
 				},
-				(obj: { id: number }) => String(obj.id),
+				(obj: { id: number; ts: number }) => String(obj.id),
 			);
 
 			const [a, b] = await Promise.all([fn({ id: 1, ts: 100 }), fn({ id: 1, ts: 200 })]);

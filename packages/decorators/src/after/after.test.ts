@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { afterFn } from "./after.fn.js";
 
 describe("after", () => {
@@ -54,5 +54,87 @@ describe("after", () => {
 			// The hook must receive the resolved value, not an unsettled promise.
 			expect(seen).toBe(12);
 		});
+	});
+});
+
+/** The slice of Node's `process` event API used below (this package ships no Node typings). */
+interface NodeProcessEvents {
+	listeners(event: "unhandledRejection"): Array<(reason: unknown) => void>;
+	removeAllListeners(event: "unhandledRejection"): void;
+	on(event: "unhandledRejection", listener: (reason: unknown) => void): void;
+	removeListener(event: "unhandledRejection", listener: (reason: unknown) => void): void;
+}
+
+/**
+ * Run `fn`, capturing any `unhandledRejection` reasons raised while it (and the
+ * microtask queue) settles. Vitest's own listener is detached for the duration so
+ * the deliberate rejection does not fail the run.
+ */
+async function captureUnhandledRejections(fn: () => Promise<void>): Promise<unknown[]> {
+	const seen: unknown[] = [];
+	const { process } = globalThis as unknown as { process: NodeProcessEvents };
+	const saved = process.listeners("unhandledRejection");
+	process.removeAllListeners("unhandledRejection");
+	const listener = (reason: unknown): void => {
+		seen.push(reason);
+	};
+	process.on("unhandledRejection", listener);
+	try {
+		await fn();
+		// unhandledRejection is dispatched after the microtask queue drains.
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+	} finally {
+		process.removeListener("unhandledRejection", listener);
+		for (const l of saved) process.on("unhandledRejection", l);
+	}
+	return seen;
+}
+
+describe("afterFn fire-and-forget hook failures", () => {
+	test.each([
+		[
+			"a synchronous throw",
+			(boom: Error) => () => {
+				throw boom;
+			},
+		],
+		["an async rejection", (boom: Error) => () => Promise.reject(boom)],
+	])(
+		"with wait:false, %s from the hook keeps the method result and is reported to console.error, not left unhandled",
+		async (_label, makeHook) => {
+			// Arrange
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+			const boom = new Error("hook boom");
+			const fn = afterFn((x: number) => x * 2, { func: makeHook(boom) });
+
+			// Act
+			let result: number | undefined;
+			const unhandled = await captureUnhandledRejections(async () => {
+				result = await fn(4);
+			});
+
+			// Assert
+			try {
+				expect(result).toBe(8);
+				expect(unhandled).toEqual([]);
+				expect(consoleError).toHaveBeenCalledWith(
+					"[decorators] fire-and-forget hook failed; the decorated call was unaffected",
+					boom,
+				);
+			} finally {
+				consoleError.mockRestore();
+			}
+		},
+	);
+
+	test("a throwing hook with wait:true rejects the call", async () => {
+		const fn = afterFn((x: number) => x, {
+			func: () => {
+				throw new Error("after boom");
+			},
+			wait: true,
+		});
+
+		await expect(fn(1)).rejects.toThrow("after boom");
 	});
 });

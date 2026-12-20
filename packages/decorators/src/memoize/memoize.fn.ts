@@ -23,7 +23,7 @@
  * @module @resq-systems/decorators/memoize/memoize.fn
  */
 
-import { isFunction, TaskExec } from "../_utils.js";
+import { defaultMemoKey, isFunction, TaskExec } from "../_utils.js";
 import type { Method } from "../types.js";
 import type { KeyResolver, MemoizeConfig } from "./memoize.types.js";
 
@@ -41,7 +41,9 @@ import type { KeyResolver, MemoizeConfig } from "./memoize.types.js";
  * cache's `has`, not by inspecting the value — so falsy results are cached
  * correctly. When `expirationTimeMs` is set, each written entry schedules a timer
  * that deletes it after the delay (a clock/timer effect); the entry is not
- * refreshed on read, so the TTL runs from insertion.
+ * refreshed on read, so the TTL runs from insertion. A timer only evicts the write
+ * it was scheduled for, so a stale timer never removes a newer entry for the same
+ * key. A throwing `cache.delete` does not stop other due entries from expiring.
  *
  * @template T - The class type a `keyof T` key resolver resolves against.
  * @template D - The return type of the original method.
@@ -51,8 +53,8 @@ import type { KeyResolver, MemoizeConfig } from "./memoize.types.js";
  * cache indefinitely.
  * @returns The memoized method, sharing one cache across all its invocations.
  * @throws {TypeError} When no `keyResolver` is configured and the arguments
- * contain a circular reference — the default key is `JSON.stringify(args)`, which
- * throws on circular input.
+ * contain a circular reference — the default key is a type-aware
+ * `JSON.stringify` of the arguments, which throws on circular input.
  * @example
  * ```ts
  * class ExpensiveOperations {
@@ -103,6 +105,10 @@ export function memoizeFn<T = unknown, D = unknown, A extends unknown[] = unknow
 	};
 
 	const runner = new TaskExec();
+	// Latest write token per key: an expiry timer only deletes the entry it was
+	// scheduled for, never a newer one written after it (e.g. when the key was
+	// removed from a shared cache and recomputed before the old timer fired).
+	const writeTokens = new Map<string, symbol>();
 	let resolvedConfig = {
 		...defaultConfig,
 	} as MemoizeConfig<T, D>;
@@ -129,7 +135,7 @@ export function memoizeFn<T = unknown, D = unknown, A extends unknown[] = unknow
 			keyResolver = isFunction(named) ? (named.bind(this) as KeyResolver) : undefined;
 		}
 
-		const key = keyResolver ? keyResolver(...args) : JSON.stringify(args);
+		const key = keyResolver ? keyResolver(...args) : defaultMemoKey(args);
 
 		const cache = resolvedConfig.cache;
 		if (cache?.has(key)) {
@@ -143,7 +149,11 @@ export function memoizeFn<T = unknown, D = unknown, A extends unknown[] = unknow
 
 		if (cache) {
 			if (resolvedConfig.expirationTimeMs !== undefined) {
+				const token = Symbol(key);
+				writeTokens.set(key, token);
 				runner.exec(() => {
+					if (writeTokens.get(key) !== token) return;
+					writeTokens.delete(key);
 					cache.delete(key);
 				}, resolvedConfig.expirationTimeMs);
 			}

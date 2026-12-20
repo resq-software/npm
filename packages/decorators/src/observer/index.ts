@@ -24,5 +24,5 @@
  * @module @resq-systems/decorators/observer
  */
 
-export { observe } from "./observer.js";
+export { observe, observed } from "./observer.js";
 export type { ObserverCallback } from "./observer.types.js";
