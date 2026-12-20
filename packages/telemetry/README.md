@@ -80,8 +80,15 @@ connection.
 
 ## API
 
-- `new TelemetrySocket({ url, connect?, backoff? })` — `connect()`, `close()`,
-  `send(msg): boolean`, `subscribe(sub): () => void`, `state`, `connected`.
+- `new TelemetrySocket({ url, connect?, backoff?, onError? })` — `connect()`,
+  `close()`, `send(msg): boolean`, `subscribe(sub): () => void`, `state`,
+  `connected`. Subscribing the same object twice holds it until both disposers
+  have run. A subscriber that throws never affects other subscribers or the
+  socket; the error goes to `onError`, or to `console.error` by default (never
+  rethrown, so it cannot crash the process).
+- `new MqttTelemetrySource({ url, connect, topics?, onError? })` — same
+  subscriber isolation and `onError`; a static topic equal to a consumer filter is
+  subscribed once per connection and is never unsubscribed by that consumer.
 - `createBackoff(opts)` / `createReconnectTimer(task, backoff?)` — the reusable
   exponential-backoff schedule + single-timer reconnect helper.
 - `./react`: `TelemetryProvider`, `useTelemetry()`, `useTelemetryChannel(sub)`.

@@ -45,6 +45,7 @@
  * @module @resq-systems/telemetry/mqtt
  */
 
+import { createNotifier, type SubscriberErrorHandler } from "./notify.js";
 import { topicMatches } from "./topic-filter.js";
 import type { ConnectionState } from "./types.js";
 
@@ -98,6 +99,14 @@ export interface MqttTelemetrySourceOptions {
 	connect: MqttClientFactory;
 	/** Topic filters subscribed on every connect, regardless of subscribers. */
 	topics?: readonly string[];
+	/**
+	 * Receives errors thrown by subscriber callbacks. A throwing subscriber is
+	 * always isolated (every other subscriber still gets the event and the
+	 * source's own state is unaffected); this only decides where the error goes.
+	 * Defaults to `console.error` (never rethrown, so one broken subscriber cannot
+	 * crash the process); an `onError` that throws is reported there too.
+	 */
+	onError?: SubscriberErrorHandler;
 }
 
 //#endregion
@@ -143,8 +152,11 @@ function decodePayload(payload: MqttPayload): string {
 export class MqttTelemetrySource {
 	readonly #url: string;
 	readonly #factory: MqttClientFactory;
-	readonly #staticTopics: readonly string[];
+	readonly #staticTopics: ReadonlySet<string>;
+	readonly #notify: <T>(subscriber: T, deliver: (subscriber: T) => void) => void;
 	readonly #subscribers = new Set<MqttSubscription>();
+	/** Live `subscribe()` calls per subscription object (an object may be subscribed repeatedly). */
+	readonly #registrations = new Map<MqttSubscription, number>();
 	/** Subscriber topic filters, reference-counted so unsubscribe is safe. */
 	readonly #filters = new Map<string, number>();
 	#client: MqttClientLike | null = null;
@@ -154,7 +166,8 @@ export class MqttTelemetrySource {
 	constructor(options: Readonly<MqttTelemetrySourceOptions>) {
 		this.#url = options.url;
 		this.#factory = options.connect;
-		this.#staticTopics = options.topics ?? [];
+		this.#staticTopics = new Set(options.topics ?? []);
+		this.#notify = createNotifier(options.onError);
 	}
 
 	/** Current connection state. */
@@ -167,7 +180,12 @@ export class MqttTelemetrySource {
 		return this.#state === "open";
 	}
 
-	/** Open the connection (idempotent while already connecting/open). */
+	/**
+	 * Open the connection (idempotent while already connecting/open).
+	 *
+	 * If the client factory throws, the error propagates and the state is
+	 * restored to what it was before the attempt, so `connect()` can be retried.
+	 */
 	connect(): this {
 		this.#closedByUser = false;
 		if (this.#state === "idle" || this.#state === "closed") {
@@ -195,24 +213,45 @@ export class MqttTelemetrySource {
 
 	/** Attach a consumer. Returns an unsubscribe function. */
 	subscribe(subscription: MqttSubscription): () => void {
+		// The same object may be subscribed more than once (e.g. a shared
+		// module-level subscription used by two components). Both the delivery
+		// set and the per-filter broker refcount must see one reference per
+		// call, so the object stays registered until its *last* disposer runs.
 		this.#subscribers.add(subscription);
+		this.#registrations.set(subscription, (this.#registrations.get(subscription) ?? 0) + 1);
 
 		const filter = subscription.topic;
 		if (filter !== undefined) {
 			const count = this.#filters.get(filter) ?? 0;
 			this.#filters.set(filter, count + 1);
-			// Only the first subscriber for a filter needs a broker subscription.
-			if (count === 0 && this.#client !== null && this.#state === "open") {
+			// Only the first subscriber for a filter needs a broker subscription,
+			// and a static topic is already subscribed on every connect.
+			if (
+				count === 0 &&
+				!this.#staticTopics.has(filter) &&
+				this.#client !== null &&
+				this.#state === "open"
+			) {
 				this.#client.subscribe(filter);
 			}
 		}
 
 		// Open-replay, matching TelemetrySocket: a late subscriber on an already
 		// open connection still gets its onOpen.
-		if (this.#state === "open") subscription.onOpen?.();
+		if (this.#state === "open") this.#notify(subscription, (s) => s.onOpen?.());
 
+		let disposed = false;
 		return () => {
-			if (!this.#subscribers.delete(subscription)) return;
+			if (disposed) return;
+			disposed = true;
+
+			const registrations = (this.#registrations.get(subscription) ?? 1) - 1;
+			if (registrations > 0) {
+				this.#registrations.set(subscription, registrations);
+			} else {
+				this.#registrations.delete(subscription);
+				this.#subscribers.delete(subscription);
+			}
 			if (filter === undefined) return;
 
 			const remaining = (this.#filters.get(filter) ?? 1) - 1;
@@ -221,15 +260,26 @@ export class MqttTelemetrySource {
 				return;
 			}
 			this.#filters.delete(filter);
-			if (this.#client !== null && this.#state === "open") {
+			// A static topic outlives the consumer that happened to share its filter.
+			if (this.#client !== null && this.#state === "open" && !this.#staticTopics.has(filter)) {
 				this.#client.unsubscribe(filter);
 			}
 		};
 	}
 
 	#open(): void {
+		const previous = this.#state;
 		this.#setState("connecting");
-		const client = this.#factory(this.#url);
+		let client: MqttClientLike;
+		try {
+			client = this.#factory(this.#url);
+		} catch (error) {
+			// No client exists, so no event will ever move the state off
+			// "connecting". Restore it so `connect()` can be retried, and surface
+			// the failure to the caller.
+			this.#setState(previous);
+			throw error;
+		}
 		this.#client = client;
 
 		// Every handler is scoped to the client that registered it. `close()` drops
@@ -242,7 +292,7 @@ export class MqttTelemetrySource {
 			if (!isCurrent()) return;
 			this.#setState("open");
 			this.#resubscribe();
-			for (const sub of this.#subscribers) sub.onOpen?.();
+			for (const sub of this.#subscribers) this.#notify(sub, (s) => s.onOpen?.());
 		});
 
 		client.on("reconnect", () => {
@@ -252,7 +302,7 @@ export class MqttTelemetrySource {
 
 		client.on("close", () => {
 			if (!isCurrent()) return;
-			for (const sub of this.#subscribers) sub.onClose?.();
+			for (const sub of this.#subscribers) this.#notify(sub, (s) => s.onClose?.());
 			this.#setState(this.#closedByUser ? "closed" : "reconnecting");
 		});
 
@@ -265,7 +315,7 @@ export class MqttTelemetrySource {
 			const data = decodePayload(payload);
 			for (const sub of this.#subscribers) {
 				if (sub.topic === undefined || topicMatches(sub.topic, topic)) {
-					sub.onMessage?.(topic, data);
+					this.#notify(sub, (s) => s.onMessage?.(topic, data));
 				}
 			}
 		});
@@ -275,14 +325,16 @@ export class MqttTelemetrySource {
 	#resubscribe(): void {
 		const client = this.#client;
 		if (client === null) return;
-		for (const topic of this.#staticTopics) client.subscribe(topic);
-		for (const filter of this.#filters.keys()) client.subscribe(filter);
+		// De-duplicated: a static topic equal to a consumer filter is subscribed
+		// once (a repeated SUBSCRIBE makes brokers re-send retained messages).
+		const topics = new Set<string>([...this.#staticTopics, ...this.#filters.keys()]);
+		for (const topic of topics) client.subscribe(topic);
 	}
 
 	#setState(next: ConnectionState): void {
 		if (next === this.#state) return;
 		this.#state = next;
-		for (const sub of this.#subscribers) sub.onStateChange?.(next);
+		for (const sub of this.#subscribers) this.#notify(sub, (s) => s.onStateChange?.(next));
 	}
 }
 

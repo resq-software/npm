@@ -45,9 +45,10 @@ class FakeWebSocket implements WebSocketLike {
 	}
 }
 
-function makeSocket() {
+function makeSocket(onError?: (error: unknown) => void) {
 	return new TelemetrySocket({
 		connect: (url) => new FakeWebSocket(url),
+		onError,
 		url: "wss://host/fleet/ws",
 	});
 }
@@ -144,7 +145,7 @@ describe("TelemetrySocket", () => {
 	});
 
 	it("delivers to every subscriber even when one throws", () => {
-		const socket = makeSocket();
+		const socket = makeSocket(() => {});
 		const later = vi.fn();
 		socket.subscribe({
 			onMessage: () => {
@@ -163,7 +164,7 @@ describe("TelemetrySocket", () => {
 	});
 
 	it("still reconnects when a subscriber throws from onClose", () => {
-		const socket = makeSocket();
+		const socket = makeSocket(() => {});
 		socket.subscribe({
 			onClose: () => {
 				throw new Error("subscriber is broken");
@@ -210,5 +211,158 @@ describe("TelemetrySocket", () => {
 		expect(FakeWebSocket.instances).toHaveLength(2);
 		vi.advanceTimersByTime(1);
 		expect(FakeWebSocket.instances).toHaveLength(3);
+	});
+
+	it("returns to idle and allows a retry when the factory throws on first connect", () => {
+		// Arrange
+		let fail = true;
+		const socket = new TelemetrySocket({
+			connect: (url) => {
+				if (fail) throw new Error("no WebSocket");
+				return new FakeWebSocket(url);
+			},
+			url: "wss://host/fleet/ws",
+		});
+		const states: string[] = [];
+		socket.subscribe({ onStateChange: (s) => states.push(s) });
+
+		// Act
+		expect(() => socket.connect()).toThrow("no WebSocket");
+		const afterThrow = socket.state;
+		fail = false;
+		socket.connect();
+
+		// Assert
+		expect(afterThrow).toBe("idle");
+		expect(socket.state).toBe("connecting");
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		expect(states.at(-1)).toBe("connecting");
+	});
+
+	it("keeps a shared subscription object attached until its last disposer runs", () => {
+		const socket = makeSocket();
+		const onMessage = vi.fn();
+		const shared = { onMessage };
+		const offA = socket.subscribe(shared);
+		const offB = socket.subscribe(shared);
+		socket.connect();
+		FakeWebSocket.instances[0].triggerOpen();
+
+		offA();
+		FakeWebSocket.instances[0].triggerMessage("still-held");
+		expect(onMessage).toHaveBeenCalledTimes(1);
+
+		offB();
+		FakeWebSocket.instances[0].triggerMessage("released");
+		expect(onMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("treats a repeated call of one disposer as a no-op", () => {
+		const socket = makeSocket();
+		const onMessage = vi.fn();
+		const shared = { onMessage };
+		const offA = socket.subscribe(shared);
+		socket.subscribe(shared);
+		socket.connect();
+		FakeWebSocket.instances[0].triggerOpen();
+
+		offA();
+		offA();
+		FakeWebSocket.instances[0].triggerMessage("held-by-second");
+
+		expect(onMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("routes a throwing subscriber to onError instead of the console", () => {
+		const errors: unknown[] = [];
+		const boom = new Error("subscriber is broken");
+		const socket = new TelemetrySocket({
+			connect: (url) => new FakeWebSocket(url),
+			onError: (error) => errors.push(error),
+			url: "wss://host/fleet/ws",
+		});
+		const later = vi.fn();
+		socket.subscribe({
+			onMessage: () => {
+				throw boom;
+			},
+		});
+		socket.subscribe({ onMessage: later });
+		socket.connect();
+		FakeWebSocket.instances[0].triggerOpen();
+
+		FakeWebSocket.instances[0].triggerMessage("frame");
+
+		expect(errors).toEqual([boom]);
+		expect(later).toHaveBeenCalledWith("frame");
+	});
+
+	// The default must stay non-fatal: a microtask rethrow is an uncaughtException
+	// in Node, which would let one broken consumer crash the whole process.
+	it("reports a subscriber error to console.error and keeps delivering when no onError is given", () => {
+		// Arrange
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		const microtask = vi.spyOn(globalThis, "queueMicrotask");
+		const boom = new Error("subscriber is broken");
+		const later = vi.fn();
+		const socket = makeSocket();
+		socket.subscribe({
+			onMessage: () => {
+				throw boom;
+			},
+		});
+		socket.subscribe({ onMessage: later });
+		socket.connect();
+		FakeWebSocket.instances[0].triggerOpen();
+
+		// Act
+		const deliver = () => FakeWebSocket.instances[0].triggerMessage("frame");
+
+		// Assert
+		try {
+			expect(deliver).not.toThrow();
+			expect(later).toHaveBeenCalledWith("frame");
+			expect(consoleError).toHaveBeenCalledWith(
+				"[telemetry] subscriber callback threw; continuing delivery",
+				boom,
+			);
+			expect(microtask).not.toHaveBeenCalled();
+		} finally {
+			consoleError.mockRestore();
+			microtask.mockRestore();
+		}
+	});
+
+	it("reports an onError handler that throws to console.error instead of rethrowing", () => {
+		// Arrange
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		const microtask = vi.spyOn(globalThis, "queueMicrotask");
+		const handlerFailure = new Error("onError is broken");
+		const socket = makeSocket(() => {
+			throw handlerFailure;
+		});
+		socket.subscribe({
+			onMessage: () => {
+				throw new Error("subscriber is broken");
+			},
+		});
+		socket.connect();
+		FakeWebSocket.instances[0].triggerOpen();
+
+		// Act
+		const deliver = () => FakeWebSocket.instances[0].triggerMessage("frame");
+
+		// Assert
+		try {
+			expect(deliver).not.toThrow();
+			expect(consoleError).toHaveBeenCalledWith(
+				"[telemetry] onError handler threw while reporting a subscriber error",
+				handlerFailure,
+			);
+			expect(microtask).not.toHaveBeenCalled();
+		} finally {
+			consoleError.mockRestore();
+			microtask.mockRestore();
+		}
 	});
 });

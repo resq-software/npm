@@ -342,3 +342,185 @@ describe("MqttTelemetrySource superseded clients", () => {
 		expect(onMessage).toHaveBeenCalledWith(STATE_TOPIC, '{"live":true}');
 	});
 });
+
+describe("MqttTelemetrySource factory failure and shared subscriptions", () => {
+	it("returns to idle and allows a retry when the client factory throws", () => {
+		// Arrange
+		let fail = true;
+		const client = new FakeClient();
+		const source = new MqttTelemetrySource({
+			connect: () => {
+				if (fail) throw new Error("bad url");
+				return client;
+			},
+			url: "wss://broker.invalid/mqtt",
+		});
+
+		// Act
+		expect(() => source.connect()).toThrow("bad url");
+		const afterThrow = source.state;
+		fail = false;
+		source.connect();
+		client.emit("connect");
+
+		// Assert
+		expect(afterThrow).toBe("idle");
+		expect(source.state).toBe("open");
+	});
+
+	it("releases the broker subscription when one subscription object is subscribed twice and both disposers run", () => {
+		// Arrange
+		const { client, source } = makeSource();
+		source.connect();
+		client.emit("connect");
+		const shared = { topic: "a/#" };
+
+		// Act
+		const off1 = source.subscribe(shared);
+		const off2 = source.subscribe(shared);
+		off1();
+		const unsubscribedAfterFirst = [...client.unsubscribed];
+		off2();
+		off2();
+		client.emit("connect");
+
+		// Assert
+		expect(unsubscribedAfterFirst).toEqual([]);
+		expect(client.unsubscribed).toEqual(["a/#"]);
+		expect(client.subscribed).toEqual(["a/#"]);
+	});
+
+	it("keeps delivering to a shared subscription object until its last disposer runs", () => {
+		// Arrange
+		const { client, source } = makeSource();
+		source.connect();
+		client.emit("connect");
+		const onMessage = vi.fn();
+		const shared = { onMessage, topic: "a/#" };
+
+		// Act
+		const off1 = source.subscribe(shared);
+		const off2 = source.subscribe(shared);
+		off1();
+		client.deliver("a/x", "1");
+		off2();
+		client.deliver("a/x", "2");
+
+		// Assert
+		expect(onMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("subscribes a static topic once even when a consumer filter equals it", () => {
+		const { client, source } = makeSource(["a"]);
+		source.subscribe({ topic: "a" });
+		source.connect();
+
+		client.emit("connect");
+
+		expect(client.subscribed).toEqual(["a"]);
+	});
+
+	it("does not subscribe a late consumer filter that equals a static topic again", () => {
+		const { client, source } = makeSource(["a"]);
+		source.connect();
+		client.emit("connect");
+
+		source.subscribe({ topic: "a" });
+
+		expect(client.subscribed).toEqual(["a"]);
+	});
+
+	it("keeps a static topic subscribed when its equal consumer filter detaches", () => {
+		const { client, source } = makeSource(["a"]);
+		source.connect();
+		client.emit("connect");
+		const off = source.subscribe({ topic: "a" });
+
+		off();
+
+		expect(client.unsubscribed).toEqual([]);
+	});
+
+	it("isolates a throwing subscriber and reports it through onError", () => {
+		const client = new FakeClient();
+		const errors: unknown[] = [];
+		const boom = new Error("subscriber is broken");
+		const source = new MqttTelemetrySource({
+			connect: () => client,
+			onError: (error) => errors.push(error),
+			url: "wss://broker.invalid/mqtt",
+		});
+		const later = vi.fn();
+		source.subscribe({
+			onMessage: () => {
+				throw boom;
+			},
+		});
+		source.subscribe({ onMessage: later });
+		source.connect();
+		client.emit("connect");
+
+		expect(() => client.deliver(STATE_TOPIC, "x")).not.toThrow();
+
+		expect(errors).toEqual([boom]);
+		expect(later).toHaveBeenCalledWith(STATE_TOPIC, "x");
+	});
+
+	it("reports a throwing subscriber to console.error and keeps delivering when no onError is given", () => {
+		// Arrange
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		const microtask = vi.spyOn(globalThis, "queueMicrotask");
+		const client = new FakeClient();
+		const boom = new Error("subscriber is broken");
+		const source = new MqttTelemetrySource({
+			connect: () => client,
+			url: "wss://broker.invalid/mqtt",
+		});
+		const later = vi.fn();
+		source.subscribe({
+			onMessage: () => {
+				throw boom;
+			},
+		});
+		source.subscribe({ onMessage: later });
+		source.connect();
+		client.emit("connect");
+
+		// Act
+		const deliver = () => client.deliver(STATE_TOPIC, "x");
+
+		// Assert
+		try {
+			expect(deliver).not.toThrow();
+			expect(later).toHaveBeenCalledWith(STATE_TOPIC, "x");
+			expect(consoleError).toHaveBeenCalledWith(
+				"[telemetry] subscriber callback threw; continuing delivery",
+				boom,
+			);
+			expect(microtask).not.toHaveBeenCalled();
+		} finally {
+			consoleError.mockRestore();
+			microtask.mockRestore();
+		}
+	});
+
+	it("still reports reconnecting when a subscriber throws from onClose", () => {
+		const client = new FakeClient();
+		const source = new MqttTelemetrySource({
+			connect: () => client,
+			onError: () => {},
+			url: "wss://broker.invalid/mqtt",
+		});
+		source.subscribe({
+			onClose: () => {
+				throw new Error("subscriber is broken");
+			},
+		});
+		source.connect();
+		client.emit("connect");
+
+		expect(() => client.emit("close")).not.toThrow();
+
+		expect(source.state).toBe("reconnecting");
+	});
+});

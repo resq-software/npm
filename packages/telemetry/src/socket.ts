@@ -33,6 +33,7 @@ import {
 	createReconnectTimer,
 	type ReconnectTimer,
 } from "./backoff.js";
+import { createNotifier, type SubscriberErrorHandler } from "./notify.js";
 import type {
 	ConnectionState,
 	TelemetrySubscription,
@@ -53,6 +54,14 @@ export interface TelemetrySocketOptions {
 	connect?: WebSocketFactory;
 	/** Reconnect backoff tuning. */
 	backoff?: BackoffOptions;
+	/**
+	 * Receives errors thrown by subscriber callbacks. A throwing subscriber is
+	 * always isolated (every other subscriber still gets the event and the
+	 * socket's own state is unaffected); this only decides where the error goes.
+	 * Defaults to `console.error` (never rethrown, so one broken subscriber cannot
+	 * crash the process); an `onError` that throws is reported there too.
+	 */
+	onError?: SubscriberErrorHandler;
 }
 
 /** Default factory: use the platform's global `WebSocket`. */
@@ -81,6 +90,9 @@ export class TelemetrySocket {
 	readonly #url: string;
 	readonly #factory: WebSocketFactory;
 	readonly #subscribers = new Set<TelemetrySubscription>();
+	/** Live `subscribe()` calls per subscription object (an object may be subscribed repeatedly). */
+	readonly #registrations = new Map<TelemetrySubscription, number>();
+	readonly #notify: <T>(subscriber: T, deliver: (subscriber: T) => void) => void;
 	readonly #timer: ReconnectTimer;
 	#ws: WebSocketLike | null = null;
 	#state: ConnectionState = "idle";
@@ -89,6 +101,7 @@ export class TelemetrySocket {
 	constructor(options: Readonly<TelemetrySocketOptions>) {
 		this.#url = options.url;
 		this.#factory = options.connect ?? defaultFactory;
+		this.#notify = createNotifier(options.onError);
 		this.#timer = createReconnectTimer(() => this.#reconnect(), createBackoff(options.backoff));
 	}
 
@@ -102,7 +115,12 @@ export class TelemetrySocket {
 		return this.#state === "open";
 	}
 
-	/** Open the connection (idempotent while already connecting/open). */
+	/**
+	 * Open the connection (idempotent while already connecting/open).
+	 *
+	 * If the socket factory throws, the error propagates and the state is
+	 * restored to what it was before the attempt, so `connect()` can be retried.
+	 */
 	connect(): this {
 		this.#closedByUser = false;
 		if (this.#state === "idle" || this.#state === "closed") {
@@ -133,15 +151,32 @@ export class TelemetrySocket {
 		return false;
 	}
 
-	/** Attach a consumer. Returns an unsubscribe function. */
+	/**
+	 * Attach a consumer. Returns an unsubscribe function.
+	 *
+	 * The same object may be subscribed more than once (e.g. a shared
+	 * module-level subscription used by two components). Each call is one hold:
+	 * the object stays attached until every disposer has run, and calling one
+	 * disposer repeatedly releases only its own hold.
+	 */
 	subscribe(subscription: TelemetrySubscription): () => void {
 		this.#subscribers.add(subscription);
+		this.#registrations.set(subscription, (this.#registrations.get(subscription) ?? 0) + 1);
 		// Open-replay: a late subscriber on an already-open socket still gets its
 		// onOpen so it can (re)send channel handshakes.
 		if (this.#state === "open") {
-			subscription.onOpen?.();
+			this.#notify(subscription, (s) => s.onOpen?.());
 		}
+		let disposed = false;
 		return () => {
+			if (disposed) return;
+			disposed = true;
+			const remaining = (this.#registrations.get(subscription) ?? 1) - 1;
+			if (remaining > 0) {
+				this.#registrations.set(subscription, remaining);
+				return;
+			}
+			this.#registrations.delete(subscription);
 			this.#subscribers.delete(subscription);
 		};
 	}
@@ -155,31 +190,19 @@ export class TelemetrySocket {
 		}
 	}
 
-	/**
-	 * Invoke one subscriber callback in isolation.
-	 *
-	 * A consumer that throws must not affect any other consumer, and must not
-	 * affect this socket's own control flow. The `onClose` fan-out is the case
-	 * that matters: the reconnect is scheduled *after* it, so an unguarded throw
-	 * there skipped `#setState("reconnecting")` and `#timer.schedule()` and
-	 * permanently disabled reconnection for the life of the socket — one broken
-	 * consumer silently took the transport down for every other consumer.
-	 *
-	 * Reported to `console.error` rather than swallowed: a throwing subscriber is
-	 * a bug in that subscriber, and it should stay visible even though it can no
-	 * longer propagate.
-	 */
-	#notify(sub: TelemetrySubscription, deliver: (sub: TelemetrySubscription) => void): void {
-		try {
-			deliver(sub);
-		} catch (error) {
-			console.error("[telemetry] subscriber callback threw; continuing delivery", error);
-		}
-	}
-
 	#open(reconnecting: boolean): void {
+		const previous = this.#state;
 		this.#setState(reconnecting ? "reconnecting" : "connecting");
-		const ws = this.#factory(this.#url);
+		let ws: WebSocketLike;
+		try {
+			ws = this.#factory(this.#url);
+		} catch (error) {
+			// No socket exists, so nothing will ever move the state off
+			// "connecting". Restore it so `connect()` can be retried, then let the
+			// caller (or `#reconnect`, which reschedules) see the failure.
+			this.#setState(previous);
+			throw error;
+		}
 		this.#ws = ws;
 
 		ws.onopen = () => {
