@@ -314,12 +314,14 @@ export function debounce<T extends AnyFunction>(
 		lastCallTime = time;
 
 		if (isInvoking && timeout === null && leading) {
-			// The leading call has run, so nothing is pending: the timer only marks
-			// the end of the wait window, and a trailing invocation happens only if
-			// another call arrives before it fires.
-			invokeFunc(this, args);
+			// Nothing is pending after the leading call: the timer only marks the end
+			// of the wait window, and a trailing invocation happens only if another
+			// call arrives before it fires. The window is opened and the pending slot
+			// cleared *before* user code runs, so a call the callback makes to this
+			// same wrapper is stored as pending (and kept) instead of being wiped.
 			pending = null;
 			arm(time);
+			invokeFunc(this, args);
 			return;
 		}
 
@@ -783,8 +785,9 @@ export class TokenBucketLimiter implements RateLimiter {
 	}
 
 	/**
-	 * Arm the single refill timer that releases the next queued caller once
-	 * the next token is available. Idempotent: a no-op when a timer is already
+	 * Arm the single refill timer that releases queued callers (as many as
+	 * the accrued whole tokens allow, in FIFO order) once the next token is
+	 * available. Idempotent: a no-op when a timer is already
 	 * pending or nothing is queued. The timer re-arms itself until the queue
 	 * drains, and only dequeues a waiter when a whole token is available, so a
 	 * waiter is never removed without being resolved.
@@ -802,12 +805,13 @@ export class TokenBucketLimiter implements RateLimiter {
 		this.releaseTimer = setTimeout(() => {
 			this.releaseTimer = null;
 			this.refill();
-			if (this.tokens >= 1) {
+			// Release every waiter the accrued whole tokens can satisfy, oldest
+			// first; only then re-arm for the remainder.
+			while (this.tokens >= 1) {
 				const resolve = this.queue.dequeue();
-				if (resolve) {
-					this.tokens -= 1;
-					resolve();
-				}
+				if (!resolve) break;
+				this.tokens -= 1;
+				resolve();
 			}
 			this.scheduleNextRelease();
 		}, waitTime);

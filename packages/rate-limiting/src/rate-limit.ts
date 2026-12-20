@@ -136,35 +136,45 @@ export interface IRateLimitStore {
 export class RedisRateLimitStore implements IRateLimitStore {
 	/** `check()` limiters, one per `(windowMs, maxRequests)` pair. */
 	private readonly limiters = new Map<string, CachedLimiter>();
-	/**
-	 * Limiter used only by `reset()` when no `check()` limiter exists yet. Kept
-	 * out of {@link limiters} so it never serves decisions.
-	 */
-	private resetFallback: CachedLimiter | undefined;
 	private readonly redis: Redis;
+	private readonly timeoutMs: number;
+	private readonly onTimeout: RedisTimeoutPolicy;
 
 	/**
 	 * @param redisClient - Connected Upstash Redis client. Reuse the same
 	 *   client across stores; do not allocate per request.
+	 * @param options - Optional {@link RedisRateLimitStoreOptions} controlling
+	 *   what `check()` does when Redis does not answer in time.
 	 */
-	constructor(redisClient: Redis) {
+	constructor(redisClient: Redis, options: RedisRateLimitStoreOptions = {}) {
 		this.redis = redisClient;
+		this.timeoutMs = options.timeoutMs ?? DEFAULT_REDIS_TIMEOUT_MS;
+		this.onTimeout = options.onTimeout ?? "allow";
 	}
 
 	/**
 	 * Builds a limiter whose local "blocked" cache is a `Map` this store owns, so
-	 * `reset()` can drop the exact entry for a key (`@upstash/ratelimit` only
-	 * drops the entry for the identifier it was handed, which `reset()` escapes).
+	 * `reset()` can drop the exact entry for a key and retire the whole cache.
+	 * `@upstash/ratelimit`'s own timeout is disabled (`timeout: 0`); the store
+	 * enforces {@link RedisRateLimitStoreOptions.timeoutMs} itself so the policy
+	 * is explicit rather than a silent admission.
+	 *
+	 * @param seed - Blocked entries carried over from a retired limiter.
 	 */
-	private createLimiter(windowMs: number, maxRequests: number): CachedLimiter {
-		const blocked = new Map<string, number>();
+	private createLimiter(
+		windowMs: number,
+		maxRequests: number,
+		seed?: ReadonlyMap<string, number>,
+	): CachedLimiter {
+		const blocked = new Map<string, number>(seed);
 		const limiter = new Ratelimit({
 			redis: this.redis,
 			limiter: Ratelimit.slidingWindow(maxRequests, `${windowMs} ms`),
 			prefix: REDIS_KEY_PREFIX,
 			ephemeralCache: blocked,
+			timeout: 0,
 		});
-		return { limiter, blocked };
+		return { limiter, blocked, windowMs, maxRequests };
 	}
 
 	private getLimiter(windowMs: number, maxRequests: number): Ratelimit {
@@ -178,21 +188,53 @@ export class RedisRateLimitStore implements IRateLimitStore {
 	}
 
 	/**
+	 * Runs `limiter.limit(key)` under the store's timeout policy. The late
+	 * outcome of a timed-out call is discarded (its rejection is swallowed so it
+	 * cannot surface as an unhandled rejection).
+	 */
+	private async limitWithTimeout(limiter: Ratelimit, key: string): Promise<LimitResult> {
+		const call = limiter.limit(key);
+		if (this.timeoutMs <= 0) return call;
+
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<typeof TIMED_OUT>((resolve) => {
+			timer = setTimeout(() => resolve(TIMED_OUT), this.timeoutMs);
+		});
+		try {
+			const outcome = await Promise.race([call, timedOut]);
+			if (outcome !== TIMED_OUT) return outcome;
+		} finally {
+			clearTimeout(timer);
+			call.catch(() => undefined);
+		}
+		if (this.onTimeout === "reject") {
+			throw new Error(`Redis rate-limit check timed out after ${this.timeoutMs} ms`);
+		}
+		// Same shape `@upstash/ratelimit` uses for its own timeout admission.
+		return { success: true, limit: 0, remaining: 0, reset: 0, pending: Promise.resolve() };
+	}
+
+	/**
 	 * @inheritdoc
 	 *
 	 * Performs a network round-trip to Redis and records the request there;
 	 * the counter update is atomic across all processes sharing the client.
-	 * Failure is surfaced as a **rejected** `Promise`, not a decision — a
-	 * `false` result means "rate limited", never "Redis was unreachable".
 	 *
-	 * @throws {Error} If the underlying Redis call fails (connection refused,
-	 *   auth failure, timeout). Propagated from `@upstash/ratelimit`; decide
-	 *   per route whether to fail open (admit) or closed (reject) in a
-	 *   surrounding `catch`.
+	 * **Failure policy.** A Redis *error* (connection refused, auth failure)
+	 * is surfaced as a **rejected** `Promise`, never as a decision. A Redis call
+	 * that merely does not answer within {@link RedisRateLimitStoreOptions.timeoutMs}
+	 * (default 5000 ms) is governed by {@link RedisRateLimitStoreOptions.onTimeout}:
+	 * the default `"allow"` resolves an **admitting** decision with
+	 * `{ allowed: true, remaining: 0, limit: 0, resetAt: 0 }` (the same behaviour
+	 * `@upstash/ratelimit` has built in), so a surrounding `catch` never sees it;
+	 * `"reject"` rejects instead. Detect an admitted timeout by `limit === 0`.
+	 *
+	 * @throws {Error} If the Redis call fails, or times out with
+	 *   `onTimeout: "reject"`.
 	 */
 	async check(key: string, windowMs: number, maxRequests: number): Promise<RateLimitDecision> {
 		const limiter = this.getLimiter(windowMs, maxRequests);
-		const result = await limiter.limit(key);
+		const result = await this.limitWithTimeout(limiter, key);
 
 		if (!result.success) {
 			return { allowed: false, remaining: 0, limit: result.limit, resetAt: result.reset };
@@ -209,51 +251,108 @@ export class RedisRateLimitStore implements IRateLimitStore {
 	/**
 	 * @inheritdoc
 	 *
-	 * Clears `key`'s counters in Redis via `@upstash/ratelimit`'s
-	 * `resetUsedTokens`, on every cached limiter, and drops `key` from each
-	 * limiter's local "blocked" cache. When no limiter has been created yet
-	 * (e.g. a fresh process resetting a key that other nodes counted), a
-	 * dedicated fallback limiter sharing the same key prefix performs the Redis
-	 * deletion; it is never used for `check()`. All `(windowMs, maxRequests)`
-	 * configurations of `key` are cleared at once.
+	 * Deletes exactly the window buckets of `key` (`<prefix>:<key>:<bucket>`,
+	 * `<bucket>` an integer) for **every** `(windowMs, maxRequests)`
+	 * configuration, using `SCAN` + `DEL` on the store's Redis client. Only
+	 * integer bucket suffixes are deleted, so resetting `"user:1"` leaves the
+	 * counters of `"user:1:child"` (or `"user:1:5"`) untouched. Glob
+	 * metacharacters in `key` (`*`, `?`, `[`, `]`, `\`) are escaped, so
+	 * `"login:*"` resets only itself. It does not depend on any limiter having
+	 * been created, so a fresh process can reset keys that other nodes counted.
 	 *
-	 * `resetUsedTokens` deletes keys matching the Redis `SCAN MATCH` pattern
-	 * `<prefix>:<key>:*`. Glob metacharacters in `key` (`*`, `?`, `[`, `]`, `\`)
-	 * are escaped first, so a key such as `"login:*"` resets only itself and can
-	 * never act as a wildcard over other identifiers. Because the pattern ends in
-	 * `:*`, resetting `"a"` also clears identifiers that extend it with a colon
-	 * segment (`"a:b"`); avoid keys that are colon-prefixes of other keys if that
-	 * matters.
+	 * Local state: the blocked cache of each limiter is retired and replaced by
+	 * a copy without `key`, **before** the Redis delete starts. A `check()` that
+	 * began before `reset()` therefore completes into the retired cache and
+	 * cannot re-block `key` afterwards (its Redis increment, if it lands after
+	 * the delete, is a genuine post-reset request and is counted). Blocked
+	 * entries for other keys are preserved.
 	 *
-	 * Unlike {@link MemoryRateLimitStore.reset} this does network I/O and
-	 * **rejects** if Redis is unreachable (the local caches are still cleared).
-	 * `@upstash/ratelimit` issues the delete script without awaiting its
-	 * completion, so the deletion may land shortly after the returned `Promise`
-	 * resolves.
+	 * Resolves once the `SCAN`/`DEL` round-trips have completed. Unlike
+	 * {@link MemoryRateLimitStore.reset} this does network I/O and **rejects**
+	 * if Redis is unreachable (the local caches are still cleared). The scan is
+	 * not atomic with concurrent writers: a request counted by another node
+	 * while the scan is running may land in a bucket created after the scan.
 	 *
 	 * @throws {Error} If the underlying Redis call fails.
 	 */
 	async reset(key: string): Promise<void> {
-		let targets = [...this.limiters.values()];
-		if (targets.length === 0) {
-			this.resetFallback ??= this.createLimiter(1000, 1);
-			targets = [this.resetFallback];
-		}
 		const blockedKey = `${REDIS_KEY_PREFIX}:${key}`;
-		for (const { blocked } of targets) blocked.delete(blockedKey);
-		const pattern = escapeRedisGlob(key);
-		await Promise.all(targets.map(({ limiter }) => limiter.resetUsedTokens(pattern)));
+		for (const [id, old] of [...this.limiters]) {
+			const seed = new Map(old.blocked);
+			seed.delete(blockedKey);
+			this.limiters.set(id, this.createLimiter(old.windowMs, old.maxRequests, seed));
+		}
+		await this.deleteBuckets(key);
 	}
+
+	/** SCANs for `<prefix>:<key>:<integer>` buckets and DELs exactly those. */
+	private async deleteBuckets(key: string): Promise<void> {
+		const bucketPrefix = `${REDIS_KEY_PREFIX}:${key}:`;
+		const match = `${escapeRedisGlob(bucketPrefix)}[0-9]*`;
+		const doomed: string[] = [];
+		let cursor = "0";
+		do {
+			const [next, keys] = await this.redis.scan(cursor, { match, count: SCAN_COUNT });
+			cursor = String(next);
+			for (const found of keys) {
+				if (
+					found.startsWith(bucketPrefix) &&
+					BUCKET_SUFFIX.test(found.slice(bucketPrefix.length))
+				) {
+					doomed.push(found);
+				}
+			}
+		} while (cursor !== "0");
+		for (let i = 0; i < doomed.length; i += DEL_BATCH) {
+			await this.redis.del(...doomed.slice(i, i + DEL_BATCH));
+		}
+	}
+}
+
+/** Default time `check()` waits for Redis before applying the timeout policy. */
+const DEFAULT_REDIS_TIMEOUT_MS = 5000;
+
+/** Sentinel distinguishing the timeout branch of the race from a real result. */
+const TIMED_OUT = Symbol("redis-timeout");
+
+/** `SCAN` page-size hint and `DEL` batch size used by `reset()`. */
+const SCAN_COUNT = 200;
+const DEL_BATCH = 500;
+
+/** A window-bucket suffix: the integer window index `@upstash/ratelimit` appends. */
+const BUCKET_SUFFIX = /^\d+$/;
+
+/** What `check()` does when Redis does not answer within `timeoutMs`. */
+export type RedisTimeoutPolicy = "allow" | "reject";
+
+/** Options for {@link RedisRateLimitStore}. */
+export interface RedisRateLimitStoreOptions {
+	/**
+	 * Milliseconds `check()` waits for Redis. `0` (or negative) waits for the
+	 * Redis client's own timeouts only. Default `5000`.
+	 */
+	readonly timeoutMs?: number;
+	/**
+	 * Outcome of a `check()` that times out: `"allow"` (default, the historical
+	 * `@upstash/ratelimit` behaviour) resolves an admitting decision with
+	 * `limit: 0`; `"reject"` rejects so the caller's `catch` can fail closed.
+	 */
+	readonly onTimeout?: RedisTimeoutPolicy;
+}
+
+/** Result shape of `Ratelimit.limit()` that this store consumes. */
+type LimitResult = Awaited<ReturnType<Ratelimit["limit"]>>;
+
+/** A cached `Ratelimit`, the local "blocked" cache it was built with, and its config. */
+interface CachedLimiter {
+	readonly limiter: Ratelimit;
+	readonly blocked: Map<string, number>;
+	readonly windowMs: number;
+	readonly maxRequests: number;
 }
 
 /** Key prefix every {@link RedisRateLimitStore} limiter writes under. */
 const REDIS_KEY_PREFIX = "@resq/ratelimit";
-
-/** A cached `Ratelimit` plus the local "blocked" cache it was built with. */
-interface CachedLimiter {
-	readonly limiter: Ratelimit;
-	readonly blocked: Map<string, number>;
-}
 
 /**
  * Escapes Redis glob metacharacters so `value` matches only itself inside a

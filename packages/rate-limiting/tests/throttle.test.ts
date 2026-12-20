@@ -457,6 +457,24 @@ describe("tla-ts verified defects", () => {
 			expect(limiter.getStats().queueSize).toBe(0);
 		});
 
+		it("drains every waiter the accrued tokens can satisfy in one timer tick, in FIFO order", async () => {
+			// Arrange: 1 token/ms; empty the bucket and queue five waiters.
+			const limiter = new TokenBucketLimiter(toPositiveInt(100), toPositiveMillis(100));
+			for (let i = 0; i < 100; i++) await limiter.acquire();
+			const released: number[] = [];
+			for (let i = 0; i < 5; i++) {
+				limiter.acquire().then(() => released.push(i));
+			}
+
+			// Act: the clock jumps 6 ms (a stalled event loop) before the timer runs.
+			vi.setSystemTime(Date.now() + 6);
+			await vi.advanceTimersByTimeAsync(1);
+
+			// Assert: one tick released all five, oldest first.
+			expect(released).toEqual([0, 1, 2, 3, 4]);
+			expect(limiter.getStats().queueSize).toBe(0);
+		});
+
 		it("keeps a single refill timer chain however many waiters queue", async () => {
 			const limiter = new TokenBucketLimiter(toPositiveInt(1), toPositiveMillis(1000));
 			await limiter.acquire();
@@ -654,6 +672,40 @@ describe("tla-ts round 2 defects", () => {
 			vi.advanceTimersByTime(100);
 
 			expect(fn.mock.calls).toEqual([["lead"], ["last"]]);
+		});
+
+		it("keeps a call made from inside the leading callback and runs it on the trailing edge", () => {
+			const calls: string[] = [];
+			const debounced = debounce(
+				(label: string) => {
+					calls.push(label);
+					if (label === "first") debounced("nested");
+				},
+				100,
+				{ leading: true },
+			);
+
+			debounced("first");
+			vi.advanceTimersByTime(1000);
+
+			expect(calls).toEqual(["first", "nested"]);
+		});
+
+		it("flush runs a call made from inside the leading callback", () => {
+			const calls: string[] = [];
+			const debounced = debounce(
+				(label: string) => {
+					calls.push(label);
+					if (label === "first") debounced("nested");
+				},
+				100,
+				{ leading: true },
+			);
+
+			debounced("first");
+			debounced.flush();
+
+			expect(calls).toEqual(["first", "nested"]);
 		});
 
 		it("does not re-invoke the leading call on flush", () => {

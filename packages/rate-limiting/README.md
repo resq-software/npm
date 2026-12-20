@@ -271,7 +271,18 @@ const result = await store.check("key", 60000, 100);
 await store.reset("key"); // clears the key's counters in Redis (all window configs)
 ```
 
-`reset(key)` calls `@upstash/ratelimit`'s `resetUsedTokens` on every cached limiter (or a throwaway one if none exists yet), so it works like `MemoryRateLimitStore.reset`. It performs network I/O and rejects if Redis is unreachable; `@upstash/ratelimit` does not await the delete script, so the deletion can land shortly after the promise resolves. `check` also rejects on Redis failure (it never fails open on its own), so decide per route whether to admit or reject in a `catch`.
+`reset(key)` deletes exactly the window buckets of `key` (`<prefix>:<key>:<integer>`) for every `(windowMs, maxRequests)` configuration, via `SCAN` + `DEL` on the Redis client, so it works like `MemoryRateLimitStore.reset`. Child identities are never touched: `reset("user:1")` keeps `"user:1:child"`. Glob characters in the key are escaped, so `"login:*"` resets only itself. The returned promise resolves after the delete round-trips finished, and rejects if Redis is unreachable. Locally, the blocked cache is replaced before the delete starts, so a `check` that was already in flight cannot re-block the key after `reset` resolves. The scan is not atomic with writers on other nodes.
+
+**Failure policy of `check`.** A Redis error rejects (it is never turned into a decision), so handle it in a `catch` and decide whether to admit or reject. A Redis call that does not answer within `timeoutMs` (default `5000`) is different: by default (`onTimeout: "allow"`, the behaviour `@upstash/ratelimit` has built in) it **resolves an admitting decision** `{ allowed: true, remaining: 0, limit: 0, resetAt: 0 }`, which a `catch` never sees; detect it by `limit === 0`. To fail closed on timeouts, opt in:
+
+```ts
+const store = new RedisRateLimitStore(redis, { timeoutMs: 1000, onTimeout: "reject" });
+try {
+  const decision = await store.check("key", 60000, 100);
+} catch {
+  // Redis error or timeout: reject (fail closed) or admit (fail open) per route
+}
+```
 
 ### Presets
 
