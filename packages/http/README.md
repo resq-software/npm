@@ -70,16 +70,16 @@ URL resolution: absolute URLs are used as-is; relative paths are prefixed with `
 |--------|------|---------|-------------|
 | `retries` | `number` | `0` | Retry count on failure |
 | `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff) |
-| `timeout` | `number` | `10000` | Request timeout in ms |
+| `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers and body |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
-| `onError` | `(error: unknown) => void` | -- | Error callback |
+| `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid URL, host filter rejection, body encoding) |
 | `signal` | `AbortSignal` | -- | Abort signal |
 | `bodyType` | `"json" \| "text" \| "form"` | `"json"` | Request body encoding. `"form"` requires a `FormData` body (fails fast otherwise) |
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, absolute-URL requests to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Absolute-URL requests to a matching host fail with `FetcherError` |
 
-The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime. These filters apply only to **absolute** URLs — relative paths join to the trusted base URL, so `fetcher("/api/...")` is never blocked. This is basic hostname filtering, not full SSRF defence against DNS rebinding or alternate IP encodings.
+The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply only to **absolute** URLs — relative paths join to the trusted base URL, so `fetcher("/api/...")` is never blocked. This is basic hostname filtering, not full SSRF defence against DNS rebinding or alternate IP encodings.
 
 ### Retry Behavior
 
@@ -162,7 +162,7 @@ Thrown when response data fails schema validation.
 
 #### `shouldRedirectToHttps(protocol, url, headers, nodeEnv?): string | null`
 
-Checks if a request should be redirected to HTTPS. Handles proxy headers (`x-forwarded-proto`, `x-forwarded-ssl`). Returns the HTTPS URL or `null`.
+Checks if a request should be redirected to HTTPS. Handles proxy headers (`x-forwarded-proto`, `x-forwarded-ssl`); protocol and header values are matched case-insensitively and `"https:"` is accepted. Returns the HTTPS URL or `null`.
 
 - Skipped in `development` and `test` environments.
 

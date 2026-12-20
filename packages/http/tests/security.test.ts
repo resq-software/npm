@@ -136,6 +136,39 @@ describe("shouldRedirectToHttps", () => {
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+describe("shouldRedirectToHttps – protocol signal case and form", () => {
+	it.each<[string, Record<string, string>]>([
+		["HTTPS", {}],
+		["Https", {}],
+		["https:", {}],
+		["HTTPS:", {}],
+		["http", { "x-forwarded-proto": "HTTPS" }],
+		["http", { "x-forwarded-proto": " https " }],
+		["http", { "x-forwarded-ssl": "ON" }],
+		["http", { "x-forwarded-ssl": "On" }],
+	])("treats protocol=%j headers=%j as already secure", (protocol, headers) => {
+		expect(shouldRedirectToHttps(protocol, "http://x.test/", headers, "production")).toBeNull();
+	});
+
+	it("treats an upper-case URL scheme as already secure", () => {
+		expect(shouldRedirectToHttps("http", "HTTPS://x.test/", {}, "production")).toBeNull();
+	});
+
+	it("still redirects genuinely insecure signals", () => {
+		expect(
+			shouldRedirectToHttps(
+				"HTTP",
+				"http://x.test/",
+				{ "x-forwarded-proto": "http" },
+				"production",
+			),
+		).toBe("https://x.test/");
+		expect(
+			shouldRedirectToHttps("http:", "http://x.test/", { "x-forwarded-ssl": "off" }, "production"),
+		).toBe("https://x.test/");
+	});
+});
+
 describe("getRequestId", () => {
 	it("returns a safe existing ID unchanged (and branded)", () => {
 		const id = "req-abc-123";

@@ -41,7 +41,10 @@ import { type Brand, brandRefiner, type LiteralUnion, unsafeBrand } from "@resq-
  * `null` to avoid breaking local workflows that run plain HTTP.
  *
  * @param protocol - The protocol string from the request (e.g. `"http"`
- *   or `"https"`). Typically `req.protocol` or `req.url.protocol`.
+ *   or `"https"`). Typically `req.protocol` or `req.url.protocol`. Matched
+ *   case-insensitively, and the colon form (`"https:"`) is accepted. The same
+ *   case-insensitivity applies to `x-forwarded-proto` / `x-forwarded-ssl`
+ *   values and the `https://` URL prefix.
  * @param url - Full request URL. Used both as a fallback signal and as
  *   the basis for the redirect target.
  * @param headers - Request headers. Only the proxy-related ones
@@ -82,11 +85,14 @@ export function shouldRedirectToHttps(
 	const forwardedProto = headers["x-forwarded-proto"];
 	const forwardedSsl = headers["x-forwarded-ssl"];
 
+	// URL schemes, header tokens and forwarded-proto values are case-insensitive,
+	// and `URL.protocol` carries a trailing colon (`"https:"`), so normalise all
+	// signals before comparing.
 	const isSecure =
-		forwardedProto === "https" ||
-		forwardedSsl === "on" ||
-		protocol === "https" ||
-		url.startsWith("https://");
+		forwardedProto?.trim().toLowerCase() === "https" ||
+		forwardedSsl?.trim().toLowerCase() === "on" ||
+		protocol.trim().toLowerCase().replace(/:$/, "") === "https" ||
+		url.slice(0, 8).toLowerCase() === "https://";
 
 	if (!isSecure) {
 		const httpsUrl = new URL(url);

@@ -89,15 +89,21 @@ export interface FetcherOptions<T = unknown> {
 	/**
 	 * Callback fired with the failing error. May be invoked **more than once** for
 	 * a single call: once per rejected schema decode inside the retry cycle (see
-	 * {@link schema}) and once again when the effect ultimately fails. Runs
+	 * {@link schema}) and once again when the effect ultimately fails. "Ultimately
+	 * fails" includes pre-flight rejections that never reach the network: an
+	 * invalid URL, an {@link FetcherOptions.allowedHosts} / {@link FetcherOptions.blockedHosts}
+	 * rejection, a `bodyType: "form"` mismatch and a request-body serialisation
+	 * failure. Runs
 	 * synchronously for its side effects; its return value is discarded and it is
 	 * never awaited. Throwing from it propagates out of the fetch.
 	 */
 	onError?: (error: unknown) => void;
 	/**
 	 * Per-attempt timeout in **milliseconds** — applied to each retry attempt
-	 * independently, not to the call as a whole. Defaults to `10000`. Elapsing it
-	 * fails the attempt with a {@link FetcherError} (`status` absent).
+	 * independently, not to the call as a whole. The budget covers the whole
+	 * attempt: receiving the response headers **and** reading the response body
+	 * (including an error-status body). Defaults to `10000`. Elapsing it fails the
+	 * attempt with a {@link FetcherError} (`status` absent).
 	 */
 	timeout?: number;
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */
@@ -418,6 +424,17 @@ const validateResponse = <T>(
 };
 
 /**
+ * Canonical form of a hostname for allow/block matching: lowercased, IPv6
+ * brackets removed and any trailing root-label dots stripped (`localhost.` is
+ * the fully-qualified spelling of `localhost`).
+ */
+const normaliseHost = (hostname: string): string =>
+	hostname
+		.toLowerCase()
+		.replace(/^\[|\]$/g, "")
+		.replace(/\.+$/, "");
+
+/**
  * Wraps an Effect with a timeout, converting timeout errors to FetcherError.
  */
 const withTimeout = <A, E, R>(
@@ -430,6 +447,26 @@ const withTimeout = <A, E, R>(
 		duration: Duration.millis(timeout),
 		orElse: () =>
 			Effect.fail(new FetcherError("Request timed out", url, undefined, undefined, attempt)),
+	});
+
+/**
+ * Fails with `error` after notifying `onError` (if any). Used for failures that
+ * occur before the retry pipeline exists (invalid URL, host filters, request
+ * body encoding) so they reach `onError` exactly once, like every other final
+ * failure.
+ *
+ * The notification is suspended so it happens when the returned effect runs,
+ * once per run, never when `fetcher()` builds the effect. A throwing `onError`
+ * therefore surfaces from the running effect (as a defect, like the other
+ * `onError` call sites) instead of escaping `fetcher()` synchronously.
+ */
+const failPreflight = (
+	error: FetcherError,
+	onError?: (error: unknown) => void,
+): Effect.Effect<never, FetcherError> =>
+	Effect.suspend(() => {
+		if (onError) onError(error);
+		return Effect.fail(error);
 	});
 
 /**
@@ -692,7 +729,10 @@ export function fetcher<T = unknown>(
 			parsedUrl = new URL(url, "http://localhost");
 		}
 	} catch {
-		return Effect.fail(new FetcherError(`Invalid URL: ${url}`, url, undefined, undefined, 1));
+		return failPreflight(
+			new FetcherError(`Invalid URL: ${url}`, url, undefined, undefined, 1),
+			onError,
+		);
 	}
 
 	// Lowercase (hostnames are case-insensitive per RFC 3986) and strip IPv6
@@ -700,7 +740,9 @@ export function fetcher<T = unknown>(
 	// filtering (see the allowedHosts/blockedHosts docs); robust SSRF defence
 	// against alternate IP encodings and DNS rebinding belongs at the
 	// transport/HttpClient layer.
-	const host = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	// A trailing dot marks the fully-qualified spelling (`localhost.`), which
+	// resolves to the same host, so it is stripped here, once, for both lists.
+	const host = normaliseHost(parsedUrl.hostname);
 
 	// `pattern` is a HostPattern: an exact lowercased host or a `*.`-prefixed
 	// wildcard. `targetHost` is already lowercased above; we still lowercase the
@@ -709,20 +751,20 @@ export function fetcher<T = unknown>(
 	const matchHost = (targetHost: string, pattern: HostPattern): boolean => {
 		const patternLower = pattern.toLowerCase();
 		if (patternLower.startsWith("*.")) {
-			const apex = patternLower.slice(2); // "example.com"
-			const dotSuffix = patternLower.slice(1); // ".example.com"
+			const apex = normaliseHost(patternLower.slice(2)); // "example.com"
+			const dotSuffix = `.${apex}`; // ".example.com"
 			// Wildcard matches the apex itself and any subdomain, but not an
 			// unrelated host that merely ends with the bare label (e.g. "evil.com"
 			// vs "notexample.com" — the leading dot in `dotSuffix` prevents that).
 			return targetHost === apex || targetHost.endsWith(dotSuffix);
 		}
-		return targetHost === patternLower;
+		return targetHost === normaliseHost(patternLower);
 	};
 
 	if (isAbsoluteInput && allowedHosts && allowedHosts.length > 0) {
 		const isAllowed = allowedHosts.some((allowed) => matchHost(host, allowed));
 		if (!isAllowed) {
-			return Effect.fail(
+			return failPreflight(
 				new FetcherError(
 					`Host '${parsedUrl.hostname}' is not allowed`,
 					url,
@@ -730,6 +772,7 @@ export function fetcher<T = unknown>(
 					undefined,
 					1,
 				),
+				onError,
 			);
 		}
 	}
@@ -737,8 +780,9 @@ export function fetcher<T = unknown>(
 	if (isAbsoluteInput && blockedHosts && blockedHosts.length > 0) {
 		const isBlocked = blockedHosts.some((blocked) => matchHost(host, blocked));
 		if (isBlocked) {
-			return Effect.fail(
+			return failPreflight(
 				new FetcherError(`Host '${parsedUrl.hostname}' is blocked`, url, undefined, undefined, 1),
+				onError,
 			);
 		}
 	}
@@ -761,7 +805,7 @@ export function fetcher<T = unknown>(
 					case "form":
 						// bodyType 'form' was requested but the body is not FormData — the old
 						// `as FormData` cast lied here. Fail fast rather than send a malformed body.
-						return yield* Effect.fail(
+						return yield* failPreflight(
 							new FetcherError(
 								"bodyType 'form' requires a FormData body",
 								url,
@@ -769,6 +813,7 @@ export function fetcher<T = unknown>(
 								undefined,
 								attempt,
 							),
+							onError,
 						);
 					case "text": {
 						const textBody = typeof body === "object" ? JSON.stringify(body) : String(body);
@@ -778,8 +823,8 @@ export function fetcher<T = unknown>(
 					case "json":
 						req = yield* pipe(
 							HttpClientRequest.bodyJson(body)(req),
-							Effect.mapError(
-								(error: unknown) =>
+							Effect.catch((error: unknown) =>
+								failPreflight(
 									new FetcherError(
 										`Failed to serialize request body: ${safeStringify(error)}`,
 										url,
@@ -787,6 +832,8 @@ export function fetcher<T = unknown>(
 										undefined,
 										attempt,
 									),
+									onError,
+								),
 							),
 						);
 						break;
@@ -804,23 +851,26 @@ export function fetcher<T = unknown>(
 			Effect.gen(function* () {
 				attempt++;
 
-				const response = yield* pipe(
-					client.execute(req),
+				// The per-attempt timeout bounds headers AND body: a server that sends
+				// headers and then stalls the body must still fail the attempt.
+				const rawData: unknown = yield* pipe(
+					pipe(
+						client.execute(req),
+						Effect.mapError((error): FetcherError => {
+							if (error instanceof FetcherError) return error;
+
+							return new FetcherError(
+								error instanceof Error ? error.message : String(error),
+								url,
+								undefined,
+								undefined,
+								attempt,
+							);
+						}),
+						Effect.flatMap((response) => parseResponse(response, url, attempt)),
+					),
 					(eff) => withTimeout(eff, timeout, url, attempt),
-					Effect.mapError((error): FetcherError => {
-						if (error instanceof FetcherError) return error;
-
-						return new FetcherError(
-							error instanceof Error ? error.message : String(error),
-							url,
-							undefined,
-							undefined,
-							attempt,
-						);
-					}),
 				);
-
-				const rawData: unknown = yield* parseResponse(response, url, attempt);
 
 				const validatedData: T = yield* validateResponse(rawData, attempt, url, schema, onError);
 
@@ -1071,7 +1121,7 @@ export function head<T = unknown>(url: string, options?: FetcherOptions<T>, para
  * const page = yield* get("/api/users?page=1", { schema: Page });
  * ```
  */
-export const createPaginatedSchema = <T>(itemSchema: Schema.Schema<T>) => {
+export const createPaginatedSchema = <T, E = T>(itemSchema: Schema.Codec<T, E>) => {
 	return Schema.Struct({
 		data: Schema.Array(itemSchema),
 		pagination: Schema.Struct({
@@ -1095,7 +1145,7 @@ export const createPaginatedSchema = <T>(itemSchema: Schema.Schema<T>) => {
  *
  * @typeParam T - Inner data shape on success.
  */
-export const createApiResponseSchema = <T>(dataSchema: Schema.Schema<T>) => {
+export const createApiResponseSchema = <T, E = T>(dataSchema: Schema.Codec<T, E>) => {
 	return Schema.Struct({
 		success: Schema.Boolean,
 		data: dataSchema,
