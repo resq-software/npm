@@ -71,7 +71,10 @@ export class TaskExec {
 	 *   is ignored. A synchronous throw still bubbles out of the timer
 	 *   callback (per `setTimeout` semantics, so it surfaces as an uncaught
 	 *   exception), but the scheduler re-arms for the remaining queued tasks
-	 *   first, so one faulty task never strands the others.
+	 *   first, so one faulty task never strands the others, provided the host
+	 *   keeps running. With default Node exception handling the process exits
+	 *   before the next timer fires; install an `uncaughtException` handler if
+	 *   the remaining tasks must still run.
 	 * @param ttl - Delay in milliseconds. Pass `0` for "run on the next
 	 *   tick". Negative values are clamped to `0`.
 	 */
