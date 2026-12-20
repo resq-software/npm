@@ -102,6 +102,10 @@ Every provider is gated on the visitor's decision:
 | `"granted"` | Providers boot: `posthog-js` is imported and initialised, gtag.js is injected with Consent Mode's ad signals denied, and `window.gtag` is defined as in Google's snippet unless the page already has one. |
 | `"denied"` | Nothing loads. If providers had already loaded on this page, PostHog is opted out (clearing its identifiers), GA4 is disabled for the stream and its `_ga` cookies are deleted. |
 
+### Start-up window
+
+After consent the providers start independently: GA4's `consent` / `js` / `config` commands are queued without waiting for the `posthog-js` import, and a failed import leaves GA4 running (the boot promise still rejects). Calls made while a provider is still starting are **buffered per provider** and replayed in order once it is ready: PostHog calls (`track`, `identify`, `pageview`) wait for the client, and GA4 calls wait until its `js`/`config` commands are queued, so no GA4 event precedes them in `dataLayer`. Each buffer holds at most `MAX_BUFFERED_EVENTS` (100) operations and drops the **oldest** when full. Buffers are discarded by `reset()`, by `denyConsent()`, and when the PostHog import fails; nothing is buffered for a provider that is not configured, before consent, or while `disabled`.
+
 The decision is stored in `localStorage` under `resq-analytics-consent` (`"granted"` / `"denied"`). Pass `new Analytics({ consentStore })` to keep it elsewhere.
 
 The React adapter is headless, so the banner uses your own components. Give Accept and Decline equal prominence, link your privacy notice, and keep a visible way to reopen the choice:
@@ -163,6 +167,7 @@ After this, `track("briefing_requested", { tier: "civilian" })` type-checks; `tr
 | `getConsent()` | `"granted"`, `"denied"`, or `"unset"`. |
 | `onConsentChange(listener)` | Subscribe to decisions; returns an unsubscribe function. |
 | `CONSENT_STORAGE_KEY` / `localStorageConsentStore` | Where the default store keeps the decision. |
+| `MAX_BUFFERED_EVENTS` | Per-provider cap (100) on calls buffered while a provider is still starting; oldest dropped first. |
 | `track(event, props?)` | Fan out to PostHog + GA4. |
 | `identify(userId, traits?)` | Bind an identity to the current session. |
 | `pageview(url?)` | Manual SPA pageview. |
