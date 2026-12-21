@@ -27,6 +27,9 @@ import {
 	classifyTrust,
 	compareVersions,
 	DEFAULT_WORKFLOW,
+	hasWriteAccess,
+	npmErrorSummary,
+	parseCollaborators,
 	parseArgs,
 	parseJsonStream,
 	parseRegistryVersions,
@@ -40,6 +43,7 @@ import {
 	printableCommand,
 	trustCommandArgs,
 	windowsCommandLine,
+	writersOf,
 } from "./configure-trusted-publishers.mjs";
 
 const TARGET = { repository: "acme/widgets", workflow: "release.yml" };
@@ -67,6 +71,7 @@ describe("parseArgs", () => {
 			environment: "",
 			help: false,
 			packages: [],
+			skipAccessCheck: false,
 			workflow: DEFAULT_WORKFLOW,
 			yes: false,
 		});
@@ -89,6 +94,7 @@ describe("parseArgs", () => {
 		assert.equal(options.workflow, "publish.yaml");
 		assert.equal(parseArgs(["-h"]).help, true);
 		assert.equal(parseArgs(["--environment", "npm"]).environment, "npm");
+		assert.equal(parseArgs(["--skip-access-check"]).skipAccessCheck, true);
 	});
 
 	it("rejects a workflow given as a path, since npm matches the bare filename", () => {
@@ -352,6 +358,69 @@ describe("selectPackages and sharedRepository", () => {
 			() => sharedRepository([pkg(), pkg({ repository: "acme/other" })]),
 			/different repositories/,
 		);
+	});
+});
+
+describe("write access", () => {
+	const answer = (stdout, status = 0) => ({ status, stdout, stderr: "" });
+
+	it("reads npm's collaborator list", () => {
+		assert.deepEqual(parseCollaborators(answer('{\n  "resq-eng": "read-write"\n}\n')), {
+			"resq-eng": "read-write",
+		});
+		assert.deepEqual(parseCollaborators(answer('{"a":"read-write","b":"read-only","c":7}')), {
+			a: "read-write",
+			b: "read-only",
+		});
+	});
+
+	it("gives no answer when npm failed or printed something else", () => {
+		assert.equal(parseCollaborators(answer("", 1)), null);
+		assert.equal(parseCollaborators(answer("not json")), null);
+		assert.equal(parseCollaborators(answer('["resq-eng"]')), null);
+		assert.equal(parseCollaborators(answer("null")), null);
+	});
+
+	it("needs read-write, matched case-insensitively", () => {
+		const collaborators = { "resq-eng": "read-write", reader: "read-only" };
+		assert.equal(hasWriteAccess(collaborators, "resq-eng"), true);
+		assert.equal(hasWriteAccess(collaborators, "RESQ-ENG"), true);
+		assert.equal(hasWriteAccess(collaborators, "reader"), false);
+		assert.equal(hasWriteAccess(collaborators, "outsider"), false);
+		assert.equal(hasWriteAccess(null, "resq-eng"), null);
+	});
+
+	it("lists who can write, sorted", () => {
+		assert.deepEqual(writersOf({ zed: "read-write", amy: "read-write", bob: "read-only" }), [
+			"amy",
+			"zed",
+		]);
+		assert.deepEqual(writersOf(null), []);
+	});
+});
+
+describe("npmErrorSummary", () => {
+	it("picks npm's code and message instead of the log path", () => {
+		const output = [
+			"npm notice npm tokens that bypass 2FA are being restricted",
+			"npm error code E403",
+			"npm error 403 403 Forbidden - GET https://registry.npmjs.org/-/package/@acme%2fui/trust",
+			"npm error 403 In most cases, you or one of your dependencies are requesting",
+			"npm error A complete log of this run can be found in: /home/u/.npm/_logs/x-debug-0.log",
+		].join("\n");
+		assert.equal(
+			npmErrorSummary(output),
+			"E403: 403 Forbidden - GET https://registry.npmjs.org/-/package/@acme%2fui/trust",
+		);
+	});
+
+	it("handles the older npm ERR! prefix, a bare code, and output without an npm error", () => {
+		assert.equal(
+			npmErrorSummary("npm ERR! code E404\nnpm ERR! 404 Not Found"),
+			"E404: 404 Not Found",
+		);
+		assert.equal(npmErrorSummary("npm error code EOTP\n"), "EOTP");
+		assert.equal(npmErrorSummary("something\nwent wrong\n"), "went wrong");
 	});
 });
 

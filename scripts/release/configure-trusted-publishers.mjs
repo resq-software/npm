@@ -92,6 +92,10 @@ Options:
   --environment <name>
                      Also require this GitHub environment. Only for a release
                      job that runs in one (see .github/RELEASING.md).
+  --skip-access-check
+                     Try every package even when npm does not list your
+                     account with write access to it, e.g. for access that
+                     comes through an npm org team.
   --yes, -y          Do not ask for confirmation.
   --help, -h         Show this help.`;
 
@@ -103,7 +107,7 @@ Options:
  * Parses the command line.
  *
  * @param {readonly string[]} argv - Arguments after the script path.
- * @returns {{ all: boolean, dryRun: boolean, environment: string, help: boolean, packages: string[], workflow: string, yes: boolean }}
+ * @returns {{ all: boolean, dryRun: boolean, environment: string, help: boolean, packages: string[], skipAccessCheck: boolean, workflow: string, yes: boolean }}
  *   The parsed options. `environment` is empty when none is required.
  * @throws {Error} On an unknown flag, a flag missing its value, a workflow
  *   that is not a bare `.yml`/`.yaml` filename, or an empty environment name.
@@ -112,6 +116,7 @@ export function parseArgs(argv) {
 	let all = false;
 	let dryRun = false;
 	let help = false;
+	let skipAccessCheck = false;
 	let yes = false;
 	let workflow = DEFAULT_WORKFLOW;
 	let environment = "";
@@ -143,6 +148,9 @@ export function parseArgs(argv) {
 			case "-h":
 				help = true;
 				break;
+			case "--skip-access-check":
+				skipAccessCheck = true;
+				break;
 			case "--yes":
 			case "-y":
 				yes = true;
@@ -169,7 +177,7 @@ export function parseArgs(argv) {
 		);
 	}
 
-	return { all, dryRun, environment, help, packages, workflow, yes };
+	return { all, dryRun, environment, help, packages, skipAccessCheck, workflow, yes };
 }
 
 /**
@@ -340,7 +348,7 @@ export function classifyTrust(configs, { repository, workflow, environment = "" 
 export function parseRegistryVersions({ status, stdout, stderr }) {
 	if (status !== 0) {
 		if (/\bE404\b/.test(`${stdout}\n${stderr}`)) return null;
-		throw new Error(`npm view failed: ${lastLine(stderr || stdout)}`);
+		throw new Error(`npm view failed: ${npmErrorSummary(stderr || stdout)}`);
 	}
 	const parsed = JSON.parse(stdout.trim() === "" ? "[]" : stdout);
 	// npm prints a bare string when there is exactly one version.
@@ -348,6 +356,80 @@ export function parseRegistryVersions({ status, stdout, stderr }) {
 	if (Array.isArray(parsed) && parsed.every((version) => typeof version === "string"))
 		return parsed;
 	throw new Error("npm view returned versions in an unexpected shape");
+}
+
+/**
+ * Reads the answer to `npm access list collaborators <name> --json`.
+ *
+ * @param {{ status: number, stdout: string }} result - The finished npm command.
+ * @returns {Record<string, string> | null} Each account npm lists, with its
+ *   access (`read-write` or `read-only`), or `null` if npm gave no usable answer.
+ */
+export function parseCollaborators({ status, stdout }) {
+	if (status !== 0) return null;
+	try {
+		const parsed = JSON.parse(stdout);
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		return Object.fromEntries(
+			Object.entries(parsed).filter(([, access]) => typeof access === "string"),
+		);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Says whether npm lists `user` with write access to a package. Creating, and
+ * even listing, a package's trusted publishers needs write access; without it
+ * the registry answers 403 Forbidden.
+ *
+ * @param {Record<string, string> | null} collaborators - From {@link parseCollaborators}.
+ * @param {string} user - The logged-in npm user.
+ * @returns {boolean | null} `null` when npm's answer is unknown.
+ */
+export function hasWriteAccess(collaborators, user) {
+	if (collaborators === null) return null;
+	return Object.entries(collaborators).some(
+		([name, access]) => name.toLowerCase() === user.toLowerCase() && access === "read-write",
+	);
+}
+
+/**
+ * Lists the accounts npm shows with write access to a package.
+ *
+ * @param {Record<string, string> | null} collaborators - From {@link parseCollaborators}.
+ * @returns {string[]} The account names, sorted.
+ */
+export function writersOf(collaborators) {
+	return Object.entries(collaborators ?? {})
+		.filter(([, access]) => access === "read-write")
+		.map(([name]) => name)
+		.sort();
+}
+
+/**
+ * Picks npm's own error out of its output: the code and the message after it,
+ * rather than the "A complete log of this run" line npm prints last.
+ *
+ * @param {string} text - npm's output.
+ * @returns {string} For example `E403: 403 Forbidden - GET https://…`, or the
+ *   last line when the output holds no npm error.
+ */
+export function npmErrorSummary(text) {
+	const prefix = /^npm (?:error|ERR!) /;
+	const lines = String(text)
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => prefix.test(line));
+	const codeLine = lines.find((line) => /^npm (?:error|ERR!) code /.test(line));
+	if (codeLine === undefined) return lastLine(text);
+	const code = codeLine.replace(/^npm (?:error|ERR!) code /, "");
+	const detail = lines.find(
+		(line) => !/^npm (?:error|ERR!) (?:code |A complete log|Log files)/.test(line),
+	);
+	// npm repeats the HTTP status: "403 403 Forbidden - GET …".
+	const message = detail?.replace(prefix, "").replace(/^(\d{3}) \1 /, "$1 ");
+	return message ? `${code}: ${message}` : code;
 }
 
 /**
@@ -600,7 +682,7 @@ function listTrust(name) {
 			ok: false,
 			reason: /one-time pass|EOTP|\botp\b/i.test(output)
 				? "npm wants 2FA before it lists publishers; it will ask while creating instead"
-				: lastLine(output),
+				: npmErrorSummary(output),
 		};
 	}
 	try {
@@ -673,7 +755,10 @@ async function configurePackage(pkg, { repository, workflow, environment, dryRun
 		console.log(`  ✓ now trusts ${workflow}`);
 		return "created";
 	}
-	console.log(`  ✖ npm trust exited with status ${result.status}`);
+	console.log(`  ✖ npm trust exited with status ${result.status}; npm's error is above.`);
+	console.log(
+		`    403 Forbidden means your npm account has no write access to ${pkg.name}: see \`${printableCommand(["access", "list", "collaborators", pkg.name, ...registryArgs(pkg.name)])}\`.`,
+	);
 	if (trust?.status === "other" || trust === undefined) {
 		console.log(
 			"    If npm says a trusted publisher already exists, the registry allows only one per package.\n" +
@@ -742,10 +827,21 @@ async function main(argv) {
 		console.log(`  ${action === "configure" ? "+" : "-"} ${pkg.name.padEnd(nameWidth)}  ${reason}`);
 	}
 
-	const targets = plans.filter(({ action }) => action === "configure");
-	if (targets.length === 0) {
+	const planned = plans.filter(({ action }) => action === "configure");
+	if (planned.length === 0) {
 		console.log("\nNothing to configure.");
 		return 0;
+	}
+
+	const user = loggedIn ? whoami.stdout.trim() : "";
+	const denied = user && !options.skipAccessCheck ? packagesWithoutWriteAccess(planned, user) : [];
+	if (denied.length > 0) printAccessHelp(denied, user, planned.length);
+	const targets = planned.filter(({ pkg }) => !denied.some((entry) => entry.pkg === pkg));
+	if (targets.length === 0) return 1;
+	if (denied.length > 0) {
+		console.log(
+			`\nContinuing with the ${targets.length} package(s) npm lists you as able to write.`,
+		);
 	}
 
 	if (!options.dryRun && !options.yes) {
@@ -796,7 +892,52 @@ async function main(argv) {
 			"\nNext: publish within 2 days. Merge the release PR, or re-run the failed Release workflow run.",
 		);
 	}
-	return namesWith("attention").length + namesWith("failed").length > 0 ? 1 : 0;
+	const problems = namesWith("attention").length + namesWith("failed").length + denied.length;
+	return problems > 0 ? 1 : 0;
+}
+
+/**
+ * Finds the planned packages npm does not list `user` as able to write. A
+ * package whose collaborators npm will not show is left in, not guessed at.
+ */
+function packagesWithoutWriteAccess(planned, user) {
+	return planned.flatMap(({ pkg }) => {
+		const collaborators = parseCollaborators(
+			runNpm(["access", "list", "collaborators", pkg.name, "--json", ...registryArgs(pkg.name)]),
+		);
+		return hasWriteAccess(collaborators, user) === false
+			? [{ pkg, writers: writersOf(collaborators) }]
+			: [];
+	});
+}
+
+function printAccessHelp(denied, user, plannedCount) {
+	console.log(
+		`\nAccess: npm lists no write access for ${user} on ${denied.length} of the ${plannedCount} package(s) above.`,
+	);
+	// Not Map.groupBy: npm 11 still runs on Node 20, which lacks it.
+	const byWriters = new Map();
+	for (const entry of denied) {
+		const key = entry.writers.join(", ") || "nobody it shows";
+		byWriters.set(key, [...(byWriters.get(key) ?? []), entry]);
+	}
+	for (const [writers, entries] of byWriters) {
+		console.log(`  write access: ${writers}`);
+		console.log(`    ${entries.map(({ pkg }) => pkg.name).join(", ")}`);
+	}
+	const registry = ["--registry", REGISTRY];
+	console.log(
+		[
+			"Creating a trusted publisher needs write access to the package; without it npm answers 403 Forbidden.",
+			"Either:",
+			"  - log in as an account with write access, then run this again:",
+			`      ${printableCommand(["logout", ...registry])}`,
+			`      ${printableCommand(["login", ...registry])}`,
+			`  - or have one of those accounts give ${user} access to each package, then run this again:`,
+			`      ${printableCommand(["owner", "add", user, "<package>", ...registry])}`,
+			"If your access comes through an npm org team that npm does not list here, run this again with --skip-access-check.",
+		].join("\n"),
+	);
 }
 
 function parseRegistryVersionsFor(name) {
