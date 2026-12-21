@@ -212,6 +212,16 @@ describe("fetcher – baseUrl", () => {
 		expect(requests[0]?.url.endsWith("/v1/x")).toBe(true);
 	}, 2_000);
 
+	it.each([
+		["a query", "https://api.test/v1?tenant=one"],
+		["a fragment", "https://api.test/v1#section"],
+	])("rejects a base with %s, which would swallow the path", async (_label, baseUrl) => {
+		const { requests, layer } = recordingClient(okJson);
+		const error = await failure(fetcher("/users", "GET", { baseUrl }), layer);
+		expect(error.message).toBe("Invalid baseUrl: base URL must not contain a query or fragment");
+		expect(requests).toHaveLength(0);
+	});
+
 	it("turns a throwing base function into a FetcherError with the cause attached", async () => {
 		const { layer } = recordingClient(okJson);
 		const boom = new Error("config missing");
@@ -268,6 +278,10 @@ describe("fetcher – originHeaders", () => {
 		["a fragment", "https://app.test#x"],
 		["credentials", "https://user:pass@app.test"],
 		["a non-http scheme", "ftp://app.test"],
+		["a path that dot segments hide", "https://app.test/admin/.."],
+		["an encoded dot segment", "https://app.test/%2e/"],
+		["a backslash path", "https://app.test\\admin"],
+		["surrounding whitespace", " https://app.test/\n"],
 	])("rejects a key with %s before sending, without echoing secrets", async (_label, key) => {
 		const { requests, layer } = recordingClient(okJson);
 		const error = await failure(
@@ -634,6 +648,14 @@ describe("fetcher – upstream body bounds", () => {
 		expect(error.message).toBe(`HTTP 500: ${"x".repeat(2_000)}...`);
 	});
 
+	it("never splits a surrogate pair at the cap", async () => {
+		const { layer } = recordingClient((req) =>
+			respond(req, `${"a".repeat(1_999)}\u{1F600}tail`, { status: 500 }),
+		);
+		const error = await failure(fetcher("https://api.test/x"), layer);
+		expect(error.message).toBe(`HTTP 500: ${"a".repeat(1_999)}...`);
+	});
+
 	it("honours a smaller maxErrorBodyChars", async () => {
 		const { layer } = recordingClient((req) => respond(req, "abcdefghijklmnop", { status: 502 }));
 		const error = await failure(
@@ -793,6 +815,25 @@ describe("fetcher – checked redirects over a real socket", () => {
 		expect(seen.map((s) => s.path)).toEqual(["/start", "/landing"]);
 		expect(seen[0]?.headers["x-bypass"]).toBe("secret-token");
 		expect(seen[1]?.headers["x-bypass"]).toBeUndefined();
+	});
+
+	it("keeps RequestInit's Authorization off a cross-origin redirect target with the fetch client", async () => {
+		await Effect.runPromise(
+			Effect.provide(
+				Effect.provideService(
+					fetcher(`http://127.0.0.1:${port}/start`, "GET", {
+						allowedHosts: ["127.0.0.1", "localhost"],
+					}),
+					FetchHttpClient.RequestInit,
+					{ headers: { authorization: "Bearer init" } },
+				),
+				FetchHttpClient.layer,
+			),
+		);
+		expect(seen.map((s) => [s.path, s.headers.authorization])).toEqual([
+			["/start", "Bearer init"],
+			["/landing", undefined],
+		]);
 	});
 
 	it("never reaches a redirect target outside allowedHosts with the fetch client", async () => {
@@ -984,6 +1025,22 @@ describe("fetcher – redirect limits", () => {
 	});
 });
 
+describe("fetcher – every response of an attempt is released when it ends", () => {
+	it("aborts each hop's transport signal after giving up on a redirect, on any backend", async () => {
+		const signals: AbortSignal[] = [];
+		const client = HttpClient.make((req, _url, signal) => {
+			signals.push(signal);
+			return redirectTo(req, `/hop${signals.length}`);
+		});
+		await failure(
+			fetcher("https://api.test/x", "GET", { allowedHosts: ["api.test"], maxRedirects: 2 }),
+			Layer.succeed(HttpClient.HttpClient, client),
+		);
+		expect(signals).toHaveLength(3);
+		expect(signals.map((signal) => signal.aborted)).toEqual([true, true, true]);
+	});
+});
+
 describe("fetcher – RequestInit reaching the transport", () => {
 	const initRecorder = () => {
 		const seen: Array<Option.Option<RequestInit>> = [];
@@ -1013,6 +1070,59 @@ describe("fetcher – RequestInit reaching the transport", () => {
 			run(fetcher("/x", "GET", { originHeaders: { "https://app.test": { "x-k": "v" } } }), layer),
 		);
 		expect(seen).toEqual([Option.some({ redirect: "manual" })]);
+	});
+
+	it("moves RequestInit headers onto the request, so credentials stop at the origin", async () => {
+		const seen: Array<{ url: string; auth: string | undefined; init: Option.Option<RequestInit> }> =
+			[];
+		const client = HttpClient.make((req) =>
+			Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (init) => {
+				seen.push({ url: req.url, auth: req.headers.authorization, init });
+				return originOf(req) === "https://a.test"
+					? redirectTo(req, "https://b.test/y")
+					: okJson(req);
+			}),
+		);
+		await run(
+			Effect.provideService(
+				fetcher("https://a.test/x", "GET", {
+					headers: { "x-own": "1" },
+					originHeaders: { "https://a.test": { "x-k": "v" } },
+				}),
+				FetchHttpClient.RequestInit,
+				{ credentials: "include", headers: { authorization: "Bearer init", "x-own": "init" } },
+			),
+			Layer.succeed(HttpClient.HttpClient, client),
+		);
+		expect(seen.map((s) => [s.url, s.auth])).toEqual([
+			["https://a.test/x", "Bearer init"],
+			["https://b.test/y", undefined],
+		]);
+		// No hop gets the headers back through RequestInit.
+		expect(seen.map((s) => s.init)).toEqual([
+			Option.some({ credentials: "include", redirect: "manual" }),
+			Option.some({ credentials: "include", redirect: "manual" }),
+		]);
+	});
+
+	it("keeps the request's own header over a RequestInit header of the same name", async () => {
+		const values: Array<string | undefined> = [];
+		const client = HttpClient.make((req) => {
+			values.push(req.headers["x-own"]);
+			return okJson(req);
+		});
+		await run(
+			Effect.provideService(
+				fetcher("https://api.test/x", "GET", {
+					headers: { "x-own": "request" },
+					allowedHosts: ["api.test"],
+				}),
+				FetchHttpClient.RequestInit,
+				{ headers: { "x-own": "init" } },
+			),
+			Layer.succeed(HttpClient.HttpClient, client),
+		);
+		expect(values).toEqual(["request"]);
 	});
 
 	it("leaves RequestInit untouched without host lists or origin headers", async () => {

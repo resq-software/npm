@@ -30,9 +30,10 @@
 import { Effect, Option } from "effect";
 import {
 	FetchHttpClient,
+	Headers,
 	HttpClient,
 	HttpClientError,
-	type HttpClientRequest,
+	HttpClientRequest,
 	HttpClientResponse,
 } from "effect/http";
 
@@ -205,20 +206,37 @@ export const clientForMode = (
 };
 
 /**
- * Runs `effect` with `FetchHttpClient.RequestInit` set to `redirect: "manual"`
- * when `mode` is not `transport`, keeping any other `RequestInit` fields already
- * provided. Clients that are not fetch-based ignore it; Node's `http` client
- * does not follow redirects to begin with, so in `follow` mode it now follows
- * them, checked.
+ * Sends `request` through `client` under `mode`.
+ *
+ * Outside `transport` mode, `fetch` is asked not to follow redirects
+ * (`FetchHttpClient.RequestInit` gets `redirect: "manual"`, keeping the
+ * caller's other fields), so that the redirect follower sees every hop. The
+ * caller's `RequestInit.headers` are moved onto the request (its own headers
+ * still win): the transport would otherwise add them to every hop, `Authorization`
+ * included, even after a hop leaves the origin, where the follower strips the
+ * request's credentials.
+ *
+ * Clients that are not fetch-based ignore `RequestInit`; Node's `http` client
+ * never followed redirects, so in `follow` mode it now follows them, checked.
  */
-export const withRedirectMode =
-	(mode: RedirectMode) =>
-	<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-		mode === "transport"
-			? effect
-			: Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (init) =>
-					Effect.provideService(effect, FetchHttpClient.RequestInit, {
-						...Option.getOrElse(init, () => ({})),
-						redirect: "manual",
-					}),
-				);
+export const executeWithRedirectMode = <E, R>(
+	client: HttpClient.HttpClient.With<E, R>,
+	request: HttpClientRequest.HttpClientRequest,
+	mode: RedirectMode,
+): Effect.Effect<HttpClientResponse.HttpClientResponse, E, R> => {
+	if (mode === "transport") return client.execute(request);
+	return Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (provided) => {
+		const { headers: initHeaders, ...init } = Option.getOrElse(provided, (): RequestInit => ({}));
+		const outgoing =
+			initHeaders === undefined
+				? request
+				: HttpClientRequest.setHeaders(
+						request,
+						Headers.merge(Headers.fromInput(initHeaders as Headers.Input), request.headers),
+					);
+		return Effect.provideService(client.execute(outgoing), FetchHttpClient.RequestInit, {
+			...init,
+			redirect: "manual",
+		});
+	});
+};

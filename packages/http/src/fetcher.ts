@@ -63,6 +63,7 @@ import { findInvalidNumericOption } from "./options.js";
 import {
 	clientForMode,
 	DEFAULT_MAX_REDIRECTS,
+	executeWithRedirectMode,
 	heldResponseOf,
 	isRedirectStatus,
 	type PrepareRequest,
@@ -70,7 +71,6 @@ import {
 	RedirectRefusal,
 	redirectRefusalOf,
 	releaseBody,
-	withRedirectMode,
 } from "./redirect.js";
 import {
 	appendQueryString,
@@ -1509,12 +1509,15 @@ const executeFetch = <T>(
 						yield* Effect.annotateCurrentSpan({ "http.request.resend_count": attempt - 1 });
 					}
 
-					// A fresh client per attempt: the hop counter in `prepare` restarts.
-					const sender = clientForMode(
-						client,
-						redirectMode,
-						maxRedirects,
-						makePrepare(target, originEntries, options),
+					// A fresh client per attempt: the hop counter in `prepare` restarts. Its
+					// requests belong to the attempt's scope (see `Effect.scoped` below).
+					const sender = HttpClient.withScope(
+						clientForMode(
+							client,
+							redirectMode,
+							maxRedirects,
+							makePrepare(target, originEntries, options),
+						),
 					);
 
 					// The per-attempt timeout bounds headers AND body: a server that sends
@@ -1523,13 +1526,10 @@ const executeFetch = <T>(
 					let receivedHeaders: HttpHeaders.Headers | undefined;
 					const rawData: unknown = yield* pipe(
 						pipe(
-							sender
-								.execute(req)
-								.pipe(
-									withRedirectMode(redirectMode),
-									Effect.provideService(UrlParams.CurrentRedactedNames, redactedQueryNames),
-									Effect.provideService(HttpHeaders.CurrentRedactedNames, redactedHeaderNames),
-								),
+							executeWithRedirectMode(sender, req, redirectMode).pipe(
+								Effect.provideService(UrlParams.CurrentRedactedNames, redactedQueryNames),
+								Effect.provideService(HttpHeaders.CurrentRedactedNames, redactedHeaderNames),
+							),
 							Effect.catch(
 								(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherError> => {
 									if (error instanceof FetcherError) return Effect.fail(error);
@@ -1580,6 +1580,10 @@ const executeFetch = <T>(
 									);
 								}),
 							),
+							// When the attempt ends (parsed, failed or timed out), every response it
+							// received, redirect hops included, is released on any HttpClient
+							// backend, not only those whose bodies `releaseBody` can cancel.
+							Effect.scoped,
 						),
 						(eff) => withTimeout(eff, timeout, safeUrl, attempt, () => received),
 					);

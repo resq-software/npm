@@ -81,7 +81,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
-| `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths. A function is called on every run; returning `undefined` falls back to the default |
+| `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
 | `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding) |
@@ -106,7 +106,7 @@ get("/api/data", {
 });
 ```
 
-Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spelling and default ports are normalised, so `"HTTPS://Preview.Example.com:443/"` is the same key. A different scheme, port or subdomain, or a trailing-dot host, never matches. A key with a path, query, fragment or credentials fails the call before anything is sent. Origin headers are applied after `headers` and win on a clash, and their values never appear in error messages.
+Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spelling and default ports are normalised, so `"HTTPS://Preview.Example.com:443/"` is the same key. A different scheme, port or subdomain, or a trailing-dot host, never matches. A key with a path, query, fragment or credentials fails the call before anything is sent; the key is checked as written, so a path that the URL parser would collapse (`/admin/..`, `/%2e/`, a backslash) is rejected too. Origin headers are applied after `headers` and win on a clash, and their values never appear in error messages.
 
 ### Redirects
 
@@ -114,9 +114,9 @@ Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spel
 
 - The transport is told not to follow (`redirect: "manual"`), and the fetcher follows each hop itself, up to `maxRedirects` (default `20`, as in `fetch`). Only `301`, `302`, `303`, `307` and `308` are followed, as in `fetch`; another `3xx` (`300`, `304`, ...) is an ordinary response even with a `Location`.
 - Every hop is checked against the host lists before it is requested. A hop to the trusted origin (the base URL's, or the page's) of an unchecked relative request remains exempt, as that request was. With `baseUrl: ""` on a server there is no trusted origin, so every request is checked, the first one included.
-- Origin headers are added only to hops on a matching origin. `Authorization`, `Proxy-Authorization` and `Cookie` are dropped once a hop leaves the origin, and `303` (or `301`/`302` after a `POST`) switches to `GET` without the body, as `fetch` does.
+- Origin headers are added only to hops on a matching origin. `Authorization`, `Proxy-Authorization` and `Cookie` are dropped once a hop leaves the origin, and `303` (or `301`/`302` after a `POST`) switches to `GET` without the body, as `fetch` does. Headers in a provided `FetchHttpClient.RequestInit` are moved onto the first request (its own headers win on a clash), because the transport would otherwise add them to every hop; they are then dropped across origins like the rest.
 - A hop to a scheme other than `http`/`https` is refused, as `fetch` refuses it.
-- A refused hop, or one past `maxRedirects`, fails the call with a `FetcherError` that is never retried. The body of a redirect that is not followed is released at once, so its connection is not held.
+- A refused hop, or one past `maxRedirects`, fails the call with a `FetcherError` that is never retried. The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
 
 Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists leaves redirects to the browser. Requests without these options are unchanged everywhere.
 
@@ -187,7 +187,7 @@ Thrown on network errors, timeouts, deadlines, and non-2xx responses.
 | Property | Type | Description |
 |----------|------|-------------|
 | `_tag` | `"FetcherError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
-| `message` | `string` | Error description. A non-2xx message embeds at most `maxErrorBodyChars` of the upstream body, with control and bidirectional-override characters replaced by spaces |
+| `message` | `string` | Error description. A non-2xx message embeds at most `maxErrorBodyChars` of the upstream body (never splitting a surrogate pair), with control and bidirectional-override characters replaced by spaces |
 | `url` | `string` | The **redacted** request URL: userinfo, sensitive query values and sensitive fragment values are replaced with `REDACTED`. The real URL is only ever sent on the wire |
 | `status` | `number?` | HTTP status code (on a deadline error: the last failed attempt's status) |
 | `responseData` | `unknown?` | Response body if available: parsed JSON, or `{ originalError, responseText }` for an unparseable 2xx body (`responseText` capped at `maxErrorBodyChars`). **May contain sensitive upstream data and is not redacted** |

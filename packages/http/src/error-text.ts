@@ -39,11 +39,17 @@ export const MESSAGE_SNIPPET_CHARS = 200;
 const UNSAFE_IN_LOGS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
 
 /**
- * Returns `text` cut to at most `max` characters, with `...` appended when
- * anything was cut. `Infinity` keeps the whole text.
+ * Returns `text` cut to at most `max` UTF-16 code units, with `...` appended
+ * when anything was cut. The cut never splits a surrogate pair (it backs off one
+ * unit instead), so valid text stays well-formed. `Infinity` keeps the whole text.
  */
-export const capText = (text: string, max: number): string =>
-	text.length > max ? `${text.slice(0, max)}...` : text;
+export const capText = (text: string, max: number): string => {
+	if (text.length <= max) return text;
+	let end = max;
+	const last = text.charCodeAt(end - 1);
+	if (last >= 0xd800 && last <= 0xdbff) end--;
+	return `${text.slice(0, end)}...`;
+};
 
 /**
  * Prepares upstream text for an error message: replaces each character that

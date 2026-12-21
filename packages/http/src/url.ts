@@ -210,6 +210,10 @@ export const resolveBaseUrl = (
 	if (!isAbsoluteHttpUrl(base) || !canParse(base)) {
 		return { ok: false, reason: "base URL must be an absolute http(s) URL" };
 	}
+	// Paths are joined as text, so a query or fragment would swallow them.
+	if (base.includes("?") || base.includes("#")) {
+		return { ok: false, reason: "base URL must not contain a query or fragment" };
+	}
 	return { ok: true, base };
 };
 
@@ -356,12 +360,19 @@ export type CompiledOriginHeaders = ReadonlyArray<
 >;
 
 /**
+ * `scheme://authority`, optionally followed by one `/`. Checked on the key as
+ * written, because the URL parser would turn `/admin/..`, `/%2e/` or `\` into
+ * a bare `/` and hide the path.
+ */
+const BARE_ORIGIN_SHAPE = /^[a-z][a-z\d+.-]*:\/\/[^/\\?#]*\/?$/i;
+
+/**
  * Normalises an {@link OriginHeaders} key to its origin.
  *
  * @returns The origin, or `undefined` when the key is not a bare `http(s)` origin.
  */
 const normaliseOriginKey = (key: string): string | undefined => {
-	if (!isAbsoluteHttpUrl(key) || key.includes("?") || key.includes("#")) return undefined;
+	if (!BARE_ORIGIN_SHAPE.test(key) || !isAbsoluteHttpUrl(key)) return undefined;
 	let parsed: URL;
 	try {
 		parsed = new URL(key);
