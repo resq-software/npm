@@ -587,20 +587,24 @@ const normaliseHost = (hostname: string, mode: "allow" | "block" = "block"): str
 };
 
 /**
- * Replaces the raw request URL in `message` with its redacted form and redacts any
- * other absolute URL it embeds (transport errors format the request URL into their
- * message, redacted only by Effect's own, narrower defaults).
+ * Replaces each raw request URL in `message` with its redacted form, in order,
+ * then redacts any other absolute URL it embeds. Transport errors format the
+ * request URL into their message, and a custom client may echo it in its own
+ * description. Pass the full URL before the wire URL (the full URL minus its
+ * fragment), so a relative URL is found in either spelling: the absolute-URL
+ * pattern cannot catch a relative one.
  */
 const scrubUrls = (
 	message: string,
-	rawUrl: string,
-	safeUrl: string,
+	replacements: ReadonlyArray<readonly [raw: string, safe: string]>,
 	names: ReadonlyArray<string | RegExp>,
 ): string =>
-	(rawUrl === "" ? message : message.split(rawUrl).join(safeUrl)).replace(
-		/https?:\/\/[^\s"'<>)\]]+/gi,
-		(candidate) => redactUrlWithPatterns(candidate, names),
-	);
+	replacements
+		.reduce(
+			(text, [raw, safe]) => (raw === "" || raw === safe ? text : text.split(raw).join(safe)),
+			message,
+		)
+		.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (candidate) => redactUrlWithPatterns(candidate, names));
 
 /**
  * Failure recorded on the tracing span in place of the real {@link FetcherError} /
@@ -1113,18 +1117,28 @@ export function fetcher<T = unknown>(
 			...DEFAULT_REDACTED_HEADER_NAMES,
 		];
 		const safeUrl = redactUrlWithPatterns(url, redactedQueryNames);
-		const scrub = (message: string): string => scrubUrls(message, url, safeUrl, redactedQueryNames);
+		// A fragment is never sent on the wire (the request target excludes it and
+		// fetch drops it), so the request carries the URL without it. That also keeps
+		// it out of the HttpClient's own span and error messages, whose redaction
+		// covers only the query string.
+		const hashIndex = url.indexOf("#");
+		const wireUrl = hashIndex === -1 ? url : url.slice(0, hashIndex);
+		const safeWireUrl = redactUrlWithPatterns(wireUrl, redactedQueryNames);
+		const scrub = (message: string): string =>
+			scrubUrls(
+				message,
+				[
+					[url, safeUrl],
+					[wireUrl, safeWireUrl],
+				],
+				redactedQueryNames,
+			);
 
 		return yield* Effect.gen(function* () {
 			const client = yield* HttpClient.HttpClient;
 			let attempt = 0;
 
-			// A fragment is never sent on the wire (the request target excludes it and
-			// fetch drops it), so leave it out of the request. That also keeps it out
-			// of the HttpClient's own span and error messages, whose redaction covers
-			// only the query string.
-			const hashIndex = url.indexOf("#");
-			let req = buildRequest(method, hashIndex === -1 ? url : url.slice(0, hashIndex));
+			let req = buildRequest(method, wireUrl);
 
 			if (body != null && (method === "POST" || method === "PUT" || method === "PATCH")) {
 				if (body instanceof FormData) {

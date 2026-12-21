@@ -2071,6 +2071,47 @@ describe("fetcher – tracing & secret redaction", () => {
 		}
 	});
 
+	it("redacts a relative URL with a fragment in transport error messages", async () => {
+		const requestedUrls: string[] = [];
+		const clientLayer = makeClient((request) => {
+			requestedUrls.push(request.url);
+			return Effect.fail(
+				new HttpClientError.HttpClientError({
+					// Some clients put the URL they were given into their own description.
+					reason: new HttpClientError.TransportError({
+						request,
+						description: `connect fail for ${request.url}`,
+					}),
+				}),
+			);
+		});
+
+		// In a browser the base URL is "", so the path stays relative and the
+		// absolute-URL fallback in the scrubber cannot catch it.
+		vi.stubGlobal("window", {});
+		vi.stubGlobal("location", {
+			href: "https://app.example.com/page",
+			origin: "https://app.example.com",
+			pathname: "/page",
+		});
+		let error: FetcherError | FetcherValidationError;
+		try {
+			error = await Effect.runPromise(
+				Effect.flip(fetcher("/api/data?token=tok-secret&page=2#section")).pipe(
+					Effect.provide(clientLayer),
+				),
+			);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+
+		// The fragment never reaches the client, so its error names the URL without it.
+		expect(requestedUrls.every((u) => !u.includes("#"))).toBe(true);
+		expect(requestedUrls.some((u) => u.includes("tok-secret"))).toBe(true);
+		expect(error.message).not.toContain("tok-secret");
+		expect(error.url).toBe("/api/data?token=REDACTED&page=2#section");
+	});
+
 	it("leaves a plain anchor fragment untouched in FetcherError.url", async () => {
 		const clientLayer = makeClient((req) =>
 			Effect.succeed(HttpClientResponse.fromWeb(req, new Response("no", { status: 403 }))),
