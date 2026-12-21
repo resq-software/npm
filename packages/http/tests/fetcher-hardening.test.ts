@@ -35,7 +35,7 @@ import {
 	type FetcherValidationError,
 	fetcher,
 	type RetryContext,
-} from "../src/fetcher.js";
+} from "../src/index.js";
 
 //#region Helpers
 

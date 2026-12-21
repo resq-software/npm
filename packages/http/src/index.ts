@@ -42,34 +42,20 @@
  * ```
  */
 
+export type { FetcherErrorMetadata, FetcherValidationErrorMetadata } from "./errors.js";
+export { FetcherError, FetcherValidationError } from "./errors.js";
+export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
-	BaseUrl,
-	FetcherErrorMetadata,
 	FetcherOptions,
-	FetcherValidationErrorMetadata,
 	Headers,
-	HostPattern,
 	HttpMethod,
 	JsonValue,
-	OriginHeaders,
 	QueryParams,
 	RequestBody,
 	RetryContext,
-} from "./fetcher.js";
-export {
-	createApiResponseSchema,
-	createPaginatedSchema,
-	del,
-	FetcherError,
-	FetcherValidationError,
-	fetcher,
-	get,
-	head,
-	options,
-	patch,
-	post,
-	put,
-} from "./fetcher.js";
+} from "./types.js";
+export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";
 export type { HttpRedactionOptions } from "./observability.js";
 export {
 	createHttpRedactionLayer,

@@ -39,7 +39,7 @@ import {
 	patch,
 	post,
 	put,
-} from "../src/fetcher.js";
+} from "../src/index.js";
 import { redactingEveryUrlParam } from "../src/observability.js";
 
 /**

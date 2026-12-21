@@ -1,0 +1,225 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @fileoverview Pre-flight checks for a fetcher call, all before any I/O:
+ * validates the numeric options and origin-header keys, resolves the base URL
+ * and request target, and applies the host allow/block lists and URL-scheme rule.
+ *
+ * @module @resq-systems/http/preflight
+ */
+
+import { Effect } from "effect";
+import { FetcherError } from "./errors.js";
+import { redactUrl } from "./observability.js";
+import { findInvalidNumericOption } from "./options.js";
+import { hasPageContext } from "./runtime.js";
+import type { FetcherOptions, QueryParams } from "./types.js";
+import {
+	appendQueryString,
+	type CompiledOriginHeaders,
+	checkHostPolicy,
+	compileOriginHeaders,
+	isAbsoluteHttpUrl,
+	isHttpProtocol,
+	joinBaseUrl,
+	type RequestTarget,
+	resolveBaseUrl,
+	resolveRequestTarget,
+} from "./url.js";
+
+//#region Types
+
+/**
+ * Options the pre-flight checks read; none depends on the response type.
+ *
+ * @internal
+ */
+export type PreflightOptions = Pick<
+	FetcherOptions,
+	| "retries"
+	| "retryDelay"
+	| "timeout"
+	| "deadline"
+	| "maxRetryAfter"
+	| "maxErrorBodyChars"
+	| "maxRedirects"
+	| "redactedQueryParams"
+	| "baseUrl"
+	| "originHeaders"
+	| "allowedHosts"
+	| "blockedHosts"
+>;
+
+/**
+ * Result of {@link runPreflight}: a request ready to send, or why it must not be.
+ *
+ * @internal
+ */
+export type Preflight =
+	| {
+			readonly _tag: "Ready";
+			readonly target: RequestTarget;
+			readonly originEntries: CompiledOriginHeaders;
+	  }
+	| { readonly _tag: "Rejected"; readonly error: FetcherError };
+
+//#endregion
+
+//#region Constants
+
+const EMPTY = "";
+
+//#endregion
+
+//#region Internal
+
+/**
+ * Validates the options, builds and resolves the request URL, and applies the
+ * host lists, all before any I/O.
+ *
+ * @internal
+ */
+export const runPreflight = (
+	input: string,
+	options: PreflightOptions,
+	params: QueryParams | undefined,
+): Preflight => {
+	const { redactedQueryParams, allowedHosts, blockedHosts } = options;
+	const safeInput = redactUrl(input, redactedQueryParams);
+
+	const invalidOption = findInvalidNumericOption(options);
+	if (invalidOption !== undefined) return rejectPreflight(invalidOption, safeInput);
+
+	const origins = compileOriginHeaders(options.originHeaders);
+	if (!origins.ok) {
+		return rejectPreflight(
+			`Invalid originHeaders key '${redactUrl(origins.key)}': expected a bare http(s) origin such as "https://app.example.com"`,
+			safeInput,
+		);
+	}
+
+	let base: ReturnType<typeof resolveBaseUrl>;
+	try {
+		base = resolveBaseUrl(options.baseUrl);
+	} catch (error) {
+		return rejectPreflight("Failed to resolve the base URL", safeInput, error);
+	}
+	if (!base.ok) return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput);
+
+	const absoluteInput = isAbsoluteHttpUrl(input);
+	const url = appendQueryString(
+		absoluteInput ? input : joinBaseUrl(base.base, input),
+		buildQueryString(params),
+	);
+	const safeUrl = redactUrl(url, redactedQueryParams);
+
+	const target = resolveRequestTarget(url, base.base, absoluteInput);
+	if (target === undefined) return rejectPreflight(`Invalid URL: ${safeUrl}`, safeUrl);
+
+	if (target.checkHosts) {
+		// Bun's fetch reads `file:` URLs and every fetch serves `data:` ones. A target
+		// off the trusted origin must be http(s) wherever that matters: outside
+		// browsers, and whenever host lists or origin headers set a policy (an empty
+		// `file:` hostname would otherwise slip past a block-list).
+		const { protocol } = target.parsed;
+		const policy = hasHostLists(options) || origins.entries.length > 0;
+		if (!isHttpProtocol(protocol) && (policy || !hasPageContext())) {
+			return rejectPreflight(`URL scheme '${protocol}' is not allowed`, safeUrl);
+		}
+		const verdict = checkHostPolicy(target.parsed.hostname, allowedHosts, blockedHosts);
+		if (verdict !== undefined) {
+			const hostname = target.parsed.hostname;
+			return rejectPreflight(
+				verdict === "blocked"
+					? `Host '${hostname}' is blocked`
+					: `Host '${hostname}' is not allowed`,
+				safeUrl,
+			);
+		}
+	}
+
+	return { _tag: "Ready", target, originEntries: origins.entries };
+};
+
+/**
+ * Whether either host list has entries.
+ *
+ * @internal
+ */
+export const hasHostLists = (options: PreflightOptions): boolean =>
+	(options.allowedHosts?.length ?? 0) > 0 || (options.blockedHosts?.length ?? 0) > 0;
+
+/**
+ * Fails with `error` after notifying `onError` (if any). Used for failures that
+ * occur before the retry pipeline exists (invalid URL, host filters, request
+ * body encoding) so they reach `onError` exactly once, like every other final
+ * failure.
+ *
+ * The notification is suspended so it happens when the returned effect runs,
+ * once per run, never when `fetcher()` builds the effect. A throwing `onError`
+ * therefore surfaces from the running effect (as a defect, like the other
+ * `onError` call sites) instead of escaping `fetcher()` synchronously.
+ *
+ * @internal
+ */
+export const failPreflight = (
+	error: FetcherError,
+	onError?: (error: unknown) => void,
+): Effect.Effect<never, FetcherError> =>
+	Effect.suspend(() => {
+		if (onError) onError(error);
+		return Effect.fail(error);
+	});
+
+const rejectPreflight = (message: string, url: string, cause?: unknown): Preflight => ({
+	_tag: "Rejected",
+	error: new FetcherError(
+		message,
+		url,
+		undefined,
+		undefined,
+		1,
+		cause === undefined ? undefined : { cause },
+	),
+});
+
+/**
+ * Builds a query string from the provided query parameters.
+ */
+const buildQueryString = (params?: QueryParams): string => {
+	if (!params) return EMPTY;
+	const urlParams = new URLSearchParams();
+
+	Object.entries(params).forEach(([key, value]) => {
+		if (value == null) return;
+
+		if (Array.isArray(value)) {
+			value
+				.filter((item): item is string | number | boolean => item != null)
+				.forEach((item) => {
+					urlParams.append(key, String(item));
+				});
+		} else {
+			urlParams.append(key, String(value));
+		}
+	});
+
+	return urlParams.toString();
+};
+
+//#endregion
