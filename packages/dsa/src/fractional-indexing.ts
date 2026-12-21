@@ -111,6 +111,7 @@ function midpoint(a: string, b: string | null): string {
 }
 
 function incrementInteger(x: string): string | null {
+	// biome-ignore lint/plugin/no-char-splits: keys are measured in UTF-16 code units throughout (getIntegerPart slices by code unit, digitIndex reads charCodeAt), so a code-point split would disagree with them.
 	const [head, ...digs] = x.split("");
 	let carry = true;
 	for (let i = digs.length - 1; carry && i >= 0; i--) {
@@ -137,6 +138,7 @@ function incrementInteger(x: string): string | null {
 }
 
 function decrementInteger(x: string): string | null {
+	// biome-ignore lint/plugin/no-char-splits: keys are measured in UTF-16 code units throughout (getIntegerPart slices by code unit, digitIndex reads charCodeAt), so a code-point split would disagree with them.
 	const [head, ...digs] = x.split("");
 	let borrow = true;
 	for (let i = digs.length - 1; borrow && i >= 0; i--) {

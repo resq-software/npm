@@ -236,6 +236,7 @@ export const MAX_BUFFERED_EVENTS = 100;
 
 /** Push onto a bounded buffer, dropping the oldest entry when it is full. */
 const pushBounded = <T>(buffer: T[], item: T): void => {
+	// biome-ignore lint/plugin/no-queue-shifts: capped at MAX_BUFFERED_EVENTS (100) entries, so a shift moves at most 99 items.
 	if (buffer.length >= MAX_BUFFERED_EVENTS) buffer.shift();
 	buffer.push(item);
 };

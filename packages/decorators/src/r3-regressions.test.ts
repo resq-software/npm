@@ -87,12 +87,15 @@ describe("round 3 regressions", () => {
 	);
 
 	test("@observed keeps private static members reachable through static methods and getters", () => {
+		// biome-ignore lint/complexity/noStaticOnlyClass: the regression is about static members reached through observed(); instances play no part.
 		class Holder {
 			static #value = 7;
 			static read(this: unknown): number {
+				// biome-ignore lint/complexity/noThisInStatic: `this` must resolve to the observed wrapper, not Holder, or the test proves nothing.
 				return (this as typeof Holder).#value;
 			}
 			static get value(): number {
+				// biome-ignore lint/complexity/noThisInStatic: `this` must resolve to the observed wrapper, not Holder, or the test proves nothing.
 				return this.#value;
 			}
 		}

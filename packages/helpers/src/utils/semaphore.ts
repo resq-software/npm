@@ -30,6 +30,7 @@
  * @module @resq-systems/helpers/utils/semaphore
  */
 
+import { Fifo } from "./_fifo.js";
 import { ManualPromise } from "./manual-promise.js";
 
 /** Reject limits that cannot be honoured: `NaN`, fractions and `-Infinity`. */
@@ -65,7 +66,7 @@ function assertValidMax(max: number): void {
 export class Semaphore {
 	#max: number;
 	#acquired = 0;
-	#queue: ManualPromise[] = [];
+	#queue = new Fifo<ManualPromise>();
 
 	/**
 	 * @param max - Maximum number of holders allowed at once: an integer or
@@ -122,9 +123,9 @@ export class Semaphore {
 	}
 
 	#flush(): void {
-		while (this.#acquired < this.#max && this.#queue.length) {
+		while (this.#acquired < this.#max && this.#queue.size > 0) {
 			++this.#acquired;
-			this.#queue.shift()?.resolve();
+			this.#queue.take()?.resolve();
 		}
 	}
 }

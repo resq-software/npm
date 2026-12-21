@@ -1,0 +1,53 @@
+// Copyright 2026 ResQ Systems, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// no-sort-for-extremes: flags sorting only to read the first or last element:
+// `list.sort(cmp)[0]`, `.at(0)`, `.at(-1)`, `[list.length - 1]`, `.pop()` and
+// `.shift()`, for both sort() and toSorted(). That is O(n log n) for an O(n)
+// answer, and sort() also reorders the caller's array. Find the extreme in one
+// pass with a loop or reduce(). The `.length - 1` index must name the sorted
+// list itself; optional-chain (`l?.sort()`) and parenthesized receivers count.
+//
+// Suppress one site with a reason (CODE_STYLE.md section 20):
+//   // biome-ignore lint/plugin/no-sort-for-extremes: <why the full sort is needed>
+
+or {
+	// Binding $list here ties `[x.length - 1]` to the list being sorted below.
+	`$sorted[$index]` where {
+		$index <: or {
+			`0`,
+			`$list.length - 1`,
+			`($list.length - 1)`
+		}
+	},
+	`$sorted.at($index)` where {
+		$index <: or {
+			`0`,
+			`-1`
+		}
+	},
+	`$sorted.pop()`,
+	`$sorted.shift()`
+} as $extreme where {
+	$sorted <: or {
+		`$list.sort($args)`,
+		`$list.toSorted($args)`,
+		`$list?.sort($args)`,
+		`$list?.toSorted($args)`,
+		`($list.sort($args))`,
+		`($list.toSorted($args))`
+	},
+	register_diagnostic(span=$extreme, message="Sorting to read the smallest or largest element is O(n log n) and sort() also mutates the array. Find the extreme in one pass with a loop or reduce().", severity="warn")
+}

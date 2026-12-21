@@ -253,6 +253,11 @@ public API. A rotted example is worse than none.
   ideally with an issue link. A bare `TODO` is not allowed.
 - Workaround comments cite the reason/source: `// WebKit lacks checkVisibility —
   https://bugs.webkit.org/show_bug.cgi?id=264733`.
+- **Mark deliberate deviations.** Where code intentionally departs from a standard
+  or a reference implementation (an RFC, UTS #39, CWE guidance, a vendored
+  algorithm), say so at that spot as `// Deviation from <spec>: <reason>` —
+  `// Deviation from RFC 3986: an empty query is refused, not ignored.` — and keep
+  a test beside it that pins the deviating behavior.
 - Prefer a block comment above a logical section over many scattered inline
   comments.
 
@@ -347,6 +352,11 @@ Types are the cheapest test we have — lean on them instead of runtime checks.
 - Model closed choice with **string-literal unions**, not `enum`, unless an `enum`
   is required for interop. Discriminate a union on a literal `kind`/`type` field
   (§4).
+- **`interface` for object shapes, `type` for the rest** — unions, tuples,
+  function types, mapped, conditional and branded types. Extract an inline object
+  type that appears more than once into a named `interface`. `packages/types` is
+  exempt from the preference: its type-level toolkit is mostly `type` aliases, and
+  it picks whichever form a given type needs.
 - Make **illegal states unrepresentable** — encode invariants in the type (branded
   ids, `readonly`, required-vs-optional, a union that can't hold two variants at
   once) rather than asserting them at runtime.
@@ -380,6 +390,15 @@ A signature can't show how a call fails; the code and its docs must (§5).
   `Result` / discriminated union, or a named sentinel return — and don't mix them.
 - **Validate untrusted input at the boundary** (schema or type guard) and fail fast
   with a clear message; trust it internally afterwards.
+- **Tables keyed by untrusted strings are prototype-safe.** Use a `Map`, an
+  `Object.create(null)` record, or `Object.hasOwn` reads and
+  `Object.defineProperty` writes — never `table[key]` on a plain `{}`, where
+  `__proto__`, `constructor` and `toString` resolve to inherited members (a
+  `__proto__` write even swaps the object's prototype). Give each such table a test
+  that feeds it those keys.
+- **Fix the cause, not the symptom.** When a bad value surfaces downstream, fix the
+  code that produced it. A guard, clamp, retry or default added where the symptom
+  appeared may stay as defense in depth, but it is never the fix on its own.
 - User-facing surfaces get friendly messages; logs get the full context. Never leak
   internals — stack traces, secrets, queries — to a user.
 
@@ -389,6 +408,9 @@ A signature can't show how a call fails; the code and its docs must (§5).
   does two things or nests past **four levels**.
 - **Guard clauses over nesting** — handle the edge cases and `return` / `throw`
   early, then let the happy path run unindented.
+- **Bound recursion over untrusted or unbounded input.** Walk it with an explicit
+  stack, or enforce a documented depth limit that throws a named error listed in
+  `@throws` — input size must never decide whether the call stack overflows.
 - More than ~3 positional parameters, or any boolean flag, → take a named **options
   object**. `resize({ width, height, animate: true })` beats `resize(w, h, true)`.
 - A `switch` over a union is **exhaustive**: a `default` that calls `assertNever(x)`
@@ -439,7 +461,9 @@ Follow [the workspace coding-style rules](AGENTS.md):
   explicit (§11).
 - **Imports:** `import type` for type-only; explicit `.js` extensions on
   intra-package paths (ESM); reach other packages through their public entry, never
-  a deep `src/…` path.
+  a deep `src/…` path. Don't rename in-repo imports (`import { a as b } from
+  "./x.js"`) — use the exported name, and rename the export if it is wrong. Aliases
+  are for collisions with third-party or Node names (§20).
 
 ## 19. Non-goals of a style pass
 
@@ -458,3 +482,31 @@ and `#region` markers.
 > §§12–18 describe how new and refactored code should be **written**. A
 > *documentation* style pass (the golden rule) never rewrites existing logic to
 > satisfy them — bringing old code up to these is a separate, reviewed change.
+
+## 20. Repo-local lint rules
+
+Biome loads five GritQL plugins from [`biome-plugins/`](biome-plugins/). They
+report **warnings**, so they never fail `biome ci`, but a change should not add
+new ones. `node scripts/check-biome-plugins.mjs` (part of `bun run lint` and CI)
+runs each rule against snippets it must and must not flag, so a Biome upgrade
+cannot switch one off silently.
+
+| Rule | Flags | Use instead |
+| --- | --- | --- |
+| `no-alias-imports` | `import { a as b }` from a relative path or `@resq-systems/*` | the exported name; rename the export if it is wrong (§18) |
+| `no-char-splits` | `text.split("")`, which breaks surrogate pairs | `Array.from(text)` or `[...text]` for code points, or index the string |
+| `no-json-clones` | `JSON.parse(JSON.stringify(value))` | `structuredClone(value)`, or copy the fields explicitly |
+| `no-queue-shifts` | `queue.shift()`, which is O(n) per call | a head index, a ring buffer, or `PriorityQueue` from `@resq-systems/dsa` |
+| `no-sort-for-extremes` | sorting only to read the first or last element | one pass with a loop or `reduce()` |
+
+When a hit is correct, suppress that one site and say why. The reason names the
+bound or invariant that makes the pattern safe, not just that it is fine:
+
+```ts
+// biome-ignore lint/plugin/no-queue-shifts: capped at MAX_BUFFERED_EVENTS (100) entries.
+if (buffer.length >= MAX_BUFFERED_EVENTS) buffer.shift();
+```
+
+The plugins match syntax only, with no types or scope, so a hit on, say, a
+`shift()` method of a non-array class is a false positive to suppress, not a
+reason to contort the code.

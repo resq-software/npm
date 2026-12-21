@@ -66,6 +66,7 @@ describe("sanitizeForLogging own __proto__ and depth", () => {
 		const out = sanitizeForLogging(input);
 		expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
 		expect(Object.keys(out).sort()).toEqual(["__proto__", "a"]);
+		// biome-ignore lint/plugin/no-json-clones: the JSON round trip is the point: an own __proto__ key must serialize as data.
 		expect(JSON.parse(JSON.stringify(out))).toEqual({
 			a: 2,
 			["__proto__"]: { password: "[REDACTED]", user: "bob" },
