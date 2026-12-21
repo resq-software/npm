@@ -186,6 +186,16 @@ export {
 	ContextMenuSubTrigger,
 	ContextMenuTrigger,
 } from "./components/context-menu/index.js";
+export { CopyButton } from "./components/copy-button/index.js";
+export type { CopyButtonProps } from "./components/copy-button/index.js";
+export { DataTable } from "./components/data-table/index.js";
+export type {
+	DataTableColumn,
+	DataTableColumnMeta,
+	DataTableDensity,
+	DataTableFlags,
+	DataTableProps,
+} from "./components/data-table/index.js";
 export { DepthGauge } from "./components/depth-gauge/index.js";
 export type { DepthGaugeProps } from "./components/depth-gauge/index.js";
 export {
