@@ -395,6 +395,32 @@ export function hasWriteAccess(collaborators, user) {
 }
 
 /**
+ * Reads whether the logged-in account has two-factor authentication on, from
+ * `npm profile get --json`. npm refuses to manage trusted publishers for an
+ * account without it: every request answers 403 Forbidden, with no prompt.
+ *
+ * @param {{ status: number, stdout: string }} result - The finished npm command.
+ * @returns {"on" | "off" | "unknown"} `off` when npm reports 2FA as disabled or
+ *   still being set up; `unknown` when npm gave no usable answer.
+ */
+export function twoFactorState({ status, stdout }) {
+	if (status !== 0) return "unknown";
+	let profile;
+	try {
+		profile = JSON.parse(stdout);
+	} catch {
+		return "unknown";
+	}
+	if (profile === null || typeof profile !== "object" || !("tfa" in profile)) return "unknown";
+	const { tfa } = profile;
+	if (tfa === false || tfa === null) return "off";
+	if (typeof tfa === "object" && typeof tfa.mode === "string" && tfa.mode !== "") {
+		return tfa.pending === true ? "off" : "on";
+	}
+	return "unknown";
+}
+
+/**
  * Lists the accounts npm shows with write access to a package.
  *
  * @param {Record<string, string> | null} collaborators - From {@link parseCollaborators}.
@@ -757,7 +783,7 @@ async function configurePackage(pkg, { repository, workflow, environment, dryRun
 	}
 	console.log(`  ✖ npm trust exited with status ${result.status}; npm's error is above.`);
 	console.log(
-		`    403 Forbidden means your npm account has no write access to ${pkg.name}: see \`${printableCommand(["access", "list", "collaborators", pkg.name, ...registryArgs(pkg.name)])}\`.`,
+		`    403 Forbidden means npm will not let this account manage ${pkg.name}: it needs write access (see \`${printableCommand(["access", "list", "collaborators", pkg.name, ...registryArgs(pkg.name)])}\`) and two-factor authentication turned on.`,
 	);
 	if (trust?.status === "other" || trust === undefined) {
 		console.log(
@@ -809,13 +835,20 @@ async function main(argv) {
 		);
 	}
 
+	const user = loggedIn ? whoami.stdout.trim() : "";
+	const twoFactor = loggedIn
+		? twoFactorState(runNpm(["profile", "get", "--json", ...registryArgs()]))
+		: "unknown";
+	if (twoFactor === "off" && !options.dryRun) throw new Error(twoFactorHelp(user));
+
 	console.log(`Repository: ${repository}`);
 	console.log(
 		`Workflow:   ${options.workflow}${options.environment ? `, environment ${options.environment}` : ""}`,
 	);
 	console.log(
-		`npm:        ${npmVersion}${loggedIn ? `, logged in as ${whoami.stdout.trim()}` : ", not logged in (dry run without registry lookups)"}`,
+		`npm:        ${npmVersion}${loggedIn ? `, logged in as ${user}` : ", not logged in (dry run without registry lookups)"}`,
 	);
+	if (twoFactor === "off") console.log(`\n${twoFactorHelp(user)}`);
 	console.log("\nPlan:");
 
 	const plans = packages.map((pkg) => {
@@ -833,7 +866,6 @@ async function main(argv) {
 		return 0;
 	}
 
-	const user = loggedIn ? whoami.stdout.trim() : "";
 	const denied = user && !options.skipAccessCheck ? packagesWithoutWriteAccess(planned, user) : [];
 	if (denied.length > 0) printAccessHelp(denied, user, planned.length);
 	const targets = planned.filter(({ pkg }) => !denied.some((entry) => entry.pkg === pkg));
@@ -909,6 +941,14 @@ function packagesWithoutWriteAccess(planned, user) {
 			? [{ pkg, writers: writersOf(collaborators) }]
 			: [];
 	});
+}
+
+function twoFactorHelp(user) {
+	return [
+		`${user} does not have two-factor authentication turned on. npm refuses to manage trusted publishers`,
+		"for an account without it, and answers 403 Forbidden to every request.",
+		"Turn it on at https://www.npmjs.com/ (your avatar, Account, Two-Factor Authentication), then run this again.",
+	].join("\n");
 }
 
 function printAccessHelp(denied, user, plannedCount) {

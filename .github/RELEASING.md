@@ -33,7 +33,7 @@ The `NPM_TOKEN` repository secret is optional. When it is set, [`npm-publish-aut
 
 ## Setting up trusted publishing
 
-You need write access to the packages on npm, with 2FA on your account, and npm 11.15.0 or later locally (`npm install --global npm@latest`). `npm access list collaborators @resq-systems/<name>` shows who has it; without it, npm answers `403 Forbidden` to every trust command. The script checks this first and says what to do. Then, from the repository root:
+You need write access to the packages on npm, with 2FA on your account, and npm 11.15.0 or later locally (`npm install --global npm@latest`). `npm access list collaborators @resq-systems/<name>` shows who has write access, and `npm profile get` shows whether 2FA is on. Without either, npm answers `403 Forbidden` to every trust command; the script checks both first and says what to do. Then, from the repository root:
 
 ```sh
 npm login --registry https://registry.npmjs.org/

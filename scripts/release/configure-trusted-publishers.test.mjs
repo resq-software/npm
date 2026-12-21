@@ -42,6 +42,7 @@ import {
 	sharedRepository,
 	printableCommand,
 	trustCommandArgs,
+	twoFactorState,
 	windowsCommandLine,
 	writersOf,
 } from "./configure-trusted-publishers.mjs";
@@ -396,6 +397,33 @@ describe("write access", () => {
 			"zed",
 		]);
 		assert.deepEqual(writersOf(null), []);
+	});
+});
+
+describe("twoFactorState", () => {
+	const profile = (value, status = 0) => ({ status, stdout: JSON.stringify(value) });
+
+	it("reads 2FA as off when npm reports it disabled or not finished", () => {
+		assert.equal(twoFactorState(profile({ name: "eng", tfa: false })), "off");
+		assert.equal(twoFactorState(profile({ name: "eng", tfa: null })), "off");
+		assert.equal(
+			twoFactorState(profile({ name: "eng", tfa: { pending: true, mode: "auth-and-writes" } })),
+			"off",
+		);
+	});
+
+	it("reads 2FA as on for either mode", () => {
+		for (const mode of ["auth-and-writes", "auth-only"]) {
+			assert.equal(twoFactorState(profile({ name: "eng", tfa: { pending: false, mode } })), "on");
+		}
+	});
+
+	it("does not guess when npm failed or answered in another shape", () => {
+		assert.equal(twoFactorState({ status: 1, stdout: "" }), "unknown");
+		assert.equal(twoFactorState({ status: 0, stdout: "not json" }), "unknown");
+		assert.equal(twoFactorState(profile({ name: "eng" })), "unknown");
+		assert.equal(twoFactorState(profile({ name: "eng", tfa: { pending: false } })), "unknown");
+		assert.equal(twoFactorState(profile(["eng"])), "unknown");
 	});
 });
 
