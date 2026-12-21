@@ -237,6 +237,7 @@ Notes on `@observed`:
 - The field's initial value is stored but not reported (an initialiser is not an assignment under define semantics).
 - Observed fields converted this way keep per-instance storage and stay enumerable.
 - Put `@observed` on every class that declares `@observe`d fields (a subclass needs its own).
+- Public static fields behave as on the undecorated class: assigning through the decorated class (even a static added later) is visible to static methods, a subclass assignment shadows on the subclass only, and non-writable statics still reject assignment. Static methods run with the original class as `this` (so `static #x` works). Limits: `delete Decorated.field` only removes the wrapper's view, and `Object.getOwnPropertyDescriptor` shows static fields as accessors.
 - A non-configurable or non-writable observed field makes construction throw a `TypeError` instead of silently not observing.
 
 ### `@rateLimit(config)`

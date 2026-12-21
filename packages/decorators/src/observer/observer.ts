@@ -123,49 +123,104 @@ function observeOwnProperties(instance: object): void {
 }
 
 /**
- * Re-expose the original class's static methods and accessors on `wrapper` so a
- * call made through the wrapper runs with the original constructor as `this`.
- * Inherited statics would otherwise receive the wrapper, and private static
- * members (`static #x`) belong only to the original constructor, so reading them
- * through the wrapper would throw a `TypeError`. A call whose receiver is not the
- * wrapper (for example a subclass) keeps its own receiver. Plain static fields
- * and enumerable function-valued fields stay inherited and are not wrapped.
+ * Wrap `original` in a transparent prototype layer for the wrapper class.
+ *
+ * Assigning a static property through the wrapper that the wrapper does not own
+ * would otherwise create a shadowing own property on the wrapper, invisible to
+ * static methods (which run with the original class as `this`). This layer sends
+ * such an assignment to the original instead. An assignment whose receiver is
+ * anything else (a subclass) takes the default path, so it shadows on that
+ * subclass only, exactly as in plain JavaScript. A newly created static is also
+ * mirrored on the wrapper as an own forwarder (see {@link forwardStaticKey}).
+ */
+const forwardingBase = (original: object, wrapperRef: () => object): object =>
+	new Proxy(original, {
+		set(target, key, value, receiver) {
+			const wrapper = wrapperRef();
+			if (receiver !== wrapper) return Reflect.set(target, key, value, receiver);
+			const ok = Reflect.set(target, key, value);
+			// Mirror a newly created static as an own forwarder so own-key
+			// enumeration and `hasOwn` match the undecorated class.
+			if (ok && !Object.hasOwn(wrapper, key)) forwardStaticKey(wrapper, target, key);
+			return ok;
+		},
+	});
+
+/**
+ * Re-expose the original class's own static members on `wrapper` so a call made
+ * through the wrapper runs with the original constructor as `this`. Inherited
+ * statics would otherwise receive the wrapper, and private static members
+ * (`static #x`) belong only to the original constructor, so reading them through
+ * the wrapper would throw a `TypeError`.
+ *
+ * - Methods and accessors run with the original as `this` when the receiver is the
+ *   wrapper; any other receiver (a subclass) is kept.
+ * - Own static data fields become accessors that read and write the original's
+ *   slot, so the original and the wrapper never diverge. A write whose receiver is
+ *   not the wrapper (a subclass) defines an own data property on that receiver, as
+ *   plain assignment would. A non-writable field gets no setter, so assignment
+ *   still throws in strict mode. Enumerability is preserved.
  */
 const forwardStaticReceivers = (wrapper: object, original: object): void => {
-	const swap = (self: unknown): unknown => (self === wrapper ? original : self);
-	for (const key of Reflect.ownKeys(original)) {
-		if (key === "prototype" || key === "name" || key === "length") continue;
-		const descriptor = Object.getOwnPropertyDescriptor(original, key);
-		if (!descriptor?.configurable) continue;
-		if (descriptor.get || descriptor.set) {
-			const { get, set } = descriptor;
-			Object.defineProperty(wrapper, key, {
-				configurable: true,
-				enumerable: descriptor.enumerable,
-				get: get
-					? function (this: unknown) {
-							return get.call(swap(this));
-						}
-					: undefined,
-				set: set
-					? function (this: unknown, value: unknown) {
-							set.call(swap(this), value);
-						}
-					: undefined,
-			});
-		} else if (typeof descriptor.value === "function" && !descriptor.enumerable) {
-			const method = descriptor.value as (...args: unknown[]) => unknown;
-			Object.defineProperty(wrapper, key, {
-				configurable: true,
-				enumerable: false,
-				writable: descriptor.writable,
-				value: function (this: unknown, ...args: unknown[]) {
-					return method.apply(swap(this), args);
-				},
-			});
-		}
-	}
+	for (const key of Reflect.ownKeys(original)) forwardStaticKey(wrapper, original, key);
 };
+
+/** Install the forwarder for one own static `key` of `original` on `wrapper`. */
+function forwardStaticKey(wrapper: object, original: object, key: string | symbol): void {
+	if (key === "prototype" || key === "name" || key === "length") return;
+	const swap = (self: unknown): unknown => (self === wrapper ? original : self);
+	const descriptor = Object.getOwnPropertyDescriptor(original, key);
+	if (!descriptor) return;
+	if (descriptor.get || descriptor.set) {
+		if (!descriptor.configurable) return;
+		const { get, set } = descriptor;
+		Object.defineProperty(wrapper, key, {
+			configurable: true,
+			enumerable: descriptor.enumerable,
+			get: get
+				? function (this: unknown) {
+						return get.call(swap(this));
+					}
+				: undefined,
+			set: set
+				? function (this: unknown, value: unknown) {
+						set.call(swap(this), value);
+					}
+				: undefined,
+		});
+	} else if (typeof descriptor.value === "function" && !descriptor.enumerable) {
+		if (!descriptor.configurable) return;
+		const method = descriptor.value as (...args: unknown[]) => unknown;
+		Object.defineProperty(wrapper, key, {
+			configurable: true,
+			enumerable: false,
+			writable: descriptor.writable,
+			value: function (this: unknown, ...args: unknown[]) {
+				return method.apply(swap(this), args);
+			},
+		});
+	} else {
+		Object.defineProperty(wrapper, key, {
+			configurable: true,
+			enumerable: descriptor.enumerable,
+			get: () => Reflect.get(original, key),
+			set: descriptor.writable
+				? function (this: unknown, value: unknown) {
+						if (this === wrapper) {
+							Reflect.set(original, key, value);
+							return;
+						}
+						Object.defineProperty(this as object, key, {
+							value,
+							writable: true,
+							enumerable: true,
+							configurable: true,
+						});
+					}
+				: undefined,
+		});
+	}
+}
 
 /**
  * Companion class decorator that makes {@link observe} work when class fields use
@@ -190,7 +245,12 @@ const forwardStaticReceivers = (wrapper: object, original: object): void => {
  * - The returned subclass keeps the original `name`, prototype chain and static
  *   members. Static methods and accessors invoked on it run with the original
  *   class as `this`, so private static members stay reachable (a static method
- *   that returns `this` therefore returns the original class). Inside the class
+ *   that returns `this` therefore returns the original class). Public static
+ *   fields behave as on the undecorated class: assigning through the decorated
+ *   class (including a property added after decoration) updates the original, so
+ *   static methods see it, and a subclass assignment shadows on the subclass only.
+ *   Limits: `delete Decorated.field` removes only the wrapper's view, and
+ *   `Object.getOwnPropertyDescriptor` reports static fields as accessors. Inside the class
  *   body, TypeScript's legacy decorators rebind the class name to the wrapper, so
  *   write `this.#x` rather than `ClassName.#x` in static members.
  * - A property that is non-configurable or non-writable cannot be observed and
@@ -212,7 +272,9 @@ const forwardStaticReceivers = (wrapper: object, original: object): void => {
  * ```
  */
 export function observed<C extends new (...args: never[]) => object>(target: C): C {
-	const Base = target as unknown as new (...args: unknown[]) => object;
+	const Base = forwardingBase(target, () => Observed) as unknown as new (
+		...args: unknown[]
+	) => object;
 	class Observed extends Base {
 		constructor(...args: unknown[]) {
 			super(...args);
