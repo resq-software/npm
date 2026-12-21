@@ -59,3 +59,11 @@ describe("AttitudeIndicator", () => {
 		expect(element.props.className).not.toContain("size-48");
 	});
 });
+
+describe("AttitudeIndicator roll at the inverted point", () => {
+	it.each([180, -180, 540, -540])("reads roll %i as 180 degrees right bank", (roll) => {
+		const element = AttitudeIndicator({ pitch: 0, roll });
+
+		expect(element.props["aria-label"]).toContain("180 degrees right bank");
+	});
+});

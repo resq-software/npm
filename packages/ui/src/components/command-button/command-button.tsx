@@ -275,15 +275,35 @@ function CommandButton({
 	// the operator began under information that has since gone stale is precisely
 	// the press-through this control exists to prevent, so the dwell is abandoned
 	// and has to be started again against the new reading.
+	// A dwell exists only for a guarded button. If `confirm` goes away mid-hold the
+	// running interval has nothing left to complete, so it is stopped rather than
+	// left to fire a click nobody is holding for.
+	React.useEffect(() => {
+		if (guarded || timerRef.current === null) return;
+		stopDwell();
+	}, [guarded, stopDwell]);
+
 	React.useEffect(() => {
 		if (!refuses || timerRef.current === null) return;
 		stopDwell();
 		setAnnouncement(INTERRUPT_ANNOUNCEMENT);
 	}, [refuses, stopDwell]);
 
+	// A natively disabled control never receives the release the operator makes
+	// while it is disabled, so a dwell begun before that can only be abandoned —
+	// otherwise re-enabling would complete a hold nobody is still making.
+	React.useEffect(() => {
+		if (disabled !== true || timerRef.current === null) return;
+		stopDwell();
+		setAnnouncement(INTERRUPT_ANNOUNCEMENT);
+	}, [disabled, stopDwell]);
+
 	const completeDwell = React.useCallback(() => {
 		stopDwell();
 		setAnnouncement("");
+		// Belt and braces: click() on a disabled button is a no-op, but never
+		// arm the re-entry flag for one.
+		if (buttonRef.current?.disabled === true) return;
 		// Re-enter through the button's own activation path instead of fabricating
 		// an event: the caller's `onClick` gets a real click whose target really is
 		// this button, and there stays exactly one route by which a command leaves.
@@ -376,10 +396,12 @@ function CommandButton({
 
 	const handleKeyUp = React.useCallback(
 		(event: React.KeyboardEvent<HTMLButtonElement>) => {
-			if (guarded && HOLD_KEYS.has(event.key)) abandonDwell();
+			// Not gated on `guarded`: `confirm` can flip off mid-hold, and a release
+			// that is ignored then leaves the dwell running to completion.
+			if (HOLD_KEYS.has(event.key)) abandonDwell();
 			onKeyUp?.(event);
 		},
-		[abandonDwell, guarded, onKeyUp],
+		[abandonDwell, onKeyUp],
 	);
 
 	const handleBlur = React.useCallback(

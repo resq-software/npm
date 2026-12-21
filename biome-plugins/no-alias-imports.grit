@@ -1,0 +1,36 @@
+// Copyright 2026 ResQ Systems, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// no-alias-imports: flags `import { a as b }` when the source is in this repo
+// (a relative path or an @resq-systems/* package). A renamed import makes one
+// symbol read differently from file to file; fix the export's name instead.
+// Third-party and Node imports may still be renamed to avoid collisions.
+// Re-exports (`export { a as b }`) are not flagged: barrels own the public names.
+// Neither are `{ a as a }` (no rename) or `{ default as x }`, which is the same as
+// `import x from`, since a default export has no name to keep.
+//
+// Suppress one site with a reason (CODE_STYLE.md section 20):
+//   // biome-ignore lint/plugin/no-alias-imports: <why the rename is needed>
+
+JsNamedImportSpecifier(name=$imported, local_name=$local) as $alias where {
+	$alias <: within JsImport() as $import ,
+	// Match the module source node, not the import text, so a comment that
+	// mentions another path cannot change the verdict.
+	$import <: contains JsModuleSource() as $source,
+	$source <: r"[\"'](?:\.|@resq-systems/).*",
+	not $local <: $imported,
+	not $imported <: `default`,
+	register_diagnostic(span=$alias, message="Do not rename in-repo imports. Use the exported name so the symbol reads the same everywhere; rename the export if the name is wrong. Aliases are fine for third-party and Node collisions.", severity="warn")
+}

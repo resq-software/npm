@@ -43,10 +43,6 @@ export interface LngLat {
 }
 
 /**
- * Convert ordered positions into a GeoJSON `FeatureCollection` with a single
- * `LineString` feature, suitable for a react-map-gl `<Source type="geojson">`.
- */
-/**
  * Where a leg crosses the antimeridian, and at what latitude.
  *
  * Returns the boundary the leg leaves through — `180` travelling east, `-180` travelling
@@ -64,6 +60,13 @@ function antimeridianCrossing(
 	return { latitude: from[1] + (to[1] - from[1]) * fraction, longitude };
 }
 
+/**
+ * Convert ordered positions into a GeoJSON `FeatureCollection` of `LineString` features,
+ * suitable for a react-map-gl `<Source type="geojson">`. A track that crosses the
+ * antimeridian is split into one feature per side. Invalid positions are dropped. Identical
+ * consecutive vertices are only collapsed around the dateline (a `+180`/`-180` pair, or a
+ * crossing that lands on a fix); a stationary track keeps both of its points.
+ */
 export function toTrackGeoJSON(points: readonly LngLat[]): FeatureCollection<LineString> {
 	const coordinates: [number, number][] = [];
 	for (const point of points) {
@@ -73,19 +76,39 @@ export function toTrackGeoJSON(points: readonly LngLat[]): FeatureCollection<Lin
 	// Break the run wherever it jumps the dateline, so each side draws as its own line.
 	const segments: [number, number][][] = [];
 	let current: [number, number][] = [];
-	for (const [index, coordinate] of coordinates.entries()) {
-		const previous = coordinates[index - 1];
-		if (previous !== undefined && Math.abs(coordinate[0] - previous[0]) > ANTIMERIDIAN_JUMP_DEG) {
-			// Close this run ON the dateline and reopen it on the far side. Splitting
-			// without the boundary points would leave a two-fix crossing as two
-			// single-point segments, and a line needs two — the track would vanish
-			// entirely, which is worse than the globe-spanning line this replaced.
-			const crossing = antimeridianCrossing(previous, coordinate);
-			current.push([crossing.longitude, crossing.latitude]);
-			segments.push(current);
-			current = [[-crossing.longitude, crossing.latitude]];
+	let last: [number, number] | undefined;
+	// Push unless it repeats the tail; used only where the dateline logic can emit a twin.
+	const pushDistinct = (run: [number, number][], c: [number, number]): void => {
+		const tail = run[run.length - 1];
+		if (tail === undefined || tail[0] !== c[0] || tail[1] !== c[1]) run.push(c);
+	};
+	for (const raw of coordinates) {
+		let coordinate = raw;
+		let dedupe = false;
+		if (last !== undefined && Math.abs(coordinate[0] - last[0]) > ANTIMERIDIAN_JUMP_DEG) {
+			dedupe = true;
+			if (((coordinate[0] - last[0] + 540) % 360) - 180 === 0) {
+				// +180 then -180 (or vice versa) is the same meridian, not a crossing. Keep the
+				// previous fix's sign so the line stays continuous instead of spanning the globe.
+				coordinate = [last[0], coordinate[1]];
+			} else {
+				// Close this run ON the dateline and reopen it on the far side. Splitting
+				// without the boundary points would leave a two-fix crossing as two
+				// single-point segments, and a line needs two — the track would vanish
+				// entirely, which is worse than the globe-spanning line this replaced.
+				const crossing = antimeridianCrossing(last, coordinate);
+				pushDistinct(current, [crossing.longitude, crossing.latitude]);
+				// A run holding only the boundary point (a track that opens on the dateline) is
+				// a single vertex, which is not a valid LineString, so it is dropped.
+				if (current.length >= 2) segments.push(current);
+				current = [[-crossing.longitude, crossing.latitude]];
+			}
 		}
-		current.push(coordinate);
+		// Skip a fix that coincides with the point already opened on this side (a crossing
+		// that lands exactly on the next fix) so no zero-length line is produced.
+		if (dedupe) pushDistinct(current, coordinate);
+		else current.push(coordinate);
+		last = coordinate;
 	}
 	if (current.length >= 2) segments.push(current);
 

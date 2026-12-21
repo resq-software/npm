@@ -146,10 +146,13 @@ function parseIpv6(host: string): readonly number[] | null {
 			((octets[0] as number) << 8) | (octets[1] as number),
 			((octets[2] as number) << 8) | (octets[3] as number),
 		];
-		text = text.slice(0, lastColon);
-		if (!text.endsWith(":")) text += ":";
-		text = text.slice(0, -1);
-		if (text.length === 0) text = "::";
+		// Keep everything up to and including the last colon, then drop that colon only
+		// when it is a lone separator. A "::" directly before the tail must stay intact:
+		// it is the zero-compression marker, not a separator.
+		text = text.slice(0, lastColon + 1);
+		if (!text.endsWith("::")) text = text.slice(0, -1);
+		// A single leading colon (":1.2.3.4") leaves nothing valid behind.
+		if (text.length === 0) return null;
 	}
 
 	const halves = text.split("::");
@@ -210,11 +213,22 @@ const IPV6_RANGES: readonly (readonly [readonly number[], number, AddressClassif
 	[[0, 0, 0, 0, 0, 0, 0, 1], 128, "loopback"],
 	[[0, 0, 0, 0, 0, 0, 0, 0], 128, "unspecified"],
 	[[0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96, "nat64"],
+	// Local-use NAT64 (RFC 8215): a local gateway maps the low 32 bits to any IPv4 address,
+	// internal ones included.
+	[[0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48, "nat64"],
 	[[0x100, 0, 0, 0, 0, 0, 0, 0], 64, "reserved"],
 	[[0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32, "documentation"],
 	// Teredo. Absent from the first draft of this table, which classified it public.
 	[[0x2001, 0, 0, 0, 0, 0, 0, 0], 32, "teredo"],
+	// IETF protocol assignments (2001::/23) other than Teredo: benchmarking (2001:2::/48),
+	// ORCHID and its successors (2001:10::/28, 2001:20::/28) and the unassigned remainder.
+	[[0x2001, 0x0002, 0, 0, 0, 0, 0, 0], 48, "benchmarking"],
+	[[0x2001, 0x0010, 0, 0, 0, 0, 0, 0], 28, "reserved"],
+	[[0x2001, 0x0020, 0, 0, 0, 0, 0, 0], 28, "reserved"],
 	[[0x2002, 0, 0, 0, 0, 0, 0, 0], 16, "six_to_four"],
+	// Documentation (RFC 9637) and SRv6 SIDs (RFC 9602): not globally reachable.
+	[[0x3fff, 0, 0, 0, 0, 0, 0, 0], 20, "documentation"],
+	[[0x5f00, 0, 0, 0, 0, 0, 0, 0], 16, "reserved"],
 	[[0xfc00, 0, 0, 0, 0, 0, 0, 0], 7, "unique_local"],
 	[[0xfe80, 0, 0, 0, 0, 0, 0, 0], 10, "link_local"],
 	[[0xff00, 0, 0, 0, 0, 0, 0, 0], 8, "multicast"],
@@ -289,6 +303,11 @@ export function classifyAddress(host: string): AddressClassification | null {
 	for (const [network, prefix, classification] of IPV6_RANGES) {
 		if (withinPrefix(groups, network, prefix, 16)) return classification;
 	}
+	// Default deny: only global unicast (2000::/3) can be public. Everything else —
+	// IPv4-compatible `::a.b.c.d`, IPv4-translated `::ffff:0:a.b.c.d` (RFC 6145 SIIT),
+	// deprecated site-local `fec0::/10` and the unallocated remainder — is not a routable
+	// address a server should fetch, and an SIIT gateway would map some of it inward.
+	if ((groups[0] as number) >>> 13 !== 0b001) return "reserved";
 	return "public";
 }
 
@@ -306,6 +325,20 @@ export function isPubliclyRoutableAddress(host: string): boolean {
 //#endregion
 
 //#region Outbound policy
+
+/**
+ * Whether a host's final label is an inet_aton-style number (decimal, `0x` hex or
+ * octal). WHATWG URL canonicalises these to dotted quads for special schemes, but leaves
+ * them verbatim in the opaque host of a non-special scheme such as `foo://0x7f.1/`, where
+ * a resolver using inet_aton semantics reaches `127.0.0.1`.
+ */
+function endsInNumber(host: string): boolean {
+	const labels = host.split(".");
+	// A single trailing dot (FQDN form) does not change the final label.
+	if (labels.length > 1 && labels[labels.length - 1] === "") labels.pop();
+	const last = labels[labels.length - 1] ?? "";
+	return /^(?:0x[0-9a-f]*|\d+)$/i.test(last);
+}
 
 /** Default schemes. `https:` only — a server fetching over `http:` is its own problem. */
 const DEFAULT_PROTOCOLS: readonly string[] = ["https:"];
@@ -327,6 +360,11 @@ const DEFAULT_PROTOCOLS: readonly string[] = ["https:"];
  * need the same check applied per hop; neither is closable by a synchronous function.
  * Network-layer egress control remains the durable fix — this narrows the window rather
  * than shutting it.
+ *
+ * **Non-special schemes.** WHATWG URL does not canonicalise the host of a scheme such as
+ * `foo:`, so `foo://0x7f.1/` keeps its numeric spelling. A host whose last label is
+ * numeric (decimal, `0x` hex, octal) is refused as `address_not_routable`, allowlisted or
+ * not. Prefer special schemes (`https:`) in `allowedProtocols`.
  *
  * @param candidate - The URL to fetch, as text or a parsed `URL`.
  * @param policy - See {@link OutboundUrlPolicy}. Defaults refuse everything not named.
@@ -377,6 +415,10 @@ export function assertOutboundUrl(
 			? { allowed: true, url, classification }
 			: { allowed: false, reason: "host_not_allowed" };
 	}
+
+	// A name that is really a numeric address in an opaque host (non-special schemes):
+	// refused outright, even if allowlisted, since it names an address by another spelling.
+	if (endsInNumber(host)) return { allowed: false, reason: "address_not_routable" };
 
 	// A name. Nothing available here can tell what it resolves to.
 	return named || policy.allowPublicHosts === true

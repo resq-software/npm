@@ -198,7 +198,13 @@ export function imuToTilt(imu: Readonly<Ros2Imu>): Pick<TiltIndicatorProps, "rol
 	};
 }
 
-/** `sensor_msgs/Imu` → heading in degrees clockwise from the map's +x axis. */
+/**
+ * `sensor_msgs/Imu` → yaw in degrees, wrapped to `[0, 360)`, measured
+ * **counter-clockwise** from the map's +x axis (REP-103), exactly as ROS
+ * reports it. This is not a compass heading: `CompassRose.heading` is
+ * clockwise-positive, so convert with `(360 - yaw) % 360` (or `90 - yaw` in an
+ * ENU frame) before feeding it to a compass. Non-finite quaternions yield `NaN`.
+ */
 export function imuToHeading(imu: Readonly<Ros2Imu>): number {
 	const yaw = quaternionToEuler(imu.orientation).yaw * RAD_TO_DEG;
 	return ((yaw % FULL_TURN) + FULL_TURN) % FULL_TURN;

@@ -64,6 +64,71 @@ export interface TrieSearchResult<T> {
 // Re-export TrieOptions from schemas for consumers
 export type { TrieOptions };
 
+/**
+ * Bounded top-N selector for prefix search. Keeps the `limit` best results in a
+ * binary heap whose root is the current worst, so selecting from `M` matches
+ * costs `O(M log limit)` time and `O(limit)` memory. Ordering is identical to a
+ * stable full sort by descending score: ties keep traversal (DFS) order.
+ */
+class TopResults<T> {
+	private readonly heap: Array<{ result: TrieSearchResult<T>; seq: number }> = [];
+	private seq = 0;
+
+	constructor(private readonly limit: number) {}
+
+	/** `true` when `a` ranks strictly worse than `b` (lower score, or later on a tie). */
+	private static isWorse<U>(
+		a: { result: TrieSearchResult<U>; seq: number },
+		b: { result: TrieSearchResult<U>; seq: number },
+	): boolean {
+		return a.result.score < b.result.score || (a.result.score === b.result.score && a.seq > b.seq);
+	}
+
+	offer(result: TrieSearchResult<T>): void {
+		const entry = { result, seq: this.seq++ };
+		if (this.limit <= 0) return;
+		if (this.heap.length < this.limit) {
+			this.heap.push(entry);
+			this.siftUp(this.heap.length - 1);
+		} else if (TopResults.isWorse(this.heap[0]!, entry)) {
+			this.heap[0] = entry;
+			this.siftDown(0);
+		}
+	}
+
+	toSorted(): TrieSearchResult<T>[] {
+		return [...this.heap]
+			.sort((a, b) => b.result.score - a.result.score || a.seq - b.seq)
+			.map((e) => e.result);
+	}
+
+	private siftUp(start: number): void {
+		let i = start;
+		while (i > 0) {
+			const parent = (i - 1) >> 1;
+			// The root holds the worst entry, so bubble up while `i` is worse.
+			if (!TopResults.isWorse(this.heap[i]!, this.heap[parent]!)) break;
+			[this.heap[parent], this.heap[i]] = [this.heap[i]!, this.heap[parent]!];
+			i = parent;
+		}
+	}
+
+	private siftDown(start: number): void {
+		let i = start;
+		const n = this.heap.length;
+		for (;;) {
+			let worst = i;
+			const l = 2 * i + 1;
+			const r = l + 1;
+			if (l < n && TopResults.isWorse(this.heap[l]!, this.heap[worst]!)) worst = l;
+			if (r < n && TopResults.isWorse(this.heap[r]!, this.heap[worst]!)) worst = r;
+			if (worst === i) return;
+			[this.heap[worst], this.heap[i]] = [this.heap[i]!, this.heap[worst]!];
+			i = worst;
+		}
+	}
+}
+
 //#endregion
 
 //#region Public API
@@ -125,6 +190,15 @@ export class Trie<T> {
 	 * Inserts a word with associated data into the Trie. Invalid (empty) words
 	 * are silently ignored rather than throwing.
 	 *
+	 * Re-inserting an existing word replaces its stored data but does **not**
+	 * change `length` or any prefix score: only a new word increments the
+	 * frequencies along its path, mirroring {@link Trie.delete}, which decrements
+	 * them once. `null` is a valid payload when `T` includes it; the word is
+	 * still counted, found by {@link Trie.has}, and listed by
+	 * {@link Trie.getAllWords} / {@link Trie.searchByPrefix} (note
+	 * {@link Trie.search} returns `null` both for absent words and `null` data,
+	 * so use `has` to tell them apart).
+	 *
 	 * @returns This Trie instance, for chaining.
 	 */
 	insert(word: string, data: T): this {
@@ -133,19 +207,24 @@ export class Trie<T> {
 
 		const normalizedWord = this.normalizeKey(validation.data.word);
 		let current = this.root;
+		const path: TrieNode<T>[] = [];
 
 		for (const char of normalizedWord) {
-			if (!current.children.has(char)) {
-				current.children.set(char, this.createNode());
+			let next = current.children.get(char);
+			if (!next) {
+				next = this.createNode();
+				current.children.set(char, next);
 			}
-			const next = current.children.get(char);
-			if (next) {
-				current = next;
-				current.frequency++;
-			}
+			current = next;
+			path.push(current);
 		}
 
-		if (!current.isEndOfWord) this.size++;
+		// Only a NEW word counts towards prefix frequencies, so re-inserting an
+		// existing word never inflates scores and insert/delete stay symmetric.
+		if (!current.isEndOfWord) {
+			for (const node of path) node.frequency++;
+			this.size++;
+		}
 		current.isEndOfWord = true;
 		current.data = data;
 
@@ -192,6 +271,13 @@ export class Trie<T> {
 	/**
 	 * Finds all words starting with the given prefix, ranked by frequency.
 	 *
+	 * Cost: `O(S log limit)` time, where `S` is the number of nodes in the
+	 * prefix's subtree. The top `limit` results are kept in a bounded heap
+	 * (`O(limit)` result storage) rather than sorting every match; the
+	 * traversal itself is iterative, with an explicit stack bounded by the
+	 * subtree's branching (not by call-stack depth), so deep keys are safe. Ties keep traversal
+	 * order, identical to a stable full sort.
+	 *
 	 * @param prefix - The prefix to search for.
 	 * @param limit - Maximum number of results. Defaults to the `maxResults`
 	 *   constructor option.
@@ -212,10 +298,14 @@ export class Trie<T> {
 		const prefixNode = this.findNode(prefix);
 		if (!prefixNode) return [];
 
-		const results: TrieSearchResult<T>[] = [];
-		this.collectWords(prefixNode, normalizedPrefix, results, maxCount);
+		// Visit every match (truncating during traversal would pick an arbitrary
+		// DFS-order subset) but retain only the best `maxCount` in a bounded heap.
+		const top = new TopResults<T>(maxCount);
+		this.collectWords(prefixNode, normalizedPrefix, (word, data, score) =>
+			top.offer({ word, data, score }),
+		);
 
-		return results.sort((a, b) => b.score - a.score).slice(0, maxCount);
+		return top.toSorted();
 	}
 
 	/**
@@ -226,7 +316,7 @@ export class Trie<T> {
 	delete(word: string): boolean {
 		const normalizedWord = this.normalizeKey(word.trim());
 		if (!normalizedWord) return false;
-		return this.deleteRecursive(this.root, normalizedWord, 0);
+		return this.deleteRecursive(this.root, Array.from(normalizedWord), 0).removed;
 	}
 
 	/**
@@ -248,9 +338,9 @@ export class Trie<T> {
 	 * Gets every word in the Trie with its associated data, unordered.
 	 */
 	getAllWords(): Array<{ word: string; data: T }> {
-		const results: TrieSearchResult<T>[] = [];
-		this.collectWords(this.root, "", results, Number.MAX_SAFE_INTEGER);
-		return results.map(({ word, data }) => ({ word, data }));
+		const results: Array<{ word: string; data: T }> = [];
+		this.collectWords(this.root, "", (word, data) => results.push({ word, data }));
+		return results;
 	}
 
 	// Private helpers.
@@ -268,47 +358,70 @@ export class Trie<T> {
 		return current;
 	}
 
+	/**
+	 * Visits every stored word at or below `node` in depth-first, insertion
+	 * order. Iterative (explicit stack) so a very deep chain of nodes cannot
+	 * exhaust the native call stack.
+	 */
 	private collectWords(
 		node: TrieNode<T>,
 		currentWord: string,
-		results: TrieSearchResult<T>[],
-		limit: number,
+		visit: (word: string, data: T, score: number) => void,
 	): void {
-		if (results.length >= limit) return;
-
-		if (node.isEndOfWord && node.data !== null) {
-			results.push({ word: currentWord, data: node.data, score: node.frequency });
-		}
-
-		for (const [char, childNode] of node.children) {
-			this.collectWords(childNode, currentWord + char, results, limit);
+		const stack: Array<{ node: TrieNode<T>; word: string }> = [{ node, word: currentWord }];
+		for (let frame = stack.pop(); frame !== undefined; frame = stack.pop()) {
+			// A word is marked by `isEndOfWord`, never by `data !== null`: `null` is a
+			// legal payload when `T` includes it, and `length`/`has` already count it.
+			if (frame.node.isEndOfWord) {
+				visit(frame.word, frame.node.data as T, frame.node.frequency);
+			}
+			// Push children reversed so they pop in map (insertion) order.
+			const children = Array.from(frame.node.children);
+			for (let i = children.length - 1; i >= 0; i--) {
+				const [char, child] = children[i]!;
+				stack.push({ node: child, word: frame.word + char });
+			}
 		}
 	}
 
-	private deleteRecursive(node: TrieNode<T>, word: string, index: number): boolean {
-		if (index === word.length) {
-			if (!node.isEndOfWord) return false;
+	/**
+	 * Removes the word spelled by `chars[index..]` below `node`. Works on a
+	 * code-point array so it walks exactly the same edges as `insert` and
+	 * `findNode` (which iterate by code point), including astral characters.
+	 *
+	 * @returns `removed` — whether a stored word was actually deleted — and
+	 *   `prune` — whether `node` is now empty and its parent should drop it.
+	 */
+	private deleteRecursive(
+		node: TrieNode<T>,
+		chars: readonly string[],
+		index: number,
+	): { removed: boolean; prune: boolean } {
+		if (index === chars.length) {
+			if (!node.isEndOfWord) return { removed: false, prune: false };
 			node.isEndOfWord = false;
 			node.data = null;
 			this.size--;
-			return node.children.size === 0;
+			return { removed: true, prune: node.children.size === 0 };
 		}
 
-		const char = word[index];
-		if (char === undefined) return false;
+		const char = chars[index];
+		if (char === undefined) return { removed: false, prune: false };
 
 		const childNode = node.children.get(char);
-		if (!childNode) return false;
+		if (!childNode) return { removed: false, prune: false };
 
-		const shouldDeleteChild = this.deleteRecursive(childNode, word, index + 1);
+		const result = this.deleteRecursive(childNode, chars, index + 1);
+		if (!result.removed) return { removed: false, prune: false };
 
-		if (shouldDeleteChild) {
+		if (result.prune) {
 			node.children.delete(char);
-			return !node.isEndOfWord && node.children.size === 0;
+			return { removed: true, prune: !node.isEndOfWord && node.children.size === 0 };
 		}
 
+		// Only decrement prefix frequencies when a word was really removed.
 		childNode.frequency--;
-		return false;
+		return { removed: true, prune: false };
 	}
 }
 
@@ -338,7 +451,9 @@ export function rabinKarp(text: string, pattern: string): number[] {
 	pow[0] = 1;
 	for (let i = 1; i < m; i++) pow[i] = (pow[i - 1]! * BASE) % MOD;
 
-	const cv = (s: string, i: number) => s.charCodeAt(i) - 96;
+	// Digits are always >= 1 so every intermediate value stays non-negative and
+	// the window hash and pattern hash live in the same residue class [0, MOD).
+	const cv = (s: string, i: number) => s.charCodeAt(i) + 1;
 
 	let patHash = 0;
 	let winHash = 0;

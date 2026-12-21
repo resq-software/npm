@@ -16,6 +16,25 @@
   limitations under the License.
 -->
 
+## 0.42.3
+
+### Patch Changes
+
+- [#416](https://github.com/resq-software/npm/pull/416) [`76f2b9f`](https://github.com/resq-software/npm/commit/76f2b9f0bccf9e37618fb64441e95f8cfba6d3dd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Ship THIRD_PARTY_NOTICES.md in the published package and correct the shadcn/ui and Radix UI licence headings to MIT
+
+## 0.42.2
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix flattenDelta and stateToErrorSummary throwing on null entries in malformed wire frames
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix getContrastingColor, CommandButton, AttitudeIndicator, TelemetryChart, AlertList, CameraFeed and dial tick maths edge cases found by model checking
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix CommandButton completing a destructive hold after a disabled blip, and toLinearRGB throwing TypeError for Object.prototype key names
+- Updated dependencies [[`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6)]:
+  - @resq-systems/nav@0.2.1
+  - @resq-systems/types@0.2.1
+
 ## 0.42.1
 
 ### Patch Changes

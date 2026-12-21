@@ -186,3 +186,22 @@ describe("Queue", () => {
 		}
 	});
 });
+
+describe("Queue retention (round 2)", () => {
+	it("releases the tail node reference once the queue is drained", () => {
+		// Arrange
+		const q = new Queue<{ big: number }>();
+		q.enqueue({ big: 1 });
+
+		// Act
+		q.dequeue();
+
+		// Assert
+		const internals = q as unknown as { firstItem: unknown; lastItem: unknown };
+		expect(internals.firstItem).toBeNull();
+		expect(internals.lastItem).toBeNull();
+		q.enqueue({ big: 2 });
+		expect(q.dequeue()).toEqual({ big: 2 });
+		expect(q.dequeue()).toBeNull();
+	});
+});

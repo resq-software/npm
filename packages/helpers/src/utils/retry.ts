@@ -39,7 +39,7 @@ import { sleep } from "./control";
  *
  * @param fn - The async function to retry on failure
  * @param options - Configuration options for retry behavior:
- *   - `attempts`: Maximum number of retry attempts (default: 3)
+ *   - `attempts`: Maximum number of attempts, must be >= 1 (default: 3)
  *   - `waitDuration`: Milliseconds to wait between retry attempts (default: 1000)
  *   - `abortSignal`: Optional AbortSignal to cancel the retry operation
  *   - `matchError`: Optional function to determine if an error should trigger a retry
@@ -47,6 +47,8 @@ import { sleep } from "./control";
  *   successful attempt.
  * @throws {Error} `"aborted"` if `abortSignal` is already aborted when an attempt
  *   is about to start.
+ * @throws {RangeError} If `attempts` is less than 1 or `NaN`; `fn` is never
+ *   invoked, so the rejection never carries a non-error placeholder.
  * @throws The last error thrown by `fn` once `attempts` is exhausted (re-thrown
  *   as-is, so it may be any value, not necessarily an `Error`).
  * @throws Immediately re-throws `fn`'s error, without retrying, when `matchError`
@@ -100,6 +102,9 @@ export async function retry<T>(
 		matchError?(error: unknown): boolean;
 	} = {},
 ): Promise<T> {
+	if (!(attempts >= 1)) {
+		throw new RangeError(`retry: attempts must be >= 1 (received ${String(attempts)})`);
+	}
 	let error: unknown = null;
 	for (let i = 0; i < attempts; i++) {
 		if (abortSignal?.aborted) throw new Error("aborted");

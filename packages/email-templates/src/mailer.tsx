@@ -248,6 +248,21 @@ export interface Mailer<
 //#region Public API
 
 /**
+ * Neutralise SMTP header injection in a subject line. Line separators (CR, LF,
+ * U+2028, U+2029) collapse to a single space and every other control character
+ * is removed, so a subject built from untrusted free text can never terminate
+ * the `Subject:` header and start a new one (for example `Bcc:`).
+ */
+function sanitizeSubject(subject: string): string {
+	return (
+		subject
+			.replace(/[\r\n\u2028\u2029]+/g, " ")
+			// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
+			.replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+	);
+}
+
+/**
  * Compose template definitions into a typed mailer: a discriminated
  * `{ name, to, data }` contract, a boundary decoder, a registry, and a headless
  * renderer. Spread the built-in `resqEmailTemplates` and add your own — each
@@ -348,7 +363,7 @@ export function createMailer<const Defs extends readonly AnyTemplateDef[]>(
 			message,
 		);
 		const [html, text] = await Promise.all([render(element), render(element, { plainText: true })]);
-		return { to: payload.to, subject: entry.subject(payload.data), html, text };
+		return { to: payload.to, subject: sanitizeSubject(entry.subject(payload.data)), html, text };
 	}
 
 	return {

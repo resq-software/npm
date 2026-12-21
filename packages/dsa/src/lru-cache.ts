@@ -148,7 +148,16 @@ export class LRUCache<K, V> {
 	 * Insert or replace an entry. Becomes the most-recently-used entry.
 	 *
 	 * If inserting causes `size` to exceed `maxSize`, the least-recently-used
-	 * entry is evicted and {@link LRUCacheOptions.onEvict | onEvict} fires.
+	 * entry is evicted and {@link LRUCacheOptions.onEvict | onEvict} fires. The
+	 * victim is removed *before* `onEvict` runs, so `size` never exceeds
+	 * `maxSize` even if the callback throws (the error propagates to the caller).
+	 *
+	 * `onEvict` may safely call back into the cache (`get`, `set`, `delete`):
+	 * the list and map are already consistent when it runs, and the outermost
+	 * `set` keeps evicting until `size <= maxSize`. A re-entrant `set` inside the
+	 * callback can itself evict (including the entry just inserted), and an
+	 * `onEvict` that unconditionally re-inserts on every eviction recurses
+	 * without bound, so guard against that in the callback.
 	 *
 	 * @param key - Entry key.
 	 * @param value - Entry value.
@@ -187,7 +196,9 @@ export class LRUCache<K, V> {
 
 		this.cache.set(key, newNode);
 
-		if (this.cache.size > this.maxSize) {
+		// A loop (not a single `if`) so a re-entrant `onEvict` that adds entries
+		// still ends with `size <= maxSize` once the outermost `set` returns.
+		while (this.cache.size > this.maxSize && this.tail) {
 			this.evictLRU();
 		}
 	}
@@ -335,12 +346,14 @@ export class LRUCache<K, V> {
 
 		const evictedNode = this.tail;
 
+		// Unlink first so the capacity invariant holds even if `onEvict` throws
+		// (the exception still propagates to the caller of `set`).
+		this.removeNode(evictedNode);
+		this.cache.delete(evictedNode.key);
+
 		if (this.onEvict) {
 			this.onEvict(evictedNode.key, evictedNode.value);
 		}
-
-		this.removeNode(evictedNode);
-		this.cache.delete(evictedNode.key);
 	}
 
 	/**

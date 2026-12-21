@@ -16,6 +16,24 @@
   limitations under the License.
 -->
 
+## 0.6.2
+
+### Patch Changes
+
+- [#409](https://github.com/resq-software/npm/pull/409) [`f6f1a62`](https://github.com/resq-software/npm/commit/f6f1a62cb53f5b24c818f9edc091db30763abca6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Semaphore and ExecutionQueue draining in quadratic time on Node by dequeuing from a head index instead of Array#shift
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix retry rejecting with null for attempts below 1 and Timers.disposeAll leaking interval-only or frame-only contexts
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix TaskExec stranding queued tasks after a throwing task and reject NaN or fractional Semaphore limits with a RangeError
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Clarify that TaskExec runs remaining tasks after a throw only while the host keeps running
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix groupBy, mapObjectMapValues and filterEntries on prototype-named keys, stop Timers tracking fired ids forever, return "Invalid date" from formatRelativeTime, and promote formatBytes at unit boundaries
+- Updated dependencies [[`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6)]:
+  - @resq-systems/logger@0.3.1
+  - @resq-systems/dsa@3.0.1
+  - @resq-systems/types@0.2.1
+
 ## 0.6.1
 
 ### Patch Changes

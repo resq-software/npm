@@ -293,9 +293,14 @@ describe("stripAnsi beyond colour codes", () => {
 
 	// A bounded, non-nested pattern has nothing to backtrack over.
 	it("stays linear on input built to force backtracking", () => {
-		const started = performance.now();
-		stripAnsi(ESC + "[".repeat(1_000_000));
-		expect(performance.now() - started).toBeLessThan(1_000);
+		// Fastest of three runs: contention only adds time, a quadratic pattern costs seconds.
+		let elapsed = Number.POSITIVE_INFINITY;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const started = performance.now();
+			stripAnsi(ESC + "[".repeat(1_000_000));
+			elapsed = Math.min(elapsed, performance.now() - started);
+		}
+		expect(elapsed).toBeLessThan(1_000);
 	});
 });
 

@@ -1,7 +1,6 @@
 /**
  *
  * Copyright 2026 ResQ Systems, Inc.
- * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,7 +21,9 @@ import { defineConfig } from "tsdown";
 export default defineConfig({
 	dts: true,
 	entry: ["src/**/*.ts", "!src/**/*.test.*"],
-	external: ["effect"],
+	deps: {
+		neverBundle: ["effect", /^effect\//],
+	},
 	outDir: "lib",
 	platform: "node",
 	unbundle: true,

@@ -77,6 +77,21 @@ describe("instrument-dial geometry", () => {
 		it("guards against a non-positive division count", () => {
 			expect(linearTicks(0, 10, 0)).toEqual([0, 10]);
 		});
+
+		it("keeps everyday ticks exact, since they become labels and keys", () => {
+			expect(linearTicks(-90, 90, 6)).toEqual([-90, -60, -30, 0, 30, 60, 90]);
+			expect(linearTicks(-6000, 6000, 12)).toEqual([
+				-6000, -5000, -4000, -3000, -2000, -1000, 0, 1000, 2000, 3000, 4000, 5000, 6000,
+			]);
+		});
+
+		it("stays finite when the span overflows the double range", () => {
+			const ticks = linearTicks(-Number.MAX_VALUE, Number.MAX_VALUE, 4);
+			expect(ticks.every(Number.isFinite)).toBe(true);
+			expect(ticks[0]).toBe(-Number.MAX_VALUE);
+			expect(ticks[4]).toBe(Number.MAX_VALUE);
+			expect(ticks[2]).toBe(0);
+		});
 	});
 
 	describe("describeArc", () => {

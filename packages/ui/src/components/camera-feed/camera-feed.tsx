@@ -111,6 +111,15 @@ export interface CameraFeedProps extends Omit<React.ComponentProps<"div">, "chil
 
 //#region Helpers
 
+/** Default intrinsic frame size, matching a 16:9 `aspect-video` box. */
+const DEFAULT_WIDTH = 640;
+const DEFAULT_HEIGHT = 360;
+
+/** `value` when it is a finite number above zero, otherwise `fallback`. */
+function positiveOr(value: number | undefined, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
 /**
  * Build the accessible name: which camera, doing what.
  *
@@ -156,13 +165,17 @@ function CameraFeed({
 	status = "connecting",
 	stale,
 	latencyMs,
-	width = 640,
-	height = 360,
+	width: requestedWidth,
+	height: requestedHeight,
 	videoRef,
 	label,
 	className,
 	...props
 }: Readonly<CameraFeedProps>) {
+	// NaN, Infinity and non-positive sizes become invalid attributes and make the
+	// intrinsic box fall back to browser defaults, the reflow these props prevent.
+	const width = positiveOr(requestedWidth, DEFAULT_WIDTH);
+	const height = positiveOr(requestedHeight, DEFAULT_HEIGHT);
 	const showPicture = status === "live" || status === "connecting";
 	const hasLatency = typeof latencyMs === "number" && Number.isFinite(latencyMs);
 	const pictureClass = cn("block h-full w-full object-cover", stale === true && "opacity-60");

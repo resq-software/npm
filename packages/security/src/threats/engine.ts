@@ -229,7 +229,7 @@ function detectResourceAbuse(value: string): ThreatFinding[] {
  */
 export function scanForThreats(input: string, options: ThreatScanOptions = {}): ThreatScanResult {
 	if (typeof input !== "string" || input.length === 0) {
-		return SAFE_RESULT;
+		return options.event === undefined ? SAFE_RESULT : { ...SAFE_RESULT, event: options.event };
 	}
 
 	const {

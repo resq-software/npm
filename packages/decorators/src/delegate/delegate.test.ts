@@ -20,6 +20,23 @@ import { delegateFn } from "./delegate.fn.js";
 
 describe("delegate", () => {
 	describe("delegateFn", () => {
+		test("default key keeps undefined, null, NaN and Infinity distinct", async () => {
+			let callCount = 0;
+			const fn = delegateFn(async (x: unknown) => {
+				callCount++;
+				await new Promise((r) => setTimeout(r, 10));
+				return String(x);
+			});
+			const results = await Promise.all([fn(undefined), fn(null), fn(Number.NaN), fn(Infinity)]);
+			expect(results).toEqual(["undefined", "null", "NaN", "Infinity"]);
+			expect(callCount).toBe(4);
+		});
+
+		test("default key supports bigint arguments", async () => {
+			const fn = delegateFn(async (x: bigint) => x.toString());
+			expect(await fn(10n)).toBe("10");
+		});
+
 		test("deduplicates concurrent calls with same args", async () => {
 			let callCount = 0;
 			const fn = delegateFn(async (x: number) => {
@@ -70,7 +87,7 @@ describe("delegate", () => {
 					await new Promise((r) => setTimeout(r, 50));
 					return obj.id;
 				},
-				(obj: { id: number }) => String(obj.id),
+				(obj: { id: number; ts: number }) => String(obj.id),
 			);
 
 			const [a, b] = await Promise.all([fn({ id: 1, ts: 100 }), fn({ id: 1, ts: 200 })]);

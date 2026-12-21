@@ -101,8 +101,10 @@ export function valueToAngle(
 	startAngle: number,
 	sweep: number,
 ): number {
-	const span = max - min;
-	const fraction = span === 0 ? 0 : (clamp(value, min, max) - min) / span;
+	// Halving first keeps `max - min` finite for values near the double limit,
+	// where the plain difference overflows to Infinity and the angle to NaN.
+	const span = max / 2 - min / 2;
+	const fraction = span === 0 ? 0 : (clamp(value, min, max) / 2 - min / 2) / span;
 	return startAngle + fraction * sweep;
 }
 
@@ -112,5 +114,16 @@ export function valueToAngle(
  */
 export function linearTicks(min: number, max: number, divisions: number): number[] {
 	const safe = Math.max(1, Math.round(divisions));
-	return Array.from({ length: safe + 1 }, (_unused, index) => min + ((max - min) * index) / safe);
+	const span = max - min;
+	// `min + span * i / n` is exact for everyday ranges (-90..90 by 6 gives -30,
+	// not -30.000000000000007), and those values become labels and React keys.
+	// Only when the span itself overflows (a range near the double limit) fall
+	// back to interpolating, which never forms the span and stays finite.
+	if (Number.isFinite(span)) {
+		return Array.from({ length: safe + 1 }, (_unused, index) => min + (span * index) / safe);
+	}
+	return Array.from({ length: safe + 1 }, (_unused, index) => {
+		const fraction = index / safe;
+		return min * (1 - fraction) + max * fraction;
+	});
 }

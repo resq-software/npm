@@ -60,12 +60,13 @@ export function TelemetryProvider({
 	url,
 	connect,
 	backoff,
+	onError,
 	children,
 }: Readonly<TelemetryProviderProps>) {
-	// One socket per provider instance; url/connect/backoff are read once.
+	// One socket per provider instance; url/connect/backoff/onError are read once.
 	const socketRef = useRef<TelemetrySocket | null>(null);
 	if (socketRef.current === null) {
-		socketRef.current = new TelemetrySocket({ backoff, connect, url });
+		socketRef.current = new TelemetrySocket({ backoff, connect, onError, url });
 	}
 	const socket = socketRef.current;
 	const [state, setState] = useState<ConnectionState>(socket.state);

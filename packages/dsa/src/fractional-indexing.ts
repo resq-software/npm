@@ -70,9 +70,16 @@ function digitIndex(char: string): number {
 }
 
 /**
- * Throws if `key` is not a canonical order key.
+ * Throws if `key` is not a canonical order key: every character must be one of
+ * the base-62 digits `0-9A-Za-z`, the integer part must be well-formed, and a
+ * fractional part must not end in a zero.
  */
 export function validateOrderKey(key: string): void {
+	for (let i = 0; i < key.length; i++) {
+		if (!DIGITS.includes(key[i])) {
+			throw new Error(`invalid order key: ${key}`);
+		}
+	}
 	if (key === SMALLEST_INTEGER) {
 		throw new Error(`invalid order key: ${key}`);
 	}
@@ -111,6 +118,7 @@ function midpoint(a: string, b: string | null): string {
 }
 
 function incrementInteger(x: string): string | null {
+	// biome-ignore lint/plugin/no-char-splits: keys are measured in UTF-16 code units throughout (getIntegerPart slices by code unit, digitIndex reads charCodeAt), so a code-point split would disagree with them.
 	const [head, ...digs] = x.split("");
 	let carry = true;
 	for (let i = digs.length - 1; carry && i >= 0; i--) {
@@ -137,6 +145,7 @@ function incrementInteger(x: string): string | null {
 }
 
 function decrementInteger(x: string): string | null {
+	// biome-ignore lint/plugin/no-char-splits: keys are measured in UTF-16 code units throughout (getIntegerPart slices by code unit, digitIndex reads charCodeAt), so a code-point split would disagree with them.
 	const [head, ...digs] = x.split("");
 	let borrow = true;
 	for (let i = digs.length - 1; borrow && i >= 0; i--) {
@@ -176,7 +185,9 @@ function keyBetweenUnchecked(a: string | null, b: string | null): string {
 		if (ib < b) return ib;
 		const res = decrementInteger(ib);
 		if (res == null) throw new Error("cannot decrement any more");
-		return res;
+		// Landing exactly on the reserved smallest integer would mint a key that
+		// validateOrderKey rejects; append a fractional part to stay canonical.
+		return res === SMALLEST_INTEGER ? res + midpoint("", null) : res;
 	}
 	if (b == null) {
 		const ia = getIntegerPart(a);

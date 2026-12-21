@@ -133,7 +133,7 @@ exec.exec(() => console.log("sooner"), 1000); // runs after 1s
 
 #### `exec(func, ttl): void`
 
-Schedules `func` to run after `ttl` milliseconds.
+Schedules `func` to run after `ttl` milliseconds. If `func` throws, the error surfaces as an uncaught exception from the timer and is not contained. The scheduler re-arms for the remaining queued tasks first, so they still fire provided the host keeps running (for example when an `uncaughtException` handler is installed); in a Node process with default exception handling the process exits before the next timer fires.
 
 ### parseCodePath / parseCodePathDetailed
 

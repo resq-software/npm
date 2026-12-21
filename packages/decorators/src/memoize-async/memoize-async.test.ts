@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { memoizeAsyncFn } from "./memoize-async.fn.js";
 import type { AsyncCache } from "./memoize-async.types.js";
 
@@ -98,5 +98,79 @@ describe("memoizeAsync", () => {
 			expect(await fn()).toBe("fresh");
 			expect(callCount).toBe(1);
 		});
+	});
+});
+
+describe("memoizeAsyncFn TTL with null results", () => {
+	let now = 0;
+	beforeEach(() => {
+		// Fake only the timers; drive the wall clock by hand so time can pass a due
+		// timer without firing it (the interleaving the model explores).
+		now = 0;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	test("a stale eviction scheduled for an earlier null result does not evict a later real entry early", async () => {
+		// Arrange: first call resolves null, second resolves a real value for the same key.
+		const results: Array<string | null> = [null, "REAL"];
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => results[calls++] as string, 10);
+
+		// Act: null stored at t=0 (eviction due t=10); recompute stores REAL at t=10.
+		await fn();
+		now = 10;
+		await fn();
+		// Fire only the stale timer due at t=10; the REAL entry's own TTL runs to t=20.
+		vi.advanceTimersToNextTimer();
+
+		// Assert: the REAL entry survives and is served without recomputing.
+		await expect(fn()).resolves.toBe("REAL");
+		expect(calls).toBe(2);
+	});
+});
+
+describe("memoizeAsyncFn TTL expiry survives a throwing cache.delete", () => {
+	let now = 0;
+	beforeEach(() => {
+		now = 0;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	test("evicts the other entries due at the same instant in the same firing, then still rethrows", async () => {
+		// Arrange: three keys due at t=5; deleting the first key throws synchronously.
+		const store = new Map<string, number>();
+		const cache = {
+			has: (k: string) => store.has(k),
+			get: (k: string) => store.get(k) ?? null,
+			set: (k: string, v: number) => {
+				store.set(k, v);
+			},
+			delete: (k: string) => {
+				if (k === "[0]") throw new Error("delete boom");
+				return store.delete(k);
+			},
+		};
+		const fn = memoizeAsyncFn(async (x: number) => x + 1, { cache, expirationTimeMs: 5 });
+		await fn(0);
+		await fn(1);
+		await fn(2);
+		now = 5;
+
+		// Act
+		expect(() => vi.advanceTimersToNextTimer()).toThrow("delete boom");
+
+		// Assert
+		expect(store.has("[1]")).toBe(false);
+		expect(store.has("[2]")).toBe(false);
 	});
 });

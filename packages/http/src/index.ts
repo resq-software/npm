@@ -17,16 +17,15 @@
 
 /**
  * @fileoverview Public API for `@resq-systems/http` — Effect-based HTTP client with
- * retry, timeout, and schema validation.
+ * retry, timeout, deadline, tracing, secret redaction, and schema validation.
  *
  * Subpath exports:
- * - `@resq-systems/http` — fetcher, retry, timeout, JSON helpers
+ * - `@resq-systems/http` — fetcher, retry, timeout, JSON helpers, observability, security
+ * - `@resq-systems/http/observability` — header & URL redaction layers and URL scrubbers
  * - `@resq-systems/http/security` — HTTPS redirect helper, request-ID extraction
  *
  * Requires `effect` (v4) as a peer dependency — the HTTP client lives in core at
- * `effect/http`. `@effect/platform` is NOT required: it never shipped a
- * v4, and its v3 line imports `effect/Either` and `effect/FiberRef`, which v4
- * removed. `@effect/platform-bun` is an optional peer for `BunHttpClient.layer`
+ * `effect/http`. `@effect/platform-bun` is an optional peer for `BunHttpClient.layer`
  * when running on Bun; `FetchHttpClient.layer` from core works everywhere else.
  *
  * @module @resq-systems/http
@@ -43,22 +42,10 @@
  * ```
  */
 
-export {
-	createApiResponseSchema,
-	createPaginatedSchema,
-	del,
-	fetcher,
-	FetcherError,
-	FetcherValidationError,
-	get,
-	head,
-	options,
-	patch,
-	post,
-	put,
-} from "./fetcher.js";
 export type {
+	FetcherErrorMetadata,
 	FetcherOptions,
+	FetcherValidationErrorMetadata,
 	Headers,
 	HostPattern,
 	HttpMethod,
@@ -66,6 +53,30 @@ export type {
 	QueryParams,
 	RequestBody,
 } from "./fetcher.js";
+export {
+	createApiResponseSchema,
+	createPaginatedSchema,
+	del,
+	FetcherError,
+	FetcherValidationError,
+	fetcher,
+	get,
+	head,
+	options,
+	patch,
+	post,
+	put,
+} from "./fetcher.js";
+export type { HttpRedactionOptions } from "./observability.js";
+export {
+	createHttpRedactionLayer,
+	DEFAULT_REDACTED_HEADER_NAMES,
+	DEFAULT_REDACTED_QUERY_PARAMS,
+	httpRedactionLayer,
+	redactAllUrlParams,
+	redactingEveryUrlParam,
+	redactUrl,
+} from "./observability.js";
 export {
 	getRequestId,
 	isRequestId,

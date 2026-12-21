@@ -186,6 +186,22 @@ export function objectMapFromEntries<Key extends string, Value>(
 }
 
 /**
+ * Defines `key` as an own, enumerable, writable, configurable data property.
+ * Unlike `target[key] = value`, this never invokes the inherited `__proto__`
+ * setter, so an own `"__proto__"` key cannot swap the target's prototype.
+ *
+ * @internal
+ */
+function defineOwn(target: object, key: string, value: unknown): void {
+	Object.defineProperty(target, key, {
+		value,
+		enumerable: true,
+		writable: true,
+		configurable: true,
+	});
+}
+
+/**
  * Filters an object using a predicate function, returning a new object with only the entries
  * that pass the predicate. Optimized to return the original object if no changes are needed.
  *
@@ -214,7 +230,7 @@ export function filterEntries<Key extends string, Value>(
 		if (!Object.hasOwn(object, key)) continue;
 		const value = object[key];
 		if (predicate(key, value)) {
-			result[key] = value;
+			defineOwn(result, key, value);
 		} else {
 			didChange = true;
 		}
@@ -244,7 +260,7 @@ export function mapObjectMapValues<Key extends string, ValueBefore, ValueAfter>(
 	const result = {} as { [K in Key]: ValueAfter };
 	for (const key in object) {
 		if (!Object.hasOwn(object, key)) continue;
-		result[key] = mapper(key, object[key]);
+		defineOwn(result, key, mapper(key, object[key]));
 	}
 	return result;
 }
@@ -304,6 +320,9 @@ export function areObjectsShallowEqual<T extends object>(obj1: T, obj2: T): bool
  * Groups an array of values into a record by a key extracted from each value.
  * The key selector function is called for each element to determine the grouping key.
  *
+ * Keys that collide with `Object.prototype` members (`constructor`, `__proto__`,
+ * `toString`, ...) are grouped like any other key and become own properties.
+ *
  * @param array - The array to group
  * @param keySelector - Function that extracts the grouping key from each value
  * @returns A record where keys are the extracted keys and values are arrays of grouped items
@@ -323,12 +342,17 @@ export function groupBy<K extends string, V>(
 	array: ReadonlyArray<V>,
 	keySelector: (value: V) => K,
 ): Record<K, V[]> {
-	const result = {} as Record<K, V[]>;
+	// Collect in a Map so keys such as "constructor" / "__proto__" never hit
+	// inherited Object.prototype members, then define them as own properties.
+	const groups = new Map<K, V[]>();
 	for (const value of array) {
 		const key = keySelector(value);
-		if (!result[key]) result[key] = [];
-		result[key].push(value);
+		const group = groups.get(key);
+		if (group) group.push(value);
+		else groups.set(key, [value]);
 	}
+	const result = {} as Record<K, V[]>;
+	for (const [key, group] of groups) defineOwn(result, key, group);
 	return result;
 }
 

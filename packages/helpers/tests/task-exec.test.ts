@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { TaskExec } from "../src/task-exec.js";
 
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -163,6 +163,36 @@ describe("TaskExec", () => {
 			for (let i = 1; i < fired.length; i++) {
 				expect(fired[i]!).toBeGreaterThanOrEqual(fired[i - 1]!);
 			}
+		});
+	});
+
+	describe("throwing tasks", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		test("a throwing task does not strand the remaining queued tasks", () => {
+			// Arrange
+			vi.useFakeTimers();
+			const executor = new TaskExec();
+			const ran: string[] = [];
+			executor.exec(() => ran.push("survivor"), 50);
+			executor.exec(() => {
+				throw new Error("boom");
+			}, 0);
+
+			// Act: the thrower fires first and its error propagates out of the timer.
+			let caught: unknown;
+			try {
+				vi.advanceTimersByTime(1);
+			} catch (error) {
+				caught = error;
+			}
+			vi.advanceTimersByTime(100);
+
+			// Assert
+			expect((caught as Error).message).toBe("boom");
+			expect(ran).toEqual(["survivor"]);
 		});
 	});
 });

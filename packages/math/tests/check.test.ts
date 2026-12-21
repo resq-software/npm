@@ -226,3 +226,32 @@ describe("Sort Checker", () => {
 		expect(() => checkExpr(expr)).toThrow(RecursionLimitError);
 	});
 });
+
+describe("checkExpr: lambda application and parameter sorts", () => {
+	it("checks the body of an applied lambda under the argument's sort, not a guessed num", () => {
+		// (λx. ¬x)(true) : bool — body needs a bool parameter.
+		expect(checkExpr(call(lambda("x", not(v("x"))), B(true)))).toEqual({ ok: true, sort: "bool" });
+		// (λx. #x)({1}) : num — body needs a set parameter.
+		expect(checkExpr(call(lambda("x", card(v("x"))), S(1)))).toEqual({ ok: true, sort: "num" });
+	});
+
+	it("still rejects an applied lambda whose body is ill-sorted for the argument", () => {
+		const r = checkExpr(call(lambda("x", not(v("x"))), N(1)));
+		expect(r.ok).toBe(false);
+	});
+
+	it("resolves curried applications whose inner lambda needs a non-num parameter", () => {
+		// (λx. λy. ¬y)(1)(true) : bool
+		expect(checkExpr(call(call(lambda("x", lambda("y", not(v("y")))), N(1)), B(true)))).toEqual({
+			ok: true,
+			sort: "bool",
+		});
+	});
+
+	it("does not let an outer variable of the same name change a lambda's verdict", () => {
+		const l = lambda("x", not(v("x")));
+		const alone = checkExpr(l);
+		const shadowed = checkExpr(l, new Map([["x", "bool" as const]]));
+		expect(shadowed).toEqual(alone);
+	});
+});

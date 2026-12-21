@@ -67,6 +67,17 @@ if (!result.ok) {
 }
 ```
 
+**Lambdas.** Lambda parameters carry no sort annotation. A lambda that is applied
+(`(λx. ¬x)(true)`) is checked with the parameter bound to the sort of the argument.
+A standalone lambda is checked with its parameter assumed `num` (an outer variable
+of the same name does not affect the verdict), so apply it to check a body that
+needs a different parameter sort.
+
+**Depth limit.** `parse`, `print`, `compile`, `evaluate` and `checkExpr` share a
+nesting limit of 200. `parse` enforces it on the finished tree, so a long
+left-associative chain such as `1+1+...` (more than about 200 terms) throws
+`RecursionLimitError` at parse time instead of at a later pass.
+
 ### Pretty Printing
 
 ```ts

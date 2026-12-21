@@ -354,8 +354,13 @@ export function maskEmail(email: string): Masked {
  *   instances / `Date`s lose their prototype. Only primitives, `null`,
  *   and `undefined` pass through unchanged.
  *
- * @throws {RangeError} On a circular reference — recursion has no cycle
- *   guard, so a self-referential object overflows the call stack.
+ *   Own keys named `__proto__` are kept as own keys of the result (the
+ *   result's prototype is never replaced). Nesting deeper than 256 levels is
+ *   replaced by the string `"[Truncated]"` rather than recursed into.
+ *
+ * @throws {RangeError} On a circular reference (an object that contains
+ *   itself, directly or through descendants). Shared non-cyclic references
+ *   are fine.
  *
  * @example
  * ```ts
@@ -379,20 +384,58 @@ export function sanitizeForLogging(
 		"apiKey",
 	],
 ): Record<string, unknown> {
+	return sanitizeLevel(obj, sensitiveFields, new Set(), 0);
+}
+
+/** Nesting depth beyond which {@link sanitizeForLogging} emits a marker instead of recursing. */
+const SANITIZE_MAX_DEPTH = 256;
+/** Placeholder written in place of content nested past {@link SANITIZE_MAX_DEPTH}. */
+const SANITIZE_TRUNCATED = "[Truncated]";
+
+/**
+ * Own-property assignment that is safe for attacker-controlled keys: a plain
+ * `target[key] = v` with key `"__proto__"` invokes the prototype setter and drops the entry.
+ */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, {
+		value,
+		enumerable: true,
+		writable: true,
+		configurable: true,
+	});
+}
+
+function sanitizeLevel(
+	obj: Record<string, unknown>,
+	sensitiveFields: string[],
+	ancestors: Set<object>,
+	depth: number,
+): Record<string, unknown> {
+	if (ancestors.has(obj)) {
+		throw new RangeError("sanitizeForLogging: circular reference");
+	}
+	ancestors.add(obj);
 	const sanitized: Record<string, unknown> = {};
 
 	for (const [key, value] of Object.entries(obj)) {
 		if (sensitiveFields.some((field) => key.toLowerCase().includes(field.toLowerCase()))) {
-			sanitized[key] = "[REDACTED]";
+			setOwn(sanitized, key, "[REDACTED]");
 		} else if (key.toLowerCase().includes("email") && typeof value === "string") {
-			sanitized[key] = maskEmail(value);
+			setOwn(sanitized, key, maskEmail(value));
 		} else if (typeof value === "object" && value !== null) {
-			sanitized[key] = sanitizeForLogging(value as Record<string, unknown>, sensitiveFields);
+			setOwn(
+				sanitized,
+				key,
+				depth + 1 >= SANITIZE_MAX_DEPTH
+					? SANITIZE_TRUNCATED
+					: sanitizeLevel(value as Record<string, unknown>, sensitiveFields, ancestors, depth + 1),
+			);
 		} else {
-			sanitized[key] = value;
+			setOwn(sanitized, key, value);
 		}
 	}
 
+	ancestors.delete(obj);
 	return sanitized;
 }
 //#endregion

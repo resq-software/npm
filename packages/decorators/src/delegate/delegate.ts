@@ -51,8 +51,9 @@ import type { Delegatable } from "./delegate.types.js";
  *
  * Dedup state (the in-flight-promise map) lives in the wrapper installed on the
  * descriptor, shared across all instances of the class. The default key is
- * `JSON.stringify(args)`; supply `keyResolver` for arguments that do not
- * serialize cleanly. See {@link delegateFn} for the settle-then-evict lifecycle
+ * the type-aware `defaultMemoKey(args)` shared with `@memoize`; supply
+ * `keyResolver` for arguments that do not serialize cleanly (circular references,
+ * symbols sharing a description). See {@link delegateFn} for the settle-then-evict lifecycle
  * and the synchronous key-generation failure mode.
  *
  * @template T - The type of the class containing the decorated method.
@@ -64,7 +65,7 @@ import type { Delegatable } from "./delegate.types.js";
  * @example
  * ```typescript
  * class ApiService {
- *   // Basic usage - uses JSON.stringify(args) as key
+ *   // Basic usage - uses the default type-aware key
  *   @delegate()
  *   async fetchData(id: string): Promise<Data> {
  *     return this.http.get(`/data/${id}`);

@@ -151,3 +151,65 @@ describe("CountMinSketch", () => {
 		});
 	});
 });
+
+describe("CountMinSketch count validation (round 2)", () => {
+	const make = () => new CountMinSketch(toProbability(0.01), toProbability(0.01));
+
+	it.each([0.5, -1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+		"rejects the non-integer count %s with a RangeError and leaves the sketch untouched",
+		(count) => {
+			// Arrange
+			const cms = make();
+			cms.increment("a", 2);
+
+			// Act
+			const attempt = () => cms.increment("a", count);
+
+			// Assert
+			expect(attempt).toThrow(RangeError);
+			expect(cms.estimate("a")).toBe(2);
+		},
+	);
+
+	it("keeps the documented negative counts and floors each lane at 0 instead of wrapping", () => {
+		// Arrange
+		const cms = make();
+		cms.increment("a", 2);
+
+		// Act
+		cms.increment("a", -1);
+		const afterDecrement = cms.estimate("a");
+		cms.increment("a", -5);
+
+		// Assert: master wrapped the lane to 4294967292 here.
+		expect(afterDecrement).toBe(1);
+		expect(cms.estimate("a")).toBe(0);
+	});
+
+	it("accepts a zero count as a no-op", () => {
+		const cms = make();
+		cms.increment("a", 0);
+		expect(cms.estimate("a")).toBe(0);
+	});
+
+	it("saturates at the uint32 maximum instead of wrapping below the true count", () => {
+		// Arrange
+		const cms = make();
+		cms.increment("a", 4_294_967_295);
+
+		// Act
+		cms.increment("a", 10);
+
+		// Assert
+		expect(cms.estimate("a")).toBe(4_294_967_295);
+	});
+
+	it("rejects NaN epsilon and delta", () => {
+		expect(() => new CountMinSketch(Number.NaN as Probability, toProbability(0.1))).toThrow(
+			RangeError,
+		);
+		expect(() => new CountMinSketch(toProbability(0.1), Number.NaN as Probability)).toThrow(
+			RangeError,
+		);
+	});
+});

@@ -1,6 +1,6 @@
 {
 	"name": "@resq-systems/security",
-	"version": "3.0.2",
+	"version": "3.0.4",
 	"description": "Security utilities: encryption, input validation, schemas, and PII sanitization",
 	"license": "Apache-2.0",
 	"type": "module",
@@ -72,11 +72,11 @@
 	"devDependencies": {
 		"@total-typescript/ts-reset": "^0.6.1",
 		"@types/node": "^26.6.3",
-		"effect": "4.0.0",
+		"effect": "4.2.1",
 		"jsdom": "^30.1.1",
 		"tsdown": "^0.23.0",
 		"typescript": "7.0.2",
-		"vitest": "5.0.2"
+		"vitest": "5.0.5"
 	},
 	"publishConfig": {
 		"access": "public",
@@ -107,7 +107,7 @@
 		"node": ">=20.19.0"
 	},
 	"dependencies": {
-		"@resq-systems/types": "^0.2.0",
-		"dompurify": "^3.4.16"
+		"@resq-systems/types": "^0.2.1",
+		"dompurify": "^3.5.0"
 	}
 }

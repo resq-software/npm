@@ -61,7 +61,9 @@ export function formatNumber(num: number): string {
  *   all return `"0 Bytes"`. Values at or beyond 1 PiB are clamped to the
  *   largest available unit (`TB`) rather than overflowing the unit table.
  *
- * @returns Human-readable size to two decimal places, e.g. `"1.50 MB"`.
+ * @returns Human-readable size to two decimal places, e.g. `"1.5 MB"`. A value
+ *   that rounds up to 1024 of a unit is promoted to the next unit
+ *   (`formatBytes(1048575)` → `"1 MB"`).
  *
  * @example
  * ```ts
@@ -84,7 +86,14 @@ export function formatBytes(bytes: number): string {
 		value /= k;
 		i += 1;
 	}
-	return `${Math.round(value * 100) / 100} ${sizes[i]}`;
+	// Rounding can carry a value up to the next unit (1048575 B -> 1024 KB);
+	// promote it so the output never shows "1024 <unit>" when a larger unit exists.
+	let rounded = Math.round(value * 100) / 100;
+	if (rounded >= k && i < sizes.length - 1) {
+		rounded = Math.round((value / k) * 100) / 100;
+		i += 1;
+	}
+	return `${rounded} ${sizes[i]}`;
 }
 
 /**

@@ -136,6 +136,52 @@ describe("Logger transports (Observer)", () => {
 		expect(mem.entries).toHaveLength(1);
 	});
 
+	test("a non-native thenable returned by a transport has its rejection handled", async () => {
+		// Promises from another realm (iframe, vm context) and promise libraries fail
+		// `instanceof Promise`; their rejections must still be observed.
+		const rejectionHandlers: unknown[] = [];
+		const foreign: LogTransport = {
+			name: "foreign-promise",
+			write() {
+				const thenable = {
+					// biome-ignore lint/suspicious/noThenProperty: a deliberate non-native thenable is the subject of this test
+					then(_onFulfilled: unknown, onRejected: unknown) {
+						rejectionHandlers.push(onRejected);
+					},
+				};
+				return thenable as unknown as Promise<void>;
+			},
+		};
+		Logger.addTransport(foreign);
+
+		expect(() => log.info("safe")).not.toThrow();
+		await Promise.resolve(); // adopting a thenable calls then() in a microtask
+
+		expect(rejectionHandlers).toHaveLength(1);
+		expect(typeof rejectionHandlers[0]).toBe("function");
+	});
+
+	test("a thenable whose then() throws does not break logging or sibling transports", async () => {
+		const hostile: LogTransport = {
+			name: "hostile-thenable",
+			write() {
+				return {
+					// biome-ignore lint/suspicious/noThenProperty: a deliberate hostile thenable is the subject of this test
+					then() {
+						throw new Error("then exploded");
+					},
+				} as unknown as Promise<void>;
+			},
+		};
+		const mem = new MemoryTransport();
+		Logger.addTransport(hostile);
+		Logger.addTransport(mem);
+
+		expect(() => log.info("resilient")).not.toThrow();
+		await Promise.resolve();
+		expect(mem.entries).toHaveLength(1);
+	});
+
 	test("a rejecting async transport does not surface as an unhandled rejection", () => {
 		const asyncBoom: LogTransport = {
 			name: "async-boom",
@@ -195,7 +241,7 @@ describe("JsonTransport", () => {
 		const circular: Record<string, unknown> = {};
 		circular.self = circular;
 		expect(() => log.info("circular", circular)).not.toThrow();
-		expect(JSON.parse(lines[0] as string).data).toBe("[unserializable]");
+		expect((JSON.parse(lines[0] as string) as { data: unknown }).data).toBe("[unserializable]");
 	});
 });
 

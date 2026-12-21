@@ -982,9 +982,11 @@ export const isObjectLike = (value: unknown): value is object =>
  * Rejects arrays, `Date`, `Map`, `Promise`, class instances, and anything
  * carrying a custom `Symbol.toStringTag`. The prototype test walks one level so
  * it stays correct across realms (an iframe's `Object.prototype` is a *different*
- * object than ours, but it is still the object whose own prototype is `null`),
- * and null-prototype dictionaries — the safe kind, immune to prototype
- * pollution — pass.
+ * object than ours, but it is still a null-rooted object that carries
+ * `hasOwnProperty` and `isPrototypeOf`), and null-prototype dictionaries — the
+ * safe kind, immune to prototype pollution — pass. A custom prototype chain that
+ * merely ends in `null` (for example `Object.create(Object.create(null))`) is
+ * rejected.
  *
  * **Example** (Dictionaries only)
  *
@@ -1010,7 +1012,16 @@ export const isPlainObject = (value: unknown): value is Record<string, unknown> 
 		return false;
 	}
 	const proto: unknown = Object.getPrototypeOf(value);
-	return proto === null || Object.getPrototypeOf(proto) === null;
+	if (proto === null) {
+		return true;
+	}
+	// The prototype must itself be a root, and must look like an `Object.prototype`
+	// (any realm's), so a custom null-rooted chain is not mistaken for a plain object.
+	if (Object.getPrototypeOf(proto) !== null) {
+		return false;
+	}
+	const names = Object.getOwnPropertyNames(proto);
+	return names.includes("hasOwnProperty") && names.includes("isPrototypeOf");
 };
 
 //#endregion

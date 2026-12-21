@@ -119,4 +119,33 @@ describe("MultiMap", () => {
 		expect(map.size).toBe(0);
 		expect(map.has("a")).toBe(false);
 	});
+
+	it("delete() removes NaN values, matching hasValue()", () => {
+		// Arrange
+		const map = new MultiMap<number, number>();
+		map.set(0, Number.NaN);
+		expect(map.hasValue(0, Number.NaN)).toBe(true);
+
+		// Act
+		map.delete(0, Number.NaN);
+
+		// Assert
+		expect(map.hasValue(0, Number.NaN)).toBe(false);
+		expect(map.has(0)).toBe(false);
+		expect(map.get(0)).toEqual([]);
+	});
+
+	it("delete() removes only NaN and keeps other values", () => {
+		// Arrange
+		const map = new MultiMap<string, number>();
+		map.set("a", 1);
+		map.set("a", Number.NaN);
+		map.set("a", Number.NaN);
+
+		// Act
+		map.delete("a", Number.NaN);
+
+		// Assert
+		expect(map.get("a")).toEqual([1]);
+	});
 });

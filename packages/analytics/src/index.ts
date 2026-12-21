@@ -226,6 +226,28 @@ export type ConsentListener = (state: ConsentState) => void;
 
 //#region Internal
 
+/**
+ * The most operations held per provider while that provider is still starting
+ * (the `posthog-js` import in flight, or the gtag.js bootstrap not yet queued).
+ * When the cap is reached the OLDEST operation is dropped to make room, so the
+ * buffer can never grow without bound on a page whose provider never loads.
+ */
+export const MAX_BUFFERED_EVENTS = 100;
+
+/** Push onto a bounded buffer, dropping the oldest entry when it is full. */
+const pushBounded = <T>(buffer: T[], item: T): void => {
+	// biome-ignore lint/plugin/no-queue-shifts: capped at MAX_BUFFERED_EVENTS (100) entries, so a shift moves at most 99 items.
+	if (buffer.length >= MAX_BUFFERED_EVENTS) buffer.shift();
+	buffer.push(item);
+};
+
+/**
+ * How one provider's start-up for a boot ended: `"started"` (it ran, or was
+ * cancelled by {@link Analytics.reset}) or `"stood-down"` (consent was withdrawn
+ * before it acted, so a later grant must start it).
+ */
+type ProviderOutcome = "started" | "stood-down";
+
 const isBrowser = (): boolean => typeof window !== "undefined";
 
 /**
@@ -294,7 +316,14 @@ const primitivesOnly = (
 	const out: Record<string, string | number | boolean> = {};
 	for (const [k, v] of Object.entries(props)) {
 		if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-			out[k] = v;
+			// defineProperty, not `out[k] = v`: assigning `__proto__` hits the
+			// inherited setter and silently drops the param.
+			Object.defineProperty(out, k, {
+				value: v,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
 		}
 	}
 	return out;
@@ -332,6 +361,24 @@ export class Analytics {
 	#initPromise: Promise<void> | null = null;
 	#bootPromise: Promise<void> | null = null;
 	#ga4Started = false;
+	/** True while the `posthog-js` import / `posthog.init` of the live boot is in flight. */
+	#phPending = false;
+	/** The current PostHog start-up cycle of the running boot. */
+	#phTask: Promise<ProviderOutcome> | null = null;
+	/** The current GA4 start-up cycle of the running boot. */
+	#gaTask: Promise<ProviderOutcome> | null = null;
+	/** PostHog stood down while consent was withdrawn: a grant must restart it. */
+	#phParked = false;
+	/** GA4 stood down while consent was withdrawn: a grant must restart it. */
+	#gaParked = false;
+	/** True from boot until the live boot has queued GA4's consent/js/config commands. */
+	#gaPending = false;
+	/** PostHog operations received while PostHog was still loading, oldest first. */
+	readonly #phBuffer: ((client: PostHog) => void)[] = [];
+	/** GA4 operations received before GA4's js/config were queued, oldest first. */
+	readonly #gaBuffer: (() => void)[] = [];
+	/** Bumped by {@link reset}; a boot that sees it change was cancelled and must stop. */
+	#epoch = 0;
 	#consent: ConsentState | null = null;
 	readonly #store: ConsentStore;
 	readonly #listeners = new Set<ConsentListener>();
@@ -368,7 +415,7 @@ export class Analytics {
 	 * Record the configuration and, if the visitor has already accepted
 	 * analytics, boot the configured providers.
 	 *
-	 * Idempotent and not cancellable: the first call wins and every later call
+	 * Idempotent and not cancellable by the caller: the first call wins and every later call
 	 * returns the *same* cached promise — the second call's `config` is ignored,
 	 * so a double-mount never re-inits PostHog / GA4. Concurrent calls are safe
 	 * for this reason; there is no `AbortSignal`.
@@ -381,16 +428,19 @@ export class Analytics {
 	 * dynamically imports `posthog-js`, calls `posthog.init`, injects the gtag.js
 	 * `<script>` into `document.head`, defines `window.gtag` as Google's snippet
 	 * does (unless the page already has one) and queues commands through it onto
-	 * `window.dataLayer`, and stores the PostHog client on this instance. On the
+	 * `window.dataLayer`, and stores the PostHog client on this instance. PostHog
+	 * and GA4 start independently: GA4 does not wait for the `posthog-js` import,
+	 * and a failed import does not stop GA4. On the
 	 * server or when `config.disabled` is set it resolves immediately with no
 	 * effects.
 	 *
 	 * @param config - PostHog/GA4 credentials plus cross-subdomain and debug flags.
 	 * @returns A promise that resolves once provider bootstrapping (if any) has
 	 *   settled. It **rejects** if the `posthog-js` dynamic import fails (e.g. a
-	 *   chunk load error) or `posthog.init` throws; because the promise is
-	 *   cached, a failed init is never retried — every later call re-returns the
-	 *   rejection.
+	 *   chunk load error), `posthog.init` throws, or GA4 start-up throws (e.g. a
+	 *   page-defined `window.gtag` that throws); the providers start independently,
+	 *   so one failing never stops the other. Because the promise is cached, a
+	 *   failed init is never retried — every later call re-returns the rejection.
 	 */
 	init(config: AnalyticsConfig): Promise<void> {
 		if (this.#initPromise) return this.#initPromise;
@@ -411,6 +461,7 @@ export class Analytics {
 		if (!this.#config) return Promise.resolve();
 		if (this.#bootPromise) {
 			this.#resume();
+			this.#restartParked(this.#config, this.#epoch);
 			return this.#bootPromise;
 		}
 		return this.#boot();
@@ -425,6 +476,7 @@ export class Analytics {
 	 */
 	denyConsent(): void {
 		this.#setConsent("denied");
+		this.#discardBuffered();
 		this.#posthog?.opt_out_capturing();
 		const ga4 = this.#config?.ga4;
 		if (ga4 && this.#ga4Started) {
@@ -457,7 +509,7 @@ export class Analytics {
 	#boot(): Promise<void> {
 		const config = this.#config;
 		if (!config) return Promise.resolve();
-		this.#bootPromise ??= this.#bootstrap(config);
+		this.#bootPromise ??= this.#bootstrap(config, this.#epoch);
 		return this.#bootPromise;
 	}
 
@@ -476,24 +528,233 @@ export class Analytics {
 		return Boolean(this.#config && !this.#config.disabled && this.consent === "granted");
 	}
 
-	async #bootstrap(config: AnalyticsConfig): Promise<void> {
-		if (config.disabled || !isBrowser()) return;
-		if (config.posthog) await this.#initPostHog(config);
-		if (this.consent !== "granted") {
-			// Declined while `posthog-js` was still loading. Nothing was started,
-			// so forget this boot and let a later acceptance run a fresh one.
-			this.#bootPromise = null;
-			return;
-		}
-		if (config.ga4) this.#initGa4(config.ga4);
+	/** Drop everything buffered for a provider that has not started: it must never be sent. */
+	#discardBuffered(): void {
+		this.#phBuffer.length = 0;
+		this.#gaBuffer.length = 0;
 	}
 
-	async #initPostHog(config: AnalyticsConfig): Promise<void> {
+	/**
+	 * Route a PostHog operation: run it now when the client is ready, buffer it
+	 * while the client is still loading, and drop it otherwise (PostHog not
+	 * configured, or its load failed).
+	 */
+	#toPostHog(op: (client: PostHog) => void): void {
+		if (this.#posthog) op(this.#posthog);
+		else if (this.#phPending) pushBounded(this.#phBuffer, op);
+	}
+
+	/**
+	 * Route a GA4 operation: run it now once GA4's `js`/`config` commands are
+	 * queued, and buffer it until then so no event precedes them in `dataLayer`.
+	 */
+	#toGa4(op: () => void): void {
+		if (this.#gaPending && !this.#ga4Started) pushBounded(this.#gaBuffer, op);
+		else op();
+	}
+
+	/**
+	 * Start every configured provider for this boot.
+	 *
+	 * State model: each provider start-up settles as `"started"`/`"failed"` (final
+	 * for this boot, its pending flag clears and its buffer drains or is dropped)
+	 * or `"stood-down"` (consent was withdrawn before it could act, so it did
+	 * nothing and stays pending). Each provider runs its own cycle
+	 * ({@link #driveProvider}): a stand-down while consent is granted again
+	 * restarts at once, and a stand-down while consent is still withdrawn parks
+	 * the provider until {@link grantConsent} restarts it ({@link #restartParked}),
+	 * without waiting for the other provider to settle. After any deny / re-grant
+	 * interleaving every configured provider is therefore started exactly once.
+	 * A provider that failed is never retried by this boot.
+	 */
+	async #bootstrap(config: AnalyticsConfig, epoch: number): Promise<void> {
+		if (config.disabled || !isBrowser()) return;
+		this.#phPending = Boolean(config.posthog);
+		this.#gaPending = Boolean(config.ga4);
+		this.#phParked = false;
+		this.#gaParked = false;
+		// The providers start independently: a slow or failing `posthog-js` import
+		// must neither delay GA4 nor leave it receiving events without js/config.
+		// Each one runs its own start / stand-down / restart cycle, so a provider
+		// that stood down is restarted by the next grant without waiting for the
+		// other provider's start-up to settle.
+		const initialPh: Promise<ProviderOutcome> = this.#driveProvider("posthog", config, epoch);
+		const initialGa: Promise<ProviderOutcome> = this.#driveProvider("ga4", config, epoch);
+		this.#phTask = initialPh;
+		this.#gaTask = initialGa;
+		this.#observe(initialPh);
+		this.#observe(initialGa);
+		let posthogResult: PromiseSettledResult<ProviderOutcome>;
+		let ga4Result: PromiseSettledResult<ProviderOutcome>;
+		for (;;) {
+			const phTask: Promise<ProviderOutcome> = this.#phTask ?? initialPh;
+			const gaTask: Promise<ProviderOutcome> = this.#gaTask ?? initialGa;
+			[posthogResult, ga4Result] = await Promise.allSettled([phTask, gaTask]);
+			// {@link reset} ran while a provider was loading: this boot belongs to a
+			// discarded configuration, so it must not touch the (now reset) instance.
+			if (epoch !== this.#epoch) return;
+			// A re-grant restarted a stood-down provider while the other was still
+			// settling: wait for the replacement too.
+			if (phTask !== this.#phTask || gaTask !== this.#gaTask) continue;
+			if (this.consent === "granted" && this.#restartParked(config, epoch)) continue;
+			break;
+		}
+		if (this.consent !== "granted") {
+			// Declined and not re-granted: forget this boot and let a later
+			// acceptance run a fresh one (a provider that already started is resumed
+			// rather than started twice).
+			this.#bootPromise = null;
+			this.#phPending = false;
+			this.#gaPending = false;
+			this.#discardBuffered();
+		}
+		if (posthogResult.status === "rejected") throw posthogResult.reason;
+		if (ga4Result.status === "rejected") throw ga4Result.reason;
+	}
+
+	/**
+	 * Run one provider's start-up for a boot until it started, failed, or stood
+	 * down with consent still withdrawn. A stand-down while consent is granted
+	 * again is restarted at once; a stand-down while consent is withdrawn parks
+	 * the provider until {@link grantConsent} restarts it.
+	 */
+	async #driveProvider(
+		name: "posthog" | "ga4",
+		config: AnalyticsConfig,
+		epoch: number,
+	): Promise<ProviderOutcome> {
+		for (;;) {
+			const outcome =
+				name === "posthog"
+					? await this.#initPostHog(config, epoch)
+					: await this.#startGa4(config, epoch);
+			if (outcome !== "stood-down" || epoch !== this.#epoch) return outcome;
+			if (this.consent !== "granted") {
+				if (name === "posthog") this.#phParked = true;
+				else this.#gaParked = true;
+				return outcome;
+			}
+		}
+	}
+
+	/**
+	 * Start again every provider parked by a withdrawal, now that consent is
+	 * granted. Each restarts on its own: neither waits for the other's start-up.
+	 *
+	 * @returns Whether any provider was restarted.
+	 */
+	#restartParked(config: AnalyticsConfig, epoch: number): boolean {
+		let restarted = false;
+		if (this.#phParked) {
+			this.#phParked = false;
+			this.#phTask = this.#driveProvider("posthog", config, epoch);
+			this.#observe(this.#phTask);
+			restarted = true;
+		}
+		if (this.#gaParked) {
+			this.#gaParked = false;
+			this.#gaTask = this.#driveProvider("ga4", config, epoch);
+			this.#observe(this.#gaTask);
+			restarted = true;
+		}
+		return restarted;
+	}
+
+	/**
+	 * Mark a provider task as observed so a rejection that settles before
+	 * {@link #bootstrap} next awaits it is not reported as unhandled. The outcome
+	 * is still read, and rethrown, from the task itself.
+	 */
+	#observe(task: Promise<ProviderOutcome>): void {
+		task.catch(() => undefined);
+	}
+
+	/** Start GA4 for a boot, independently of PostHog. */
+	async #startGa4(config: AnalyticsConfig, epoch: number): Promise<ProviderOutcome> {
+		const provider = config.ga4;
+		if (!provider) return "started";
+		let outcome: ProviderOutcome = "started";
+		try {
+			// Yield once so a decision made in the same tick as the boot (accept
+			// followed straight by decline) is honoured before anything is injected.
+			await Promise.resolve();
+			if (epoch !== this.#epoch) return "started";
+			if (this.consent !== "granted") {
+				outcome = "stood-down";
+				return outcome;
+			}
+			if (this.#ga4Started) {
+				// A boot cancelled by a decline had already started GA4: resume it.
+				setGa4OptOut(provider.measurementId, false);
+				gtag("consent", "update", { analytics_storage: "granted" });
+			} else {
+				this.#initGa4(provider);
+			}
+			return outcome;
+		} finally {
+			// A stood-down start stays pending so events tracked after a re-grant
+			// keep queueing behind the js/config commands that are still to come.
+			if (epoch === this.#epoch && outcome !== "stood-down") {
+				this.#gaPending = false;
+				this.#flushGa4(config, epoch);
+			}
+		}
+	}
+
+	/**
+	 * Replay what was buffered while GA4 started. Each operation is isolated (one
+	 * failing call does not drop the rest) and the replay stops as soon as the
+	 * instance is reset or consent is withdrawn, so a stale `identify` can never
+	 * leave after the reset that cleared it.
+	 */
+	#flushGa4(config: AnalyticsConfig, epoch: number): void {
+		const ops = this.#gaBuffer.splice(0);
+		if (!this.#ga4Started) return;
+		for (const op of ops) {
+			if (epoch !== this.#epoch || this.consent !== "granted") return;
+			try {
+				op();
+			} catch (error) {
+				if (config.debug) console.debug("[analytics] buffered GA4 call failed", error);
+			}
+		}
+	}
+
+	async #initPostHog(config: AnalyticsConfig, epoch: number): Promise<ProviderOutcome> {
 		const provider = config.posthog;
-		if (!provider) return;
+		if (!provider) return "started";
+		let outcome: ProviderOutcome = "started";
+		try {
+			outcome = await this.#loadPostHog(config, provider, epoch);
+			return outcome;
+		} finally {
+			if (epoch === this.#epoch && outcome !== "stood-down") {
+				this.#phPending = false;
+				// Anything still buffered means PostHog never became ready.
+				this.#phBuffer.length = 0;
+			}
+		}
+	}
+
+	async #loadPostHog(
+		config: AnalyticsConfig,
+		provider: NonNullable<AnalyticsConfig["posthog"]>,
+		epoch: number,
+	): Promise<ProviderOutcome> {
+		const existing = this.#posthog;
+		if (existing) {
+			// Already initialised by an earlier boot that a decline cut short: opt it
+			// back in rather than calling `posthog.init` a second time.
+			if (this.consent !== "granted") return "stood-down";
+			existing.opt_in_capturing();
+			this.#replayPostHog(config, existing, epoch);
+			return "started";
+		}
 		const mod = await import("posthog-js");
+		// Reset during the import: never initialise a client for a discarded boot.
+		if (epoch !== this.#epoch) return "started";
 		// Declined during the import: never initialise, so nothing is captured.
-		if (this.consent !== "granted") return;
+		if (this.consent !== "granted") return "stood-down";
 		const posthog = (mod as { default?: PostHog }).default ?? (mod as unknown as PostHog);
 		const baseOptions: Partial<PostHogConfig> = {
 			api_host: provider.host ?? "https://us.i.posthog.com",
@@ -507,6 +768,25 @@ export class Analytics {
 		}
 		posthog.init(provider.key, { ...baseOptions, ...provider.options });
 		this.#posthog = posthog;
+		this.#replayPostHog(config, posthog, epoch);
+		return "started";
+	}
+
+	/**
+	 * Replay what arrived while PostHog was loading, in order, before any later
+	 * call. Each operation is isolated; the replay stops when the instance is
+	 * reset or consent is withdrawn.
+	 */
+	#replayPostHog(config: AnalyticsConfig, posthog: PostHog, epoch: number): void {
+		for (const op of this.#phBuffer.splice(0)) {
+			if (epoch !== this.#epoch || this.consent !== "granted") return;
+			try {
+				op(posthog);
+			} catch (error) {
+				// One failing replayed call must not drop the rest or fail the boot.
+				if (config.debug) console.debug("[analytics] buffered call failed", error);
+			}
+		}
 	}
 
 	#initGa4(provider: GA4ProviderConfig): void {
@@ -534,7 +814,11 @@ export class Analytics {
 	 * Effectful, never throws: a no-op before {@link init}, while `disabled` and
 	 * without the visitor's consent (a `debug` log still fires first). Otherwise
 	 * forwards to `posthog.capture` and pushes a gtag `event` command onto
-	 * `window.dataLayer`.
+	 * `window.dataLayer`. While a provider is still starting (the `posthog-js`
+	 * import in flight, or GA4's `js`/`config` not yet queued) the call is
+	 * buffered for that provider — at most {@link MAX_BUFFERED_EVENTS}, oldest
+	 * dropped first — and replayed in order once it is ready; {@link reset},
+	 * {@link denyConsent} and a failed PostHog import discard it.
 	 *
 	 * @template E - The event name, narrowed to a registered key when one exists.
 	 * @param event - The event name.
@@ -551,9 +835,10 @@ export class Analytics {
 			console.debug("[analytics] track", event, properties);
 		}
 		if (!this.#canSend()) return;
-		this.#posthog?.capture(event, properties);
+		this.#toPostHog((ph) => ph.capture(event, properties));
 		if (this.#config.ga4) {
-			gtag("event", event, primitivesOnly(properties));
+			const params = primitivesOnly(properties);
+			this.#toGa4(() => gtag("event", event, params));
 		}
 	}
 
@@ -565,7 +850,8 @@ export class Analytics {
 	 * Effectful, never throws: a no-op before {@link init}, while `disabled` and
 	 * without the visitor's consent (a `debug` log still fires first). Otherwise
 	 * calls `posthog.identify` and emits gtag `set`/`config` commands on
-	 * `window.dataLayer`.
+	 * `window.dataLayer`. Buffered while a provider is still starting, exactly as
+	 * {@link track} describes.
 	 *
 	 * @param userId - The stable user identifier.
 	 * @param traits - Optional user properties / person profile fields.
@@ -576,11 +862,14 @@ export class Analytics {
 			console.debug("[analytics] identify", userId, traits);
 		}
 		if (!this.#canSend()) return;
-		this.#posthog?.identify(userId, traits);
+		this.#toPostHog((ph) => ph.identify(userId, traits));
 		const ga4 = this.#config.ga4;
 		if (ga4) {
-			gtag("set", "user_properties", primitivesOnly(traits));
-			gtag("config", ga4.measurementId, { ...ga4ConfigParams(ga4), user_id: userId });
+			const userProperties = primitivesOnly(traits);
+			this.#toGa4(() => {
+				gtag("set", "user_properties", userProperties);
+				gtag("config", ga4.measurementId, { ...ga4ConfigParams(ga4), user_id: userId });
+			});
 		}
 	}
 
@@ -594,6 +883,12 @@ export class Analytics {
 	 * cached init and boot promises all reset to `null`). Calling it on an
 	 * uninitialised instance is a harmless no-op. The visitor's consent decision
 	 * is kept: signing out is not a privacy choice.
+	 *
+	 * A boot still in flight (awaiting the `posthog-js` import) is cancelled: when
+	 * it resumes it sees that the instance was reset and returns without calling
+	 * `posthog.init`, storing a client, or starting GA4. The promise it returned
+	 * to its caller still resolves normally. Calls buffered for a provider that was
+	 * still starting are discarded, never replayed.
 	 */
 	reset(): void {
 		const ga4 = this.#config?.ga4;
@@ -601,11 +896,20 @@ export class Analytics {
 			gtag("config", ga4.measurementId, { ...ga4ConfigParams(ga4), user_id: null });
 		}
 		this.#posthog?.reset();
+		// Cancel any boot still awaiting `posthog-js`: it checks this epoch.
+		this.#epoch += 1;
 		this.#config = null;
 		this.#posthog = null;
 		this.#initPromise = null;
 		this.#bootPromise = null;
+		this.#phTask = null;
+		this.#gaTask = null;
+		this.#phParked = false;
+		this.#gaParked = false;
 		this.#ga4Started = false;
+		this.#phPending = false;
+		this.#gaPending = false;
+		this.#discardBuffered();
 	}
 
 	/**
@@ -618,15 +922,16 @@ export class Analytics {
 	 * Effectful, never throws: a no-op before {@link init}, while `disabled` and
 	 * without the visitor's consent (no `debug` log here, unlike
 	 * `track`/`identify`). Otherwise emits a PostHog `$pageview` and a gtag
-	 * `page_view` event.
+	 * `page_view` event. Buffered while a provider is still starting, exactly as
+	 * {@link track} describes.
 	 *
 	 * @param url - Explicit page URL; defaults to the current location.
 	 */
 	pageview(url?: string): void {
 		if (!this.#canSend()) return;
-		this.#posthog?.capture("$pageview", url ? { $current_url: url } : undefined);
+		this.#toPostHog((ph) => ph.capture("$pageview", url ? { $current_url: url } : undefined));
 		if (this.#config?.ga4) {
-			gtag("event", "page_view", url ? { page_location: url } : {});
+			this.#toGa4(() => gtag("event", "page_view", url ? { page_location: url } : {}));
 		}
 	}
 }
@@ -641,7 +946,7 @@ export const analytics = new Analytics();
  * @param config - PostHog/GA4 credentials plus cross-subdomain and debug flags.
  * @returns A promise that resolves once provider bootstrapping has settled, and
  *   rejects on the same conditions as {@link Analytics.init} (failed `posthog-js`
- *   import or `posthog.init` throw).
+ *   import, `posthog.init` throw, or a GA4 start-up throw).
  */
 export const initAnalytics = (config: AnalyticsConfig): Promise<void> => analytics.init(config);
 

@@ -51,9 +51,9 @@
  * @public
  */
 export class Timers {
-	private timeouts = new Map<string, number[]>();
-	private intervals = new Map<string, number[]>();
-	private rafs = new Map<string, number[]>();
+	private timeouts = new Map<string, Set<number>>();
+	private intervals = new Map<string, Set<number>>();
+	private rafs = new Map<string, Set<number>>();
 
 	/**
 	 * Creates a new Timers instance with bound methods for safe callback usage.
@@ -92,9 +92,18 @@ export class Timers {
 		timeout?: number,
 		...args: unknown[]
 	): number {
-		const id = window.setTimeout(handler, timeout, ...args);
-		const current = this.timeouts.get(contextId) ?? [];
-		this.timeouts.set(contextId, [...current, id]);
+		// String handlers are evaluated by the host and cannot be wrapped; their
+		// id stays tracked until dispose.
+		let id = 0;
+		const tracked =
+			typeof handler === "function"
+				? (...a: unknown[]) => {
+						this.forget(this.timeouts, contextId, id);
+						return handler(...a);
+					}
+				: handler;
+		id = window.setTimeout(tracked, timeout, ...args);
+		this.track(this.timeouts, contextId, id);
 		return id;
 	}
 
@@ -120,8 +129,7 @@ export class Timers {
 		...args: unknown[]
 	): number {
 		const id = window.setInterval(handler, timeout, ...args);
-		const current = this.intervals.get(contextId) ?? [];
-		this.intervals.set(contextId, [...current, id]);
+		this.track(this.intervals, contextId, id);
 		return id;
 	}
 
@@ -139,10 +147,28 @@ export class Timers {
 	 * @public
 	 */
 	requestAnimationFrame(contextId: string, callback: FrameRequestCallback): number {
-		const id = window.requestAnimationFrame(callback);
-		const current = this.rafs.get(contextId) ?? [];
-		this.rafs.set(contextId, [...current, id]);
+		let id = 0;
+		id = window.requestAnimationFrame((time) => {
+			this.forget(this.rafs, contextId, id);
+			callback(time);
+		});
+		this.track(this.rafs, contextId, id);
 		return id;
+	}
+
+	/** Records `id` under `contextId` in place (O(1), no array copy). */
+	private track(registry: Map<string, Set<number>>, contextId: string, id: number): void {
+		const ids = registry.get(contextId);
+		if (ids) ids.add(id);
+		else registry.set(contextId, new Set([id]));
+	}
+
+	/** Forgets a fired one-shot id, dropping the context entry once empty. */
+	private forget(registry: Map<string, Set<number>>, contextId: string, id: number): void {
+		const ids = registry.get(contextId);
+		if (!ids) return;
+		ids.delete(id);
+		if (ids.size === 0) registry.delete(contextId);
 	}
 
 	/**
@@ -174,11 +200,9 @@ export class Timers {
 	 * Disposes of all timers across all contexts.
 	 * Clears every timeout, interval, and animation frame managed by this instance.
 	 *
-	 * Caveat: iteration is driven by the timeout registry's keys, so only contexts
-	 * that registered at least one timeout via {@link setTimeout} are visited. A
-	 * context that registered *only* intervals or animation frames (never a
-	 * timeout) is not cleared by this method — dispose it explicitly with
-	 * {@link dispose}.
+	 * Visits every context present in any of the timeout, interval, or animation
+	 * frame registries, including contexts that registered only intervals or
+	 * animation frames.
 	 * @example
 	 * ```ts
 	 * const timers = new Timers()
@@ -191,7 +215,12 @@ export class Timers {
 	 * @public
 	 */
 	disposeAll() {
-		for (const contextId of this.timeouts.keys()) {
+		const contextIds = new Set([
+			...this.timeouts.keys(),
+			...this.intervals.keys(),
+			...this.rafs.keys(),
+		]);
+		for (const contextId of contextIds) {
 			this.dispose(contextId);
 		}
 	}

@@ -85,9 +85,10 @@ export interface Approach extends ApproachGeometry {
  *
  * @param offset Contact position relative to the observer, east/north in nautical miles.
  * @param relativeVelocity Contact velocity relative to the observer, east/north in knots.
- * @returns The approach geometry, or `null` when either vector is not finite. A solution
- *   computed from a guessed course is worse than no solution at all, so callers that
- *   cannot supply real motion should not fabricate one.
+ * @returns The approach geometry, or `null` when either vector is not finite, or when the
+ *   geometry overflows to a non-finite value (squared speed, range, time or distance of
+ *   closest approach). A solution computed from a guessed course is worse than no
+ *   solution at all, so callers that cannot supply real motion should not fabricate one.
  */
 export function closestApproach(
 	offset: Readonly<LocalOffset>,
@@ -111,9 +112,19 @@ export function closestApproach(
 		return { cpa: range, model: "constant-velocity", opening: false, tcpa: 0 };
 	}
 
-	const hoursToCpa =
-		-(offset.east * relativeVelocity.east + offset.north * relativeVelocity.north) /
-		relativeSpeedSquared;
+	const dot = offset.east * relativeVelocity.east + offset.north * relativeVelocity.north;
+	const hoursToCpa = -dot / relativeSpeedSquared;
+
+	// Finite inputs of enormous magnitude overflow the squares and the dot product. A bad
+	// solution is worse than none, so refuse rather than report NaN or Infinity. An infinite
+	// squared speed must be caught explicitly: it collapses the quotient to a finite `-0`.
+	if (
+		!Number.isFinite(range) ||
+		!Number.isFinite(relativeSpeedSquared) ||
+		!Number.isFinite(hoursToCpa)
+	) {
+		return null;
+	}
 
 	// At or past closest approach. `opening` is strictly negative rather than `<= 0`,
 	// because at exactly zero the contact is AT its closest approach, not past it.
@@ -122,18 +133,25 @@ export function closestApproach(
 	// a perpendicular relative velocity makes the dot product `-0`, and `-0 * 60` is
 	// `-0`, which would surface as a tcpa of "-0" in a readout. This also makes `cpa`
 	// exactly the present range instead of a float recomputation of it.
+	//
+	// `opening` is derived from the sign of the dot product, not of the quotient: the
+	// quotient can underflow to `-0` for extreme speed ratios and lose the distinction.
 	if (hoursToCpa <= 0) {
-		return { cpa: range, model: "constant-velocity", opening: hoursToCpa < 0, tcpa: 0 };
+		return { cpa: range, model: "constant-velocity", opening: dot > 0, tcpa: 0 };
 	}
 
+	const cpa = Math.hypot(
+		offset.east + relativeVelocity.east * hoursToCpa,
+		offset.north + relativeVelocity.north * hoursToCpa,
+	);
+	const tcpa = hoursToCpa * MINUTES_PER_HOUR;
+	if (!Number.isFinite(cpa) || !Number.isFinite(tcpa)) return null;
+
 	return {
-		cpa: Math.hypot(
-			offset.east + relativeVelocity.east * hoursToCpa,
-			offset.north + relativeVelocity.north * hoursToCpa,
-		),
+		cpa,
 		model: "constant-velocity",
 		opening: false,
-		tcpa: hoursToCpa * MINUTES_PER_HOUR,
+		tcpa,
 	};
 }
 
