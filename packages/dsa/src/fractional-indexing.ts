@@ -176,7 +176,9 @@ function keyBetweenUnchecked(a: string | null, b: string | null): string {
 		if (ib < b) return ib;
 		const res = decrementInteger(ib);
 		if (res == null) throw new Error("cannot decrement any more");
-		return res;
+		// Landing exactly on the reserved smallest integer would mint a key that
+		// validateOrderKey rejects; append a fractional part to stay canonical.
+		return res === SMALLEST_INTEGER ? res + midpoint("", null) : res;
 	}
 	if (b == null) {
 		const ia = getIntegerPart(a);

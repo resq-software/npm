@@ -15,17 +15,24 @@
  * limitations under the License.
  */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Duration, Effect, Layer, Schema } from "effect";
-import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+	HttpClient,
+	HttpClientError,
+	type HttpClientRequest,
+	HttpClientResponse,
+} from "effect/http";
 import {
 	createApiResponseSchema,
 	createPaginatedSchema,
 	del,
 	fetcher,
 	FetcherError,
+	type FetcherOptions,
 	FetcherValidationError,
 	get,
+	type HostPattern,
 	head,
 	options as optionsHelper,
 	patch,
@@ -40,7 +47,7 @@ import {
 const makeClient = (
 	handler: (
 		req: HttpClientRequest.HttpClientRequest,
-	) => Effect.Effect<HttpClientResponse.HttpClientResponse, unknown, never>,
+	) => Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError, never>,
 ) => {
 	const client = HttpClient.make((req, _url, _signal, _fiber) => handler(req));
 	return Layer.succeed(HttpClient.HttpClient, client);
@@ -439,7 +446,17 @@ describe("fetcher – HTTP errors", () => {
 	});
 
 	it("returns FetcherError on network failure", async () => {
-		const clientLayer = makeClient(() => Effect.fail(new Error("Connection refused")));
+		const clientLayer = makeClient((request) =>
+			Effect.fail(
+				new HttpClientError.HttpClientError({
+					reason: new HttpClientError.TransportError({
+						request,
+						cause: new Error("Connection refused"),
+						description: "Connection refused",
+					}),
+				}),
+			),
+		);
 
 		const error = await Effect.runPromise(
 			Effect.flip(Effect.provide(fetcher("/api/dead"), clientLayer)),
@@ -569,6 +586,122 @@ describe("fetcher – timeout", () => {
 	});
 });
 
+describe("fetcher – timeout covers the response body", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("fails the attempt when headers arrive but the body stalls past timeout", async () => {
+		vi.useFakeTimers();
+		// Arrange: headers resolve immediately, the body stream never yields.
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), {
+						status: 200,
+					}),
+				),
+			),
+		);
+		let settled: unknown;
+		const run = Effect.runPromise(
+			Effect.flip(Effect.provide(fetcher("/api/stall", "GET", { timeout: 100 }), clientLayer)),
+		).then((e) => {
+			settled = e;
+		});
+
+		// Act
+		await vi.advanceTimersByTimeAsync(500);
+
+		// Assert
+		expect(settled).toBeInstanceOf(FetcherError);
+		expect((settled as FetcherError).message).toContain("Request timed out");
+		await run;
+	});
+
+	it("fails an error-status attempt whose error body stalls past timeout", async () => {
+		vi.useFakeTimers();
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), {
+						status: 503,
+					}),
+				),
+			),
+		);
+		let settled: unknown;
+		const run = Effect.runPromise(
+			Effect.flip(Effect.provide(fetcher("/api/stall", "GET", { timeout: 100 }), clientLayer)),
+		).then((e) => {
+			settled = e;
+		});
+
+		await vi.advanceTimersByTimeAsync(500);
+
+		expect(settled).toBeInstanceOf(FetcherError);
+		expect((settled as FetcherError).message).toContain("Request timed out");
+		await run;
+	});
+
+	const stalledBodyAttempts = async (status: number | undefined) => {
+		vi.useFakeTimers();
+		let calls = 0;
+		const clientLayer = makeClient((req) => {
+			calls++;
+			if (status === undefined) return Effect.never;
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), { status }),
+				),
+			);
+		});
+		let settled: unknown;
+		const run = Effect.runPromise(
+			Effect.flip(
+				Effect.provide(
+					fetcher("/api/stall", "GET", { timeout: 100, retries: 2, retryDelay: 10 }),
+					clientLayer,
+				),
+			),
+		).then((e) => {
+			settled = e;
+		});
+		await vi.advanceTimersByTimeAsync(5000);
+		await run;
+		return { calls, error: settled as FetcherError };
+	};
+
+	it("keeps the received status and does not retry a non-429 4xx whose body stalls", async () => {
+		const { calls, error } = await stalledBodyAttempts(400);
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.message).toContain("Request timed out");
+		expect(error.status).toBe(400);
+		expect(calls).toBe(1);
+	});
+
+	it("retries a 429 whose body stalls", async () => {
+		const { calls, error } = await stalledBodyAttempts(429);
+		expect(error.status).toBe(429);
+		expect(calls).toBe(3);
+	});
+
+	it("retries a 5xx whose body stalls", async () => {
+		const { calls, error } = await stalledBodyAttempts(503);
+		expect(error.status).toBe(503);
+		expect(calls).toBe(3);
+	});
+
+	it("retries a header timeout (no status received)", async () => {
+		const { calls, error } = await stalledBodyAttempts(undefined);
+		expect(error.status).toBeUndefined();
+		expect(calls).toBe(3);
+	});
+});
+
 // ------------------------------------------------------------------
 // onError callback
 // ------------------------------------------------------------------
@@ -613,6 +746,98 @@ describe("fetcher – onError callback", () => {
 		);
 		expect(errors.length).toBeGreaterThanOrEqual(1);
 		expect(errors.some((e) => e instanceof FetcherValidationError)).toBe(true);
+	});
+});
+
+describe("fetcher – onError for pre-flight failures", () => {
+	const okLayer = makeClient((req) =>
+		Effect.succeed(HttpClientResponse.fromWeb(req, new Response("{}", { status: 200 }))),
+	);
+	const collect = async (
+		run: (onError: (e: unknown) => void) => Effect.Effect<unknown, unknown, HttpClient.HttpClient>,
+	) => {
+		const errors: unknown[] = [];
+		const result = await Effect.runPromise(
+			Effect.flip(
+				Effect.provide(
+					run((e) => errors.push(e)),
+					okLayer,
+				),
+			),
+		);
+		return { errors, result };
+	};
+
+	it("invokes onError exactly once for an invalid URL", async () => {
+		const { errors, result } = await collect((onError) => fetcher("http://", "GET", { onError }));
+		expect(result).toBeInstanceOf(FetcherError);
+		expect(errors).toEqual([result]);
+	});
+
+	it("invokes onError exactly once when allowedHosts rejects the host", async () => {
+		const { errors, result } = await collect((onError) =>
+			fetcher("https://evil.test/x", "GET", { allowedHosts: ["good.test"], onError }),
+		);
+		expect(result).toBeInstanceOf(FetcherError);
+		expect(errors).toEqual([result]);
+	});
+
+	it("invokes onError exactly once when blockedHosts rejects the host", async () => {
+		const { errors, result } = await collect((onError) =>
+			fetcher("http://localhost/x", "GET", { blockedHosts: ["localhost"], onError }),
+		);
+		expect(result).toBeInstanceOf(FetcherError);
+		expect(errors).toEqual([result]);
+	});
+
+	it("defers the pre-flight onError until the effect runs, once per run", async () => {
+		// Arrange
+		const errors: unknown[] = [];
+		const effect = fetcher("http://localhost/x", "GET", {
+			blockedHosts: ["localhost"],
+			onError: (e) => errors.push(e),
+		});
+
+		// Assert: building the effect has no side effect
+		expect(errors).toEqual([]);
+
+		// Act
+		const first = await Effect.runPromise(Effect.flip(Effect.provide(effect, okLayer)));
+		const second = await Effect.runPromise(Effect.flip(Effect.provide(effect, okLayer)));
+
+		// Assert
+		expect(first).toBeInstanceOf(FetcherError);
+		expect(errors).toEqual([first, second]);
+	});
+
+	it("does not throw from fetcher() itself when a pre-flight onError throws", () => {
+		// Arrange
+		const onError = () => {
+			throw new Error("onError failed");
+		};
+
+		// Act + Assert
+		expect(() => fetcher("http://", "GET", { onError })).not.toThrow();
+	});
+
+	it("invokes onError exactly once when bodyType 'form' gets a non-FormData body", async () => {
+		const { errors, result } = await collect((onError) =>
+			fetcher("/api/x", "POST", { bodyType: "form", onError }, undefined, { a: 1 }),
+		);
+		expect(result).toBeInstanceOf(FetcherError);
+		expect((result as FetcherError).message).toContain("requires a FormData body");
+		expect(errors).toEqual([result]);
+	});
+
+	it("invokes onError exactly once when the JSON body cannot be serialised", async () => {
+		const circular: Record<string, unknown> = {};
+		circular.self = circular;
+		const { errors, result } = await collect((onError) =>
+			fetcher("/api/x", "POST", { onError }, undefined, circular as never),
+		);
+		expect(result).toBeInstanceOf(FetcherError);
+		expect((result as FetcherError).message).toContain("Failed to serialize request body");
+		expect(errors).toEqual([result]);
 	});
 });
 
@@ -848,5 +1073,80 @@ describe("fetcher – allowedHosts / blockedHosts (SSRF protection)", () => {
 			expect(error, url).toBeInstanceOf(FetcherError);
 			expect((error as FetcherError).message, url).toContain("is blocked");
 		}
+	});
+});
+
+describe("fetcher – host filters normalise the FQDN spelling once", () => {
+	const clientLayer = makeClient((req) =>
+		Effect.succeed(HttpClientResponse.fromWeb(req, new Response("{}", { status: 200 }))),
+	);
+	const run = (url: string, opts: FetcherOptions) =>
+		Effect.runPromise(Effect.provide(fetcher(url, "GET", opts), clientLayer)).then(
+			() => ({ _tag: "Right" as const }),
+			() => ({ _tag: "Left" as const }),
+		);
+
+	it.each([
+		"http://localhost./x",
+		"http://LOCALHOST./x",
+		"http://localhost../x",
+		"http://LocalHost/x",
+	])("blocks %s when blockedHosts lists 'localhost'", async (url) => {
+		const result = await run(url, { blockedHosts: ["localhost"] });
+		expect(result._tag).toBe("Left");
+	});
+
+	it("blocks a trailing-dot host against a trailing-dot or mixed-case pattern", async () => {
+		// The type rejects uppercase literals, but patterns from config files or
+		// env vars reach the matcher untyped; normalisation must still apply.
+		const upperDotted = "LOCALHOST." as HostPattern;
+		const mixedDotted = "Localhost." as HostPattern;
+		expect((await run("http://localhost/x", { blockedHosts: [upperDotted] }))._tag).toBe("Left");
+		expect((await run("http://localhost./x", { blockedHosts: [mixedDotted] }))._tag).toBe("Left");
+	});
+
+	it("blocks trailing-dot spellings of an IPv6 loopback in brackets", async () => {
+		expect((await run("http://[::1]/x", { blockedHosts: ["::1"] }))._tag).toBe("Left");
+		expect((await run("http://[::1]:8080/x", { blockedHosts: ["[::1]"] }))._tag).toBe("Left");
+	});
+
+	it("blocks trailing-dot subdomains and the apex against wildcard entries", async () => {
+		const opts: FetcherOptions = { blockedHosts: ["*.Malicious.com"] };
+		expect((await run("http://sub.malicious.com./x", opts))._tag).toBe("Left");
+		expect((await run("http://MALICIOUS.com./x", opts))._tag).toBe("Left");
+	});
+
+	it("allows trailing-dot spellings of an allowed host (allowedHosts)", async () => {
+		expect(
+			(await run("https://api.example.com./x", { allowedHosts: ["api.example.com"] }))._tag,
+		).toBe("Right");
+		expect(
+			(await run("https://API.example.com./x", { allowedHosts: ["*.example.com"] }))._tag,
+		).toBe("Right");
+		expect(
+			(await run("https://api.example.com/x", { allowedHosts: ["api.example.com."] }))._tag,
+		).toBe("Right");
+	});
+
+	it("does not let a doubly-dotted host satisfy an allow-list entry", async () => {
+		// Only one root-label dot is a valid FQDN spelling; "example.com.." is not a DNS name.
+		expect((await run("http://example.com../x", { allowedHosts: ["example.com"] }))._tag).toBe(
+			"Left",
+		);
+		expect(
+			(await run("http://api.example.com../x", { allowedHosts: ["*.example.com"] }))._tag,
+		).toBe("Left");
+	});
+
+	it("still rejects hosts that are not on the allow list", async () => {
+		expect((await run("https://evil.test./x", { allowedHosts: ["api.example.com"] }))._tag).toBe(
+			"Left",
+		);
+	});
+
+	it("does not over-block: a different host with a trailing dot passes", async () => {
+		expect((await run("http://example.com./x", { blockedHosts: ["localhost"] }))._tag).toBe(
+			"Right",
+		);
 	});
 });

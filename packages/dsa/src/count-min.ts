@@ -25,6 +25,9 @@
 
 import type { Probability } from "./schemas.js";
 
+/** Largest value a `Uint32Array` lane can hold; counters saturate here. */
+const UINT32_MAX = 0xffff_ffff;
+
 /**
  * Sub-linear-memory frequency estimator.
  *
@@ -60,10 +63,10 @@ export class CountMinSketch {
 	 * @throws {RangeError} If either parameter is outside `(0, 1)`.
 	 */
 	constructor(epsilon: Probability, delta: Probability) {
-		if (epsilon <= 0 || epsilon >= 1) {
+		if (!(epsilon > 0 && epsilon < 1)) {
 			throw new RangeError(`CountMinSketch: epsilon must be in (0, 1), got ${epsilon}`);
 		}
-		if (delta <= 0 || delta >= 1) {
+		if (!(delta > 0 && delta < 1)) {
 			throw new RangeError(`CountMinSketch: delta must be in (0, 1), got ${delta}`);
 		}
 		this.#width = Math.ceil(Math.E / epsilon);
@@ -83,25 +86,39 @@ export class CountMinSketch {
 	/**
 	 * Add `count` to the running tally for `key`. Mutates the sketch in place.
 	 *
-	 * Counters live in unsigned 32-bit lanes, so a tally that passes
-	 * `2³² − 1` wraps around rather than saturating.
+	 * Counters live in unsigned 32-bit lanes and are clamped to
+	 * `[0, 2³² − 1]` rather than wrapping: an increment **saturates** at the
+	 * ceiling (so `estimate` never wraps to a small value, it simply stops
+	 * growing) and a decrement **floors** at `0`. Once a counter has saturated,
+	 * the `estimate ≥ trueCount` guarantee no longer holds for keys whose true
+	 * count exceeds `2³² − 1`: the estimate is capped at that ceiling.
 	 *
 	 * @param key - The item being counted.
-	 * @param count - Increment amount; defaults to `1`. Negative counts are
-	 *   permitted but break the upper-bound guarantee (and can wrap a lane to a
-	 *   large value).
+	 * @param count - Increment amount; defaults to `1`. Must be a finite
+	 *   integer (`0` is a no-op); a fractional or non-finite value would
+	 *   otherwise be silently truncated. Negative counts are permitted but break
+	 *   the `estimate ≥ trueCount` guarantee (a shared lane can be decremented
+	 *   below another key's true count).
+	 * @throws {RangeError} If `count` is not a finite integer. The sketch is
+	 *   left unchanged.
 	 */
 	increment(key: string, count = 1): void {
+		if (!Number.isInteger(count)) {
+			throw new RangeError(`CountMinSketch: count must be a finite integer, got ${count}`);
+		}
 		for (let i = 0; i < this.#depth; i++) {
 			const row = this.#table[i]!;
 			const idx = this.#hash(key, (i * 0x9e3779b9) >>> 0);
-			row[idx] = row[idx]! + count;
+			row[idx] = Math.min(UINT32_MAX, Math.max(0, row[idx]! + count));
 		}
 	}
 
 	/**
 	 * @returns An over-estimate of the number of times `key` has been
-	 *   incremented. Never returns less than the true count.
+	 *   incremented, capped at `2³² − 1`. Never returns less than the true count
+	 *   while the true count is at most `2³² − 1` and only non-negative
+	 *   increments were used; above that ceiling (saturation) or after negative
+	 *   counts the guarantee does not hold.
 	 */
 	estimate(key: string): number {
 		let min = Infinity;

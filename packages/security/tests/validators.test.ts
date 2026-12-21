@@ -1231,9 +1231,18 @@ describe("output encoders", () => {
 				`"${",\ufdfa".repeat(1_000_000)},'=1"`,
 			],
 		])("encodes %s in well under a second", (_label, value, expected) => {
-			const started = performance.now();
-			const encoded = escapeCsvField(value);
-			const elapsed = performance.now() - started;
+			// Fastest of three runs, not one sample. Scheduler noise only ever adds time, so
+			// the minimum is the closest estimate of the encoder's real cost. A quadratic
+			// regression costs many seconds on every run and still crosses the budget, so
+			// this drops the contention noise (1.27 s was seen in a parallel run of every
+			// package) without loosening what the budget guards.
+			let elapsed = Number.POSITIVE_INFINITY;
+			let encoded = "";
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const started = performance.now();
+				encoded = escapeCsvField(value);
+				elapsed = Math.min(elapsed, performance.now() - started);
+			}
 
 			expect(encoded === expected).toBe(true);
 			expect(elapsed).toBeLessThan(1_000);

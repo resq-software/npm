@@ -263,3 +263,43 @@ describe("isEqualAllowingForFloatingPointErrors", () => {
 		expect(isEqualAllowingForFloatingPointErrors({ x: 0.3 }, { y: 0.3 })).toBe(false);
 	});
 });
+
+describe("prototype-colliding keys (tla-ts G1 / H1 / H2)", () => {
+	it("groupBy groups under keys that collide with Object.prototype members", () => {
+		for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+			const out = groupBy([1, 2], () => key);
+			expect(Object.hasOwn(out, key)).toBe(true);
+			expect(Object.getOwnPropertyDescriptor(out, key)?.value).toEqual([1, 2]);
+		}
+	});
+
+	it("groupBy keeps ordinary grouping behaviour and a normal prototype", () => {
+		const out = groupBy([1, 2, 3], (n) => (n % 2 ? "odd" : "even"));
+		expect(out).toEqual({ odd: [1, 3], even: [2] });
+		expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+	});
+
+	it("mapObjectMapValues keeps an own __proto__ key and does not swap the prototype", () => {
+		const input = JSON.parse('{"__proto__":{"x":1},"a":1}') as Record<string, unknown>;
+		const out = mapObjectMapValues(input, (_k, v) => v) as Record<string, unknown>;
+		expect(Object.hasOwn(out, "__proto__")).toBe(true);
+		expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+		expect(out.x).toBeUndefined();
+		expect(Object.keys(out).sort()).toEqual(["__proto__", "a"]);
+	});
+
+	it("mapObjectMapValues keeps a primitive-valued own __proto__ key", () => {
+		const input = JSON.parse('{"__proto__":5}') as Record<string, number>;
+		const out = mapObjectMapValues(input, (_k, v) => v + 1);
+		expect(Object.getOwnPropertyDescriptor(out, "__proto__")?.value).toBe(6);
+	});
+
+	it("filterEntries keeps an own __proto__ key and does not swap the prototype", () => {
+		const input = JSON.parse('{"__proto__":{"x":1},"a":1,"b":2}') as Record<string, unknown>;
+		const out = filterEntries(input, (k) => k !== "b") as Record<string, unknown>;
+		expect(Object.hasOwn(out, "__proto__")).toBe(true);
+		expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+		expect(out.x).toBeUndefined();
+		expect(Object.keys(out)).toEqual(["__proto__", "a"]);
+	});
+});

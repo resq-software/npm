@@ -477,10 +477,16 @@ const LOG_SHORTHAND: Readonly<Record<string, string>> = {
  * what an operator sees, and one carrying a bidirectional override reorders the line
  * without altering a byte of it.
  *
- * Escaping rather than stripping is deliberate. The record is evidence, so the encoded
- * form is reversible and nothing is silently discarded — contrast `stripAnsi`, which
+ * Escaping rather than stripping is deliberate. The record is evidence, so every
+ * character stays visible and nothing is silently discarded — contrast `stripAnsi`, which
  * deletes. Structured logging is still the better answer, because it removes the
  * ambiguity this function can only make visible; use both.
+ *
+ * Backslash is not itself escaped, so the encoding is not injective: a literal
+ * backslash followed by `n` renders the same as an encoded LF. Single-line safety is
+ * unaffected, but the output is not losslessly decodable, and a written `\\n` does not
+ * prove a newline occurred. Escaping backslash would change the output for every existing
+ * value that contains one, so that is deliberately left as is.
  *
  * @param value - Untrusted field value. Non-string or empty input yields `""`.
  * @param options - Optional bounds.
@@ -1038,8 +1044,9 @@ export function validateSafeText(input: string): boolean {
 }
 
 /**
- * Letters, marks, apostrophes, hyphens, periods, spaces, and the two joiners — nothing
- * else.
+ * Letters, marks, apostrophes, hyphens, periods, the space character (U+0020, never TAB,
+ * CR, LF, NBSP or a Unicode line separator), and the two joiners — nothing else, with at
+ * least one letter.
  *
  * U+200C (ZWNJ) and U+200D (ZWJ) are part of the spelling, not decoration. Persian and
  * Hindi names need them to be written correctly — a ZWNJ is what keeps the two halves
@@ -1048,7 +1055,7 @@ export function validateSafeText(input: string): boolean {
  * `(`, `;`, `$`, `=`, digits) stays excluded. Written as escapes, not literals — an
  * invisible character pasted into a character class is unreviewable in a diff.
  */
-const PERSON_NAME_PATTERN = /^[\p{L}\p{M}'’.\-\s\u{200C}\u{200D}]+$/u;
+const PERSON_NAME_PATTERN = /^(?=[^\p{L}]*\p{L})[\p{L}\p{M}'’.\- \u{200C}\u{200D}]+$/u;
 
 /** Shortest accepted name. Mononyms and single-letter names exist. */
 const MIN_NAME_LENGTH = 1;

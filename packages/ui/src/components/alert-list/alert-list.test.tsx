@@ -264,3 +264,48 @@ describe("AlertList truncation", () => {
 		expect(element.props["aria-label"]).toBe("Alerts, 40 warning, 40 unacknowledged");
 	});
 });
+
+describe("AlertList non-finite inputs", () => {
+	const ALERTS: ConsoleAlert[] = [
+		{ firstSeen: 1, id: "a", message: "A", severity: "warning", source: "s" },
+		{ firstSeen: 2, id: "b", message: "B", severity: "critical", source: "s" },
+		{ firstSeen: 3, id: "c", message: "C", severity: "info", source: "s" },
+	];
+
+	it("falls back to the default row budget when maxVisible is NaN", () => {
+		const rows = rowsOf(ALERTS, Number.NaN);
+
+		expect(rows).toHaveLength(3);
+		expect(rows[0]?.["data-severity"]).toBe("critical");
+	});
+
+	it("floors a fractional maxVisible", () => {
+		expect(rowsOf(ALERTS, 2.5)).toHaveLength(2);
+	});
+
+	it("orders identically for every input permutation when firstSeen is NaN", () => {
+		const base: ConsoleAlert[] = [
+			{ firstSeen: 5, id: "a", message: "a", severity: "warning", source: "s" },
+			{ firstSeen: Number.NaN, id: "b", message: "b", severity: "warning", source: "s" },
+			{ firstSeen: 1, id: "c", message: "c", severity: "warning", source: "s" },
+		];
+		const [a, b, c] = base as [ConsoleAlert, ConsoleAlert, ConsoleAlert];
+		const permutations = [
+			[a, b, c],
+			[a, c, b],
+			[b, a, c],
+			[b, c, a],
+			[c, a, b],
+			[c, b, a],
+		];
+		const ids = new Set(
+			permutations.map((alerts) =>
+				collectSlots(AlertList({ alerts }), "alert-list-item")
+					.map((row) => textOf(row).match(/\b[abc]\b/)?.[0] ?? "?")
+					.join(">"),
+			),
+		);
+
+		expect(ids.size).toBe(1);
+	});
+});

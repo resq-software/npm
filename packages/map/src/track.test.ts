@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { toTrackGeoJSON } from "./track";
+import { type LngLat, toTrackGeoJSON } from "./track";
 
 describe("toTrackGeoJSON", () => {
 	it("builds a LineString from two or more points", () => {
@@ -146,5 +146,96 @@ describe("position validation", () => {
 			{ latitude: 11, longitude: 2 },
 		]);
 		expect(collection.features[0]?.geometry.coordinates).toHaveLength(2);
+	});
+
+	it("does not draw a globe-spanning line between +180 and -180 fixes (same meridian)", () => {
+		const collection = toTrackGeoJSON([
+			{ latitude: 0, longitude: 180 },
+			{ latitude: 0, longitude: -180 },
+		]);
+		for (const feature of collection.features) {
+			const lngs = feature.geometry.coordinates.map((c) => c[0] ?? 0);
+			for (let i = 1; i < lngs.length; i++) {
+				expect(Math.abs((lngs[i] ?? 0) - (lngs[i - 1] ?? 0))).toBeLessThanOrEqual(180);
+			}
+		}
+		// Two fixes on one meridian are one distinct point, so there is no line to draw.
+		expect(collection.features).toHaveLength(0);
+	});
+
+	it("keeps a mid-track +180 then -180 pair continuous", () => {
+		const collection = toTrackGeoJSON([
+			{ latitude: 0, longitude: 170 },
+			{ latitude: 5, longitude: 180 },
+			{ latitude: 5, longitude: -180 },
+			{ latitude: 7, longitude: -170 },
+		]);
+		for (const feature of collection.features) {
+			const lngs = feature.geometry.coordinates.map((c) => c[0] ?? 0);
+			for (let i = 1; i < lngs.length; i++) {
+				expect(Math.abs((lngs[i] ?? 0) - (lngs[i - 1] ?? 0))).toBeLessThanOrEqual(180);
+			}
+		}
+	});
+
+	it("emits no zero-length feature when the crossing lands on the next fix", () => {
+		const collection = toTrackGeoJSON([
+			{ latitude: 0, longitude: 179 },
+			{ latitude: 10, longitude: -180 },
+		]);
+		expect(collection.features).toHaveLength(1);
+		expect(collection.features[0]?.geometry.coordinates).toEqual([
+			[179, 0],
+			[180, 10],
+		]);
+	});
+	it("emits no duplicate consecutive vertices around a mid-track +180/-180 pair", () => {
+		const inputs: LngLat[][] = [
+			[
+				{ latitude: 0, longitude: 170 },
+				{ latitude: 5, longitude: 180 },
+				{ latitude: 5, longitude: -180 },
+				{ latitude: 7, longitude: -170 },
+			],
+			[
+				{ latitude: 0, longitude: 170 },
+				{ latitude: 5, longitude: 180 },
+				{ latitude: 6, longitude: -180 },
+				{ latitude: 7, longitude: -170 },
+			],
+		];
+		for (const input of inputs) {
+			for (const feature of toTrackGeoJSON(input).features) {
+				const coords = feature.geometry.coordinates;
+				for (let i = 1; i < coords.length; i++) {
+					expect(coords[i]).not.toEqual(coords[i - 1]);
+				}
+			}
+		}
+	});
+
+	it("keeps a stationary track as a two-point line", () => {
+		const collection = toTrackGeoJSON([
+			{ latitude: 0, longitude: 10 },
+			{ latitude: 0, longitude: 10 },
+		]);
+		expect(collection.features).toHaveLength(1);
+		expect(collection.features[0]?.geometry.coordinates).toHaveLength(2);
+	});
+
+	it("never emits a one-point LineString when the track starts on the dateline", () => {
+		for (const [start, end] of [
+			[180, -170],
+			[-180, 170],
+		] as const) {
+			const collection = toTrackGeoJSON([
+				{ latitude: 5, longitude: start },
+				{ latitude: 7, longitude: end },
+			]);
+			expect(collection.features.length).toBeGreaterThan(0);
+			for (const feature of collection.features) {
+				expect(feature.geometry.coordinates.length).toBeGreaterThanOrEqual(2);
+			}
+		}
 	});
 });

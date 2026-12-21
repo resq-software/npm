@@ -251,9 +251,15 @@ export class Logger {
 
 	/**
 	 * Fan a structured entry out to every registered transport. Isolation is
-	 * total: a transport that throws synchronously or rejects asynchronously must
+	 * total: a transport that throws synchronously or rejects asynchronously (including a non-native
+	 * thenable) must
 	 * never break the originating log call or any sibling transport — failures are
 	 * caught and swallowed here.
+	 *
+	 * Dispatch runs over a snapshot of the registry taken when the entry is
+	 * fanned out. A transport that unsubscribes itself (or another) inside
+	 * `write()` therefore never makes a sibling miss the entry, and a transport
+	 * added inside `write()` only receives later entries.
 	 */
 	private static dispatch(
 		level: LogLevelString,
@@ -274,11 +280,17 @@ export class Logger {
 			...(data && Object.keys(data).length > 0 ? { data } : {}),
 		};
 
-		for (const transport of Logger.transports) {
+		// Iterate a snapshot: a transport may add or remove transports (including
+		// itself) from inside write(), and the live array would then shift under
+		// the iterator, skipping a sibling or visiting a late addition mid-pass.
+		for (const transport of [...Logger.transports]) {
 			try {
-				const result = transport.write(entry);
-				if (result instanceof Promise) {
-					result.catch(() => {
+				const result: unknown = transport.write(entry);
+				// Normalise through Promise.resolve: a rejecting promise from another
+				// realm or a promise library fails `instanceof Promise` but must still
+				// have its rejection observed. A synchronous return costs nothing.
+				if (result !== undefined && result !== null) {
+					Promise.resolve(result).catch(() => {
 						// A rejected async transport must not become an unhandled rejection.
 					});
 				}

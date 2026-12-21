@@ -84,4 +84,12 @@ describe("malformed filters", () => {
 		expect(topicMatches("sport/#", "sport/tennis")).toBe(true);
 		expect(topicMatches("sport/+/x", "sport/tennis/x")).toBe(true);
 	});
+
+	it("matches nothing when the filter or the topic is zero-length (MQTT 3.1.1 4.7.3)", () => {
+		expect(topicMatches("#", "")).toBe(false);
+		expect(topicMatches("+", "")).toBe(false);
+		expect(topicMatches("", "")).toBe(false);
+		expect(topicMatches("", "a")).toBe(false);
+		expect(topicMatches("a/#", "a")).toBe(true);
+	});
 });

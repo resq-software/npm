@@ -58,7 +58,9 @@ function isWellFormed(levels: readonly string[]): boolean {
  * - A filter starting with a wildcard never matches a `$`-prefixed topic, which
  *   keeps broker `$SYS` traffic out of a `#` subscription.
  *
- * A filter with a non-terminal `#` is malformed and matches nothing.
+ * A filter with a non-terminal `#` is malformed and matches nothing. So is a
+ * zero-length filter, and a zero-length topic name is invalid: §4.7.3 requires
+ * at least one character in each, so either one matches nothing.
  *
  * @example
  * ```ts
@@ -67,6 +69,9 @@ function isWellFormed(levels: readonly string[]): boolean {
  * ```
  */
 export function topicMatches(filter: string, topic: string): boolean {
+	// §4.7.3: topic names and filters must be at least one character long.
+	if (filter.length === 0 || topic.length === 0) return false;
+
 	const filterLevels = filter.split(SEPARATOR);
 
 	// Validate before the exact-match fast path, or a malformed filter would

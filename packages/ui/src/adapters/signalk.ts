@@ -95,7 +95,7 @@ export type SignalKPaths = ReadonlyMap<string, unknown>;
 export function flattenDelta(delta: Readonly<SignalKDelta>): Map<string, unknown> {
 	const paths = new Map<string, unknown>();
 	for (const update of delta.updates ?? []) {
-		for (const entry of update.values ?? []) {
+		for (const entry of update?.values ?? []) {
 			if (typeof entry?.path === "string") paths.set(entry.path, entry.value);
 		}
 	}

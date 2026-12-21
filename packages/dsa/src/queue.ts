@@ -87,6 +87,8 @@ export class Queue<T> {
 			removedItem = this.firstItem.value;
 			this.firstItem = this.firstItem.next;
 			this.size -= 1;
+			// Drop the tail pointer too so a drained queue retains no dequeued node.
+			if (this.firstItem === null) this.lastItem = null;
 		}
 
 		return removedItem;

@@ -69,3 +69,41 @@ describe("bind", () => {
 		expect(fnB()).toBe(20);
 	});
 });
+
+describe("bind prototype access", () => {
+	test("reading the method from the prototype does not mis-bind later instances", () => {
+		class Foo {
+			@bind
+			who(): Foo {
+				return this;
+			}
+		}
+
+		// Act: e.g. a spy or reflection tool reads the prototype member first.
+		const fromProto = Foo.prototype.who;
+		const a = new Foo();
+		const b = new Foo();
+
+		// Assert
+		expect(typeof fromProto).toBe("function");
+		expect(a.who()).toBe(a);
+		expect(b.who()).toBe(b);
+		expect(Object.hasOwn(Foo.prototype, "who")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(Foo.prototype, "who")?.get).toBeTypeOf("function");
+	});
+
+	test("reading the method from a subclass prototype does not mis-bind subclass instances", () => {
+		class Base {
+			@bind
+			who(): Base {
+				return this;
+			}
+		}
+		class Child extends Base {}
+
+		void Child.prototype.who;
+		const c = new Child();
+
+		expect(c.who()).toBe(c);
+	});
+});

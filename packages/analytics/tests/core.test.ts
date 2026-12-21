@@ -283,9 +283,9 @@ describe("Analytics class", () => {
 		await a.grantConsent();
 		a.identify("user-1");
 		a.reset();
-		const resetConfig = captured.findLast(
-			(c) => c[0] === "config" && (c[2] as { user_id?: unknown })?.user_id === null,
-		);
+		const resetConfig = [...captured]
+			.reverse()
+			.find((c) => c[0] === "config" && (c[2] as { user_id?: unknown })?.user_id === null);
 		expect(resetConfig).toBeDefined();
 		delete (globalThis as { window?: unknown }).window;
 	});

@@ -435,8 +435,11 @@ export function toLinearRGB(raw: string): LinearRGB {
 	const trimmed = raw.trim().toLowerCase();
 
 	// Named color -> hex -> linear
-	if (NAMED_COLORS[trimmed]) {
-		const result = parseHex(NAMED_COLORS[trimmed]);
+	// Own-property lookup only: `constructor` / `__proto__` must not resolve to
+	// inherited Object.prototype members.
+	const namedHex = Object.hasOwn(NAMED_COLORS, trimmed) ? NAMED_COLORS[trimmed] : undefined;
+	if (namedHex !== undefined) {
+		const result = parseHex(namedHex);
 		if (result) return result;
 	}
 

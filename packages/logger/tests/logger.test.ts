@@ -166,4 +166,54 @@ describe("Logger", () => {
 		expect(captured.length).toBe(1);
 		expect(captured[0]).toContain("problem");
 	});
+
+	test("a transport that unsubscribes itself inside write() does not make dispatch skip the next sibling", () => {
+		const seen: string[] = [];
+		const oneShot = {
+			name: "one-shot",
+			write: (entry: { message: string }) => {
+				seen.push(`one:${entry.message}`);
+				Logger.removeTransport(oneShot);
+			},
+		};
+		const sibling = {
+			name: "sibling",
+			write: (entry: { message: string }) => {
+				seen.push(`sibling:${entry.message}`);
+			},
+		};
+		Logger.clearTransports();
+		Logger.addTransport(oneShot);
+		Logger.addTransport(sibling);
+		try {
+			new Logger("SnapshotCtx", { minLevel: LogLevel.ALL }).error("s0");
+			expect(seen).toEqual(["one:s0", "sibling:s0"]);
+			expect(Logger.getTransports()).toEqual([sibling]);
+		} finally {
+			Logger.clearTransports();
+		}
+	});
+
+	test("a transport added during write() only receives later entries", () => {
+		const seen: string[] = [];
+		const late = { name: "late", write: () => void seen.push("late") };
+		const adder = {
+			name: "adder",
+			write: () => {
+				seen.push("adder");
+				Logger.addTransport(late);
+			},
+		};
+		Logger.clearTransports();
+		Logger.addTransport(adder);
+		try {
+			const logger = new Logger("AddDuringCtx", { minLevel: LogLevel.ALL });
+			logger.error("first");
+			expect(seen).toEqual(["adder"]);
+			logger.error("second");
+			expect(seen).toEqual(["adder", "adder", "late"]);
+		} finally {
+			Logger.clearTransports();
+		}
+	});
 });

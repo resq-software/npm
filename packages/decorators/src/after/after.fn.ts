@@ -23,7 +23,7 @@
  * @module @resq-systems/decorators/after/after.fn
  */
 
-import { isFunction } from "../_utils.js";
+import { isFunction, runDetached } from "../_utils.js";
 import type { Method } from "../types.js";
 import type { AfterConfig, AfterFunc } from "./after.types.js";
 
@@ -95,10 +95,10 @@ export function afterFn<T = unknown, D = unknown, A extends unknown[] = unknown[
 		// Always await the original result so the hook receives the resolved
 		// value (`Awaited<D>`) rather than an unsettled promise for async methods.
 		const response = await originalMethod.apply(this, args);
-		const hookResult = afterFunc({ args, response });
-
 		if (resolvedConfig.wait) {
-			await hookResult;
+			await afterFunc({ args, response });
+		} else {
+			runDetached(() => afterFunc({ args, response }));
 		}
 
 		return response;

@@ -287,4 +287,116 @@ describe("LRUCache", () => {
 			["a", 1],
 		]);
 	});
+
+	// --- Hostile onEvict (TLA-verified regression) ---
+
+	it("stays within maxSize and still removes the victim when onEvict throws", () => {
+		// Arrange
+		const onEvict = vi.fn(() => {
+			throw new Error("dispose failed");
+		});
+		const cache = new LRUCache<number, number>({ maxSize: 1, onEvict });
+		cache.set(0, 1);
+
+		// Act
+		const attempt = () => cache.set(1, 1);
+
+		// Assert
+		expect(attempt).toThrow("dispose failed");
+		expect(cache.size).toBe(1);
+		expect(cache.has(0)).toBe(false);
+		expect(cache.get(1)).toBe(1);
+		expect(onEvict).toHaveBeenCalledWith(0, 1);
+	});
+
+	it("recovers on later sets after a throwing onEvict", () => {
+		// Arrange
+		let shouldThrow = true;
+		const cache = new LRUCache<number, number>({
+			maxSize: 1,
+			onEvict: () => {
+				if (shouldThrow) throw new Error("dispose failed");
+			},
+		});
+		cache.set(0, 1);
+		expect(() => cache.set(1, 1)).toThrow();
+		shouldThrow = false;
+
+		// Act
+		cache.set(2, 2);
+
+		// Assert
+		expect(cache.size).toBe(1);
+		expect(Array.from(cache.keys())).toEqual([2]);
+	});
+});
+
+describe("LRUCache re-entrant onEvict (round 2)", () => {
+	it("never exceeds maxSize when onEvict re-enters set() on the same cache", () => {
+		// Arrange
+		let reentered = false;
+		const evicted: number[] = [];
+		const cache: LRUCache<number, number> = new LRUCache<number, number>({
+			maxSize: 1,
+			onEvict: (key) => {
+				evicted.push(key);
+				if (reentered) return;
+				reentered = true;
+				cache.set((key + 1) % 3, 9);
+			},
+		});
+		cache.set(0, 1);
+
+		// Act
+		cache.set(2, 1);
+
+		// Assert
+		expect(cache.size).toBeLessThanOrEqual(1);
+		expect(Array.from(cache.keys())).toHaveLength(cache.size);
+		expect(evicted[0]).toBe(0);
+	});
+
+	it("keeps the list and map consistent when onEvict deletes and reads the cache", () => {
+		// Arrange
+		const cache: LRUCache<number, number> = new LRUCache<number, number>({
+			maxSize: 2,
+			onEvict: () => {
+				cache.delete(2);
+				cache.get(1);
+			},
+		});
+		cache.set(0, 0);
+		cache.set(1, 1);
+
+		// Act
+		cache.set(2, 2);
+		cache.set(3, 3);
+
+		// Assert
+		expect(cache.size).toBe(Array.from(cache.keys()).length);
+		expect(cache.size).toBeLessThanOrEqual(2);
+	});
+
+	it("restores the bound when a re-entrant set() inside onEvict adds several entries", () => {
+		// Arrange
+		let depth = 0;
+		const cache: LRUCache<number, number> = new LRUCache<number, number>({
+			maxSize: 2,
+			onEvict: () => {
+				if (depth++ > 0) return;
+				cache.set(100, 1);
+				cache.set(101, 1);
+				cache.set(102, 1);
+			},
+		});
+		cache.set(0, 0);
+		cache.set(1, 1);
+
+		// Act
+		cache.set(2, 2);
+
+		// Assert
+		expect(cache.size).toBeLessThanOrEqual(2);
+		expect(Array.from(cache.keys())).toHaveLength(cache.size);
+	});
 });

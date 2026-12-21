@@ -84,7 +84,7 @@ Beyond components, the barrel exports a few helpers:
 | :--- | :--- | :--- |
 | `cn` | `@resq-systems/ui/lib/utils` | `clsx` + `tailwind-merge` class-name combiner. |
 | `useIsMobile` | `@resq-systems/ui` | Subscribes to a `(max-width: 767px)` `matchMedia` query; returns `true` below the mobile breakpoint (SSR-safe). |
-| `getContrastingColor` | `@resq-systems/ui` | Picks `#000000` or `#ffffff` for maximum contrast against any CSS color. Browser-only — returns `undefined` on the server. |
+| `getContrastingColor` | `@resq-systems/ui` | Picks whichever of `#000000` and `#ffffff` has the higher WCAG contrast ratio against any CSS color. Browser-only — returns `undefined` on the server. |
 
 ```tsx
 import { cn } from "@resq-systems/ui/lib/utils";

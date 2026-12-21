@@ -399,3 +399,110 @@ describe("addValidatedEdge", () => {
 		expect(addValidatedEdge(g, "A", "", 1)).toBe(false);
 	});
 });
+
+describe("Graph TLA-verified regressions", () => {
+	it("overwrites the reverse edge weight when re-adding an undirected edge", () => {
+		// Arrange
+		const graph = new Graph<string>({ directed: false });
+		graph.addEdge("b", "a", 1);
+
+		// Act
+		graph.addEdge("b", "a", 2);
+
+		// Assert
+		expect(graph.getNeighbors("a")).toEqual([{ target: "b", weight: 2, metadata: undefined }]);
+		expect(graph.getNeighbors("b")).toEqual([{ target: "a", weight: 2, metadata: undefined }]);
+	});
+
+	it("overwrites the reverse edge metadata when re-adding an undirected edge", () => {
+		// Arrange
+		const graph = new Graph<string, string>({ directed: false });
+		graph.addEdge("a", "b", 1, "old");
+
+		// Act
+		graph.addEdge("a", "b", 1, "new");
+
+		// Assert
+		expect(graph.getNeighbors("b")[0]?.metadata).toBe("new");
+	});
+
+	it("counts an undirected self-loop as one whole edge", () => {
+		// Arrange
+		const graph = new Graph<string>({ directed: false });
+
+		// Act
+		graph.addEdge("a", "a", 1);
+
+		// Assert
+		expect(graph.edgeCount).toBe(1);
+	});
+
+	it("counts loops and regular undirected edges together as integers", () => {
+		// Arrange
+		const graph = new Graph<string>({ directed: false });
+
+		// Act
+		graph.addEdge("a", "a");
+		graph.addEdge("b", "b");
+		graph.addEdge("c", "c");
+		graph.addEdge("a", "b");
+
+		// Assert
+		expect(graph.edgeCount).toBe(4);
+	});
+
+	it("returns the same weak components regardless of insertion order on a directed graph", () => {
+		// Arrange
+		const first = new Graph<string>();
+		first.addEdge("a", "a");
+		first.addEdge("b", "a");
+		const second = new Graph<string>();
+		second.addEdge("b", "b");
+		second.addEdge("b", "a");
+
+		// Act
+		const firstComponents = first.getConnectedComponents();
+		const secondComponents = second.getConnectedComponents();
+
+		// Assert
+		expect(firstComponents).toHaveLength(1);
+		expect([...(firstComponents[0] ?? [])].sort()).toEqual(["a", "b"]);
+		expect(secondComponents).toHaveLength(1);
+	});
+
+	it("keeps directed graphs with separate chains as separate weak components", () => {
+		// Arrange
+		const graph = new Graph<string>();
+		graph.addEdge("a", "b");
+		graph.addEdge("c", "b");
+		graph.addEdge("x", "y");
+
+		// Act
+		const components = graph.getConnectedComponents();
+
+		// Assert
+		expect(components.map((c) => [...c].sort())).toEqual([
+			["a", "b", "c"],
+			["x", "y"],
+		]);
+	});
+});
+
+describe("Graph.toAdjacencyMatrix self-loops (round 2)", () => {
+	it("keeps the documented zero diagonal when a vertex has a self-loop", () => {
+		// Arrange
+		const graph = new Graph<string>();
+		graph.addEdge("a", "a", 5);
+		graph.addEdge("a", "b", 2);
+
+		// Act
+		const { vertices, matrix } = graph.toAdjacencyMatrix();
+
+		// Assert
+		const a = vertices.indexOf("a");
+		const b = vertices.indexOf("b");
+		expect(matrix[a]![a]).toBe(0);
+		expect(matrix[a]![b]).toBe(2);
+		expect(matrix[b]![a]).toBe(Number.POSITIVE_INFINITY);
+	});
+});

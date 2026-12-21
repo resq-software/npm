@@ -88,3 +88,30 @@ describe("WeakCache", () => {
 		expect(errorCallback).toHaveBeenCalledTimes(2);
 	});
 });
+
+describe("WeakCache re-entrant loader (round 2)", () => {
+	it("keeps and returns the value stored by a re-entrant get for the same key", () => {
+		// Arrange
+		const cache = new WeakCache<object, number>();
+		const key = {};
+		let calls = 0;
+		const loader = (): number => {
+			calls += 1;
+			if (calls === 1) {
+				// Re-enter on the same key; the inner call stores 101.
+				cache.get(key, () => 101);
+				return 202;
+			}
+			return -1;
+		};
+
+		// Act
+		const first = cache.get(key, loader);
+		const second = cache.get(key, () => -2);
+
+		// Assert: the value that was stored first wins and is what everyone sees.
+		expect(first).toBe(101);
+		expect(second).toBe(101);
+		expect(cache.items.get(key)).toBe(101);
+	});
+});

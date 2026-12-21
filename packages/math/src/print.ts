@@ -139,7 +139,7 @@ const relAscii: Readonly<Record<RelOp, string>> = {
 	"≤": "<=",
 	"≥": ">=",
 	"∈": "in",
-	"∉": "not-in",
+	"∉": "notin",
 	"⊂": "subset",
 	"⊆": "subseteq",
 };
@@ -267,6 +267,27 @@ export const print = (expr: Expr, options?: PrintOptions): string => {
 
 //#region Node Printers
 
+/**
+ * Render a finite number in plain decimal notation.
+ *
+ * `String(n)` switches to exponent form below 1e-6 and from 1e21 upward, which the
+ * tokenizer cannot read back, so exponent output is expanded to digits.
+ */
+const formatNum = (n: number): string => {
+	const s = String(n);
+	const m = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+	if (!m) return s;
+	const sign = m[1] ?? "";
+	const int = m[2] ?? "";
+	const frac = m[3] ?? "";
+	const exp = Number(m[4]);
+	const digits = int + frac;
+	const point = int.length + exp;
+	if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`;
+	if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}`;
+	return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+};
+
 /** Render a literal value. */
 const printLit = (
 	node: { readonly kind: "lit"; readonly value: import("./value.js").Value },
@@ -275,7 +296,7 @@ const printLit = (
 	const v = node.value;
 	switch (v.sort) {
 		case "num":
-			return Object.is(v.value, -0) ? "-0" : String(v.value);
+			return Object.is(v.value, -0) ? "-0" : formatNum(v.value);
 		case "bool":
 			return String(v.value);
 		case "set": {
@@ -318,7 +339,11 @@ const printUnary = (op: UnaryOp, arg: Expr, ascii: boolean, go: (e: Expr) => str
 		case "card":
 			return `#${wrapIf(inner, exprPrec(arg) < PREC_UNARY)}`;
 		case "factorial": {
-			const needsWrap = exprPrec(arg) < PREC_UNARY;
+			// Postfix `!` binds tighter than the prefix operators, so a prefix-operator
+			// argument must be parenthesised to re-parse to the same tree.
+			const needsWrap =
+				exprPrec(arg) < PREC_UNARY ||
+				(arg.kind === "unary" && (arg.op === "neg" || arg.op === "not" || arg.op === "card"));
 			return `${wrapIf(inner, needsWrap)}!`;
 		}
 		default:

@@ -26,7 +26,7 @@
 
 /** Bounds for {@link checkJsonPayloadLimits}. */
 export interface JsonPayloadLimits {
-	/** Deepest container nesting. Defaults to 100. */
+	/** Deepest container nesting. Defaults to 100; values above 512 are clamped to 512. */
 	readonly maxDepth?: number;
 	/** Most entries in any single array. Defaults to 10 000. */
 	readonly maxArrayLength?: number;
@@ -46,7 +46,11 @@ export interface JsonPayloadReport {
 	readonly arrayLength: number;
 	/** Largest object seen, by key count. */
 	readonly objectKeys: number;
-	/** Longest string value seen. */
+	/**
+	 * Longest string value seen, measured in raw source characters between the quotes. An
+	 * escape sequence counts at its written width (`\\"` is 2, `\\u00e9` is 6), so this can
+	 * exceed the decoded length but never undercounts it.
+	 */
 	readonly stringLength: number;
 	/** Character length of the payload. */
 	readonly length: number;
@@ -81,8 +85,14 @@ const DEFAULT_LIMITS = {
  *
  * Without it, a payload nested 200 000 deep grows 200 000 entries of scanner state — the
  * same unbounded allocation this function exists to prevent, moved one layer down. Depth
- * is still counted past the cap; only per-container entry counts stop being tracked, and
- * a payload that deep has already exceeded `maxDepth` by a wide margin.
+ * is still counted past the cap. Containers beyond it share one overflow counter that
+ * follows the innermost open container, so a caller who raises `maxDepth` above the cap
+ * still gets a correctly-labelled entry count for the deepest container; entries of
+ * outer containers opened past the cap are not tracked once an inner one closes.
+ *
+ * Because those entry counts are lost, a payload nested past the cap is never reported
+ * as within limits: `"depth"` is reported as exceeded whenever nesting passes
+ * `min(maxDepth, MAX_COUNTER_STACK)`, so `maxDepth` values above the cap are clamped.
  */
 const MAX_COUNTER_STACK = 512;
 
@@ -143,6 +153,9 @@ export function checkJsonPayloadLimits(
 
 	/** Entry counts for the containers currently open, innermost last. */
 	const counters: { isArray: boolean; count: number }[] = [];
+	// Containers opened past MAX_COUNTER_STACK, and the counter of the innermost of them.
+	let overflowDepth = 0;
+	let overflow: { isArray: boolean; count: number } | undefined;
 	let inString = false;
 	let escaped = false;
 	let stringStart = 0;
@@ -175,15 +188,25 @@ export function checkJsonPayloadLimits(
 		if (char === "{" || char === "[") {
 			depth++;
 			if (depth > deepest) deepest = depth;
-			if (counters.length < MAX_COUNTER_STACK) {
+			if (counters.length < MAX_COUNTER_STACK && overflowDepth === 0) {
 				counters.push({ isArray: char === "[", count: 0 });
+			} else {
+				overflowDepth++;
+				overflow = { isArray: char === "[", count: 0 };
 			}
 			sawContent = false;
 			continue;
 		}
 
 		if (char === "}" || char === "]") {
-			const container = counters.pop();
+			let container: { isArray: boolean; count: number } | undefined;
+			if (overflowDepth > 0) {
+				container = overflow;
+				overflow = undefined;
+				overflowDepth--;
+			} else {
+				container = counters.pop();
+			}
 			if (container !== undefined) {
 				// A container holding any content has one more entry than it has commas.
 				const entries = sawContent || container.count > 0 ? container.count + 1 : 0;
@@ -199,7 +222,7 @@ export function checkJsonPayloadLimits(
 		}
 
 		if (char === ",") {
-			const container = counters[counters.length - 1];
+			const container = overflowDepth > 0 ? overflow : counters[counters.length - 1];
 			if (container !== undefined) container.count++;
 			sawContent = false;
 			continue;
@@ -209,7 +232,9 @@ export function checkJsonPayloadLimits(
 	}
 
 	const exceeded: string[] = [];
-	if (deepest > maxDepth) exceeded.push("depth");
+	// Past the counter-stack cap array/object sizes are no longer tracked exactly, so fail
+	// closed: nesting beyond the cap is rejected whatever maxDepth the caller asked for.
+	if (deepest > Math.min(maxDepth, MAX_COUNTER_STACK)) exceeded.push("depth");
 	if (arrayLength > maxArrayLength) exceeded.push("arrayLength");
 	if (objectKeys > maxObjectKeys) exceeded.push("objectKeys");
 	if (stringLength > maxStringLength) exceeded.push("stringLength");

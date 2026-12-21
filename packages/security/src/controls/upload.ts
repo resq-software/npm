@@ -66,7 +66,23 @@ interface FileSignature {
 		readonly offset: number;
 		readonly options: readonly (readonly number[])[];
 	};
+	/** A single byte that must be at least `min`, e.g. the low byte of a box size. */
+	readonly byteAtLeast?: { readonly offset: number; readonly min: number };
 }
+
+/** Little-endian `uint32` bytes, for DIB header sizes. */
+const u32le = (value: number): readonly number[] => [
+	value & 0xff,
+	(value >>> 8) & 0xff,
+	(value >>> 16) & 0xff,
+	(value >>> 24) & 0xff,
+];
+
+/**
+ * BMP DIB header sizes (BITMAPCOREHEADER through BITMAPV5HEADER) found at offset 14.
+ * `BM` alone is two bytes and let `BM<script>` through as an image.
+ */
+const BMP_DIB_SIZES: readonly (readonly number[])[] = [12, 16, 40, 52, 56, 64, 108, 124].map(u32le);
 
 /** ASCII bytes for an ISO base media file format brand. */
 const brand = (code: string): readonly number[] => [...code].map((c) => c.charCodeAt(0));
@@ -114,8 +130,16 @@ const MP4_BRANDS: readonly (readonly number[])[] = [
  */
 const SIGNATURES: readonly FileSignature[] = [
 	{ type: "png", offset: 0, bytes: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
-	{ type: "gif", offset: 0, bytes: [0x47, 0x49, 0x46, 0x38] },
-	{ type: "pdf", offset: 0, bytes: [0x25, 0x50, 0x44, 0x46, 0x2d] },
+	// GIF87a / GIF89a in full: the bare `GIF8` prefix let `GIF8<svg onload=1>` through.
+	{ type: "gif", offset: 0, bytes: brand("GIF87a") },
+	{ type: "gif", offset: 0, bytes: brand("GIF89a") },
+	// `%PDF-` followed by a major version, so `%PDF-<script>` is not a PDF.
+	{
+		type: "pdf",
+		offset: 0,
+		bytes: [0x25, 0x50, 0x44, 0x46, 0x2d],
+		alsoAnyOf: { offset: 5, options: [brand("1."), brand("2.")] },
+	},
 	// RIFF....WEBP — the four size bytes between the markers are skipped.
 	{
 		type: "webp",
@@ -130,14 +154,25 @@ const SIGNATURES: readonly FileSignature[] = [
 	{ type: "zip", offset: 0, bytes: [0x50, 0x4b, 0x03, 0x04] },
 	{ type: "zip", offset: 0, bytes: [0x50, 0x4b, 0x05, 0x06] },
 	{ type: "gzip", offset: 0, bytes: [0x1f, 0x8b] },
-	{ type: "bmp", offset: 0, bytes: [0x42, 0x4d] },
+	// `BM` is two bytes; the DIB header size at offset 14 is what makes it a bitmap.
+	{
+		type: "bmp",
+		offset: 0,
+		bytes: [0x42, 0x4d],
+		alsoAnyOf: { offset: 14, options: BMP_DIB_SIZES },
+	},
 	// Last, and below every offset-0 row, so it can never shadow a fixed magic number.
 	// The brand requirement at offset 8 is what stops arbitrary content from claiming
 	// to be video on the strength of four bytes at offset 4.
+	// The box size at bytes 0-3 is also pinned: a real `ftyp` box is 16 bytes or more and
+	// far below 2^24, so bytes 0-2 are zero and byte 3 is at least 16. Without that,
+	// `<!--ftypisom--><script>` passed on the strength of the markers at 4 and 8 alone.
 	{
 		type: "mp4",
 		offset: 4,
 		bytes: [0x66, 0x74, 0x79, 0x70],
+		also: { offset: 0, bytes: [0x00, 0x00, 0x00] },
+		byteAtLeast: { offset: 3, min: 16 },
 		alsoAnyOf: { offset: 8, options: MP4_BRANDS },
 	},
 ];
@@ -190,9 +225,93 @@ const MEDIA_TYPES_BY_TYPE: Readonly<Record<FileTypeName, readonly string[]>> = {
 /** Leading bytes inspected when no binary signature matches, to classify text. */
 const TEXT_SNIFF_LENGTH = 256;
 
-/** Opening of an SVG document, with or without an XML prolog or leading comments. */
-const SVG_OPENING =
-	/^\s{0,64}(?:<\?xml[^>]{0,512}\?>\s{0,64})?(?:<!--[^>]{0,512}-->\s{0,64}){0,8}<svg\b/i;
+/** Outcome of walking an XML prolog. */
+type SvgScan = "svg" | "other" | "undetermined";
+
+/** XML whitespace: space, tab, CR, LF. */
+const isXmlSpace = (code: number): boolean =>
+	code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+
+/** Root start tag whose local name is `svg`, with any namespace prefix. */
+const SVG_ROOT = /^<(?:[A-Za-z_][\w.-]*:)?svg(?=[\s/>])/i;
+
+/** Markup start that runs to the end of the window with no terminator yet. */
+const PARTIAL_MARKUP = /^<[!?\w.:-]*$/;
+
+/**
+ * Skip a `<!DOCTYPE ...>` declaration, including quoted literals and an internal subset.
+ * Inside the subset, comments and processing instructions are skipped as atomic tokens so
+ * a `]`, `>` or quote inside them cannot end the declaration early. Returns -1 when the
+ * window ends before the declaration closes.
+ */
+function skipDoctype(text: string, start: number): number {
+	let depth = 0;
+	let quote = "";
+	let i = start;
+	while (i < text.length) {
+		const ch = text[i];
+		if (quote) {
+			if (ch === quote) quote = "";
+		} else if (depth > 0 && text.startsWith("<!--", i)) {
+			const end = text.indexOf("-->", i + 4);
+			if (end === -1) return -1;
+			i = end + 3;
+			continue;
+		} else if (depth > 0 && text.startsWith("<?", i)) {
+			const end = text.indexOf("?>", i + 2);
+			if (end === -1) return -1;
+			i = end + 2;
+			continue;
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === "[") {
+			depth++;
+		} else if (ch === "]") {
+			depth = Math.max(0, depth - 1);
+		} else if (ch === ">" && depth === 0) {
+			return i + 1;
+		}
+		i++;
+	}
+	return -1;
+}
+
+/**
+ * Walk the prolog (whitespace, XML declaration, processing instructions, comments,
+ * DOCTYPE) with no length caps and report whether the root element is `svg`. Iterative:
+ * the input is bounded by the sniff window and nothing recurses.
+ *
+ * `undetermined` means the window ended while still inside the prolog, so the root
+ * element was never seen.
+ */
+function scanSvgRoot(text: string): SvgScan {
+	let i = 0;
+	for (;;) {
+		while (i < text.length && isXmlSpace(text.charCodeAt(i))) i++;
+		// Whitespace (or nothing) up to the end of the window: the root was never seen.
+		if (i >= text.length) return "undetermined";
+		if (text[i] !== "<") return "other";
+		const rest = text.slice(i);
+		let end: number;
+		if (rest.startsWith("<?")) {
+			end = text.indexOf("?>", i + 2);
+			if (end === -1) return "undetermined";
+			i = end + 2;
+		} else if (rest.startsWith("<!--")) {
+			end = text.indexOf("-->", i + 4);
+			if (end === -1) return "undetermined";
+			i = end + 3;
+		} else if (/^<!DOCTYPE/i.test(rest)) {
+			end = skipDoctype(text, i);
+			if (end === -1) return "undetermined";
+			i = end;
+		} else {
+			if (SVG_ROOT.test(rest)) return "svg";
+			// A tag or declaration name cut off by the window end could still become `svg`.
+			return PARTIAL_MARKUP.test(rest) ? "undetermined" : "other";
+		}
+	}
+}
 
 /** True when `haystack` contains `bytes` starting at `offset`. */
 function matchesAt(haystack: Uint8Array, offset: number, bytes: readonly number[]): boolean {
@@ -207,7 +326,10 @@ function matchesAt(haystack: Uint8Array, offset: number, bytes: readonly number[
  * Identify a file from its leading bytes.
  *
  * Binary signatures are checked first. If none matches and the bytes decode as UTF-8
- * with no control characters, the content is classified `svg` or `text`.
+ * with no control characters, the content is classified `svg` or `text`. The SVG check
+ * walks the prolog (XML declaration, comments, DOCTYPE) without length caps and accepts a
+ * namespace-prefixed root. If the 256-byte window ends inside that prolog of a longer
+ * file, the result is `null` rather than `text`.
  *
  * @param headBytes - The file's leading bytes. 64 covers every binary signature here;
  *   256 or more improves text and SVG classification.
@@ -227,6 +349,11 @@ export function detectFileSignature(headBytes: Uint8Array): FileTypeName | null 
 		if (signature.also && !matchesAt(headBytes, signature.also.offset, signature.also.bytes)) {
 			continue;
 		}
+		if (signature.byteAtLeast) {
+			const { offset, min } = signature.byteAtLeast;
+			const value = headBytes[offset];
+			if (value === undefined || value < min) continue;
+		}
 		if (signature.alsoAnyOf) {
 			const { offset, options } = signature.alsoAnyOf;
 			if (!options.some((candidate) => matchesAt(headBytes, offset, candidate))) continue;
@@ -235,9 +362,14 @@ export function detectFileSignature(headBytes: Uint8Array): FileTypeName | null 
 	}
 
 	const head = headBytes.subarray(0, TEXT_SNIFF_LENGTH);
+	// Truncating at TEXT_SNIFF_LENGTH can split a multi-byte character. `stream: true`
+	// holds an incomplete trailing sequence back instead of treating it as invalid, so only
+	// genuinely malformed bytes fail the fatal decode. When the whole input was shorter
+	// than the window, nothing was truncated and a dangling sequence must still fail.
+	const truncated = headBytes.length > head.length;
 	let decoded: string;
 	try {
-		decoded = new TextDecoder("utf-8", { fatal: true }).decode(head);
+		decoded = new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: truncated });
 	} catch {
 		return null;
 	}
@@ -248,7 +380,15 @@ export function detectFileSignature(headBytes: Uint8Array): FileTypeName | null 
 		if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) return null;
 	}
 
-	return SVG_OPENING.test(decoded) ? "svg" : "text";
+	const root = scanSvgRoot(decoded);
+	if (root === "svg") return "svg";
+	// The window ended inside a markup prolog (long comment, DOCTYPE, XML declaration) before
+	// the root element. When the input was truncated that is ambiguous, and calling it
+	// `text` would let a script-capable SVG with a long prolog past a text-only endpoint,
+	// so fail closed. A short, whole input that merely starts with an unterminated `<!--`
+	// is not an XML document and stays `text`.
+	if (root === "undetermined" && truncated) return null;
+	return "text";
 }
 
 //#endregion

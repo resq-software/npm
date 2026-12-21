@@ -89,6 +89,33 @@ describe("Distance", () => {
 		});
 	});
 
+	describe("minkowski", () => {
+		test("accepts p = Infinity and yields the Chebyshev distance", () => {
+			// Arrange
+			const a = coord(0, 0);
+			const b = coord(3, 7);
+
+			// Act / Assert
+			expect(Distance.minkowski(a, b, Number.POSITIVE_INFINITY)).toBeCloseTo(
+				Distance.chebyshev(a, b),
+				10,
+			);
+			expect(Distance.calculate("minkowski", a, b, { p: Number.POSITIVE_INFINITY })).toBeCloseTo(
+				7,
+				10,
+			);
+		});
+
+		test("still rejects NaN, zero and negative p", () => {
+			const a = coord(0, 0);
+			const b = coord(1, 1);
+			expect(() => Distance.minkowski(a, b, Number.NaN)).toThrow();
+			expect(() => Distance.minkowski(a, b, 0)).toThrow();
+			expect(() => Distance.minkowski(a, b, -1)).toThrow();
+			expect(() => Distance.minkowski(a, b, Number.NEGATIVE_INFINITY)).toThrow();
+		});
+	});
+
 	describe("threed", () => {
 		test("calculates 3D distance with altitude", () => {
 			const dist = Distance.threed(coord3(0, 0, 0), coord3(0, 0, 100));

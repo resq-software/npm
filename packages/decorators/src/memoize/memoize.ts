@@ -36,7 +36,7 @@ import type { MemoizeConfig } from "./memoize.types.js";
  *
  * The cache is built once, when the method is decorated, so it is shared across
  * every instance of the class rather than being per-instance. The default key is
- * `JSON.stringify` of the arguments, which omits the instance identity — calls on
+ * type-aware `JSON.stringify` of the arguments, which omits the instance identity — calls on
  * different instances with equal arguments therefore collide on one entry. Supply
  * a `keyResolver` that encodes the instance (or per-instance state) to isolate
  * caches. Mutates the supplied property descriptor in place.

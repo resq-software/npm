@@ -94,6 +94,9 @@ const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
  */
 const OPENS_AUTHORITY = /^[/\\]{2}/;
 
+/** A leading URL scheme (RFC 3986 `scheme ":"`). */
+const SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:/i;
+
 /**
  * Decide whether a caller-supplied value may be used as a redirect destination.
  *
@@ -152,6 +155,9 @@ export function resolveRedirectTarget(
 	try {
 		parsed = new URL(trimmed);
 	} catch {
+		// A scheme-prefixed value that WHATWG cannot parse (`javascript://\\`, `http:`) is
+		// still not a relative path: a consumer with a laxer parser could read the scheme.
+		if (SCHEME_PREFIX.test(trimmed)) return { allowed: false, reason: "unsupported_scheme" };
 		// Neither absolute nor rooted — a bare relative path such as "dashboard", which
 		// resolves against the current directory and cannot change origin.
 		return { allowed: true, target: trimmed };

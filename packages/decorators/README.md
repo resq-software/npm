@@ -59,7 +59,7 @@ Executes a function after the decorated method completes.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `func` | `((data: { args, response }) => void) \| string` | required | Callback or method name on `this` |
-| `wait` | `boolean` | `false` | Whether to await the original method before calling `func` |
+| `wait` | `boolean` | `false` | When `true`, awaits `func` (its throw/rejection rejects the call). When `false`, `func` is fire-and-forget: a throw or rejection is reported to `console.error` (never re-raised) and never changes the method's result |
 
 ```ts
 class Service {
@@ -77,7 +77,7 @@ Executes a function before the decorated method runs.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `func` | `(() => void) \| string` | required | Callback or method name on `this` |
-| `wait` | `boolean` | `false` | Whether to await the before function |
+| `wait` | `boolean` | `false` | When `true`, awaits `func` and a throw/rejection aborts the method (guard). When `false`, `func` is fire-and-forget: a throw or rejection is reported to `console.error` (never re-raised) and the method still runs |
 
 ```ts
 class Service {
@@ -136,7 +136,7 @@ Also exported: `delayFn(method, delayMs)`.
 
 Deduplicates concurrent async method calls. Calls with the same key share a single promise.
 
-- **keyResolver** (`(...args) => string`, optional) -- custom key function; defaults to `JSON.stringify(args)`.
+- **keyResolver** (`(...args) => string`, optional) -- custom key function; defaults to the same type-aware key as `@memoize` (`null`, `undefined`, `NaN`, `Infinity` and bigints stay distinct; symbols are keyed by description).
 
 ```ts
 class Api {
@@ -190,6 +190,8 @@ Caches synchronous method results by arguments.
 | `@memoize(60000)` | `number` | Cache with TTL in ms |
 | `@memoize({ cache, keyResolver, expirationTimeMs })` | `MemoizeConfig` | Full config |
 
+A TTL (`expirationTimeMs`) must be a finite number of milliseconds; `NaN` or `Infinity` throws a `RangeError` when the memoized function is built (same for `@memoizeAsync`).
+
 ```ts
 class Calc {
   @memoize(30000)
@@ -198,6 +200,8 @@ class Calc {
 ```
 
 Also exported: `memoizeFn(method, configOrTTL?)`.
+
+The default cache key is a type-aware `JSON.stringify` of the arguments, so `null`, `undefined`, `NaN`, `Infinity` and bigints are distinct keys. Symbols are keyed by description; pass a `keyResolver` when that is not enough.
 
 ### `@memoizeAsync(configOrTTL?)`
 
@@ -216,15 +220,25 @@ Also exported: `memoizeAsyncFn(method, configOrTTL?)`.
 
 Property decorator that watches assignments.
 
+Under assign semantics (`useDefineForClassFields: false`, or a target below ES2022) `@observe` works on its own. Under define semantics (the default for ES2022+ targets and Bun/oxc) an initialised field becomes an own property that shadows the prototype accessor, so the callback would never fire. Decorate the class with `@observed` to fix that: it re-installs the observer on every instance right after construction. It is a no-op under assign semantics, so it is safe to always add.
+
 ```ts
+@observed
 class State {
   @observe
-  count: number = 0; // logs "setting property State#count = <value>"
+  count: number = 0; // logs "setting property State#count = <value>" on later writes
 
   @observe((val: string) => analytics.track("name", val))
   name: string = "";
 }
 ```
+
+Notes on `@observed`:
+- The field's initial value is stored but not reported (an initialiser is not an assignment under define semantics).
+- Observed fields converted this way keep per-instance storage and stay enumerable.
+- Put `@observed` on every class that declares `@observe`d fields (a subclass needs its own).
+- Public static fields behave as on the undecorated class: assigning through the decorated class (even a static added later) is visible to static methods, a subclass assignment shadows on the subclass only, and non-writable statics still reject assignment. Static methods run with the original class as `this` (so `static #x` works). Limits: `delete Decorated.field` only removes the wrapper's view, and `Object.getOwnPropertyDescriptor` shows static fields as accessors.
+- A non-configurable or non-writable observed field makes construction throw a `TypeError` instead of silently not observing.
 
 ### `@rateLimit(config)`
 
@@ -277,7 +291,7 @@ Also exported: `throttleFn(method, delayMs)`.
 
 Limits concurrent async method executions. Excess calls are queued.
 
-- **parallelCalls** (`number`, default `1`) -- max concurrent executions.
+- **parallelCalls** (`number`, default `1`) -- max concurrent executions; must be a positive integer (or `Infinity`), otherwise a `RangeError` is thrown instead of calls queuing forever.
 
 ```ts
 class Processor {

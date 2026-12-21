@@ -23,6 +23,7 @@
  * @module @resq-systems/decorators/delegate/delegate.fn
  */
 
+import { defaultMemoKey } from "../_utils.js";
 import type { AsyncMethod } from "../types.js";
 
 /**
@@ -31,7 +32,8 @@ import type { AsyncMethod } from "../types.js";
  * until the first one completes.
  *
  * Keeps a per-wrapper `Map` of in-flight promises keyed by `keyResolver` (or, by
- * default, `JSON.stringify(args)`). The entry is removed via `.finally` once the
+ * default, the type-aware `defaultMemoKey(args)`, which keeps `null`,
+ * `undefined`, `NaN`, `Infinity` and bigints distinct). The entry is removed via `.finally` once the
  * promise **settles** — resolve *or* reject — so dedup only spans overlapping
  * in-flight calls; a call after settlement re-invokes the method. Concurrent
  * callers sharing a key share its fate: one rejection rejects them all. Distinct
@@ -39,7 +41,7 @@ import type { AsyncMethod } from "../types.js";
  * across keys.
  *
  * The key is computed **synchronously** before the method is called, so a
- * throwing key generator (the default `JSON.stringify` on a circular or `BigInt`
+ * throwing key generator (the default key on a circular
  * argument, or a custom `keyResolver` that throws) propagates as a synchronous
  * exception, not a rejected promise. Failures from `originalMethod` itself are
  * rejected promises.
@@ -50,7 +52,7 @@ import type { AsyncMethod } from "../types.js";
  * @param keyResolver - Optional function to generate cache keys from arguments.
  * @returns The delegated method that shares in-flight promises by key.
  * @throws {TypeError} Synchronously, when the default key generator cannot
- *   `JSON.stringify` the arguments (circular reference or `BigInt`).
+ *   serialize the arguments (circular reference).
  * @example
  * ```typescript
  * class Service {
@@ -78,7 +80,7 @@ export function delegateFn<D = unknown, A extends unknown[] = unknown[]>(
 ): AsyncMethod<D, A> {
 	const delegatedKeysMap = new Map<string, Promise<D>>();
 	const keyGenerator: (...args: unknown[]) => string =
-		keyResolver ?? ((...args) => JSON.stringify(args));
+		keyResolver ?? ((...args) => defaultMemoKey(args));
 
 	return function (this: unknown, ...args: A): Promise<D> {
 		const key = keyGenerator(...args);

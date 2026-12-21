@@ -31,6 +31,11 @@ import type { LatLon, LocalOffset } from "./geo.js";
 import { isPosition, toLocalNm } from "./geo.js";
 import { optional } from "./numeric.js";
 
+/** Overflow guard: an infinite or NaN result from finite inputs is no readout at all. */
+function finiteOrUndefined(value: number): number | undefined {
+	return Number.isFinite(value) ? value : undefined;
+}
+
 /** A current or set-and-drift solution. */
 export interface Current {
 	/**
@@ -152,7 +157,7 @@ export function slipRatio(
 	const wheel = optional(wheelSpeedMs);
 	if (ground === undefined || wheel === undefined) return undefined;
 	if (wheel <= 0) return undefined;
-	return 1 - ground / wheel;
+	return finiteOrUndefined(1 - ground / wheel);
 }
 
 /**
@@ -180,7 +185,7 @@ export function stoppingDistanceM(input: Readonly<StoppingDistanceInput>): numbe
 		return undefined;
 	}
 	if (speed < 0 || latency < 0 || margin < 0 || braking <= 0) return undefined;
-	return speed * latency + (speed * speed) / (2 * braking) + margin;
+	return finiteOrUndefined(speed * latency + (speed * speed) / (2 * braking) + margin);
 }
 
 /**
@@ -203,7 +208,7 @@ export function enduranceHours(
 	const power = optional(averageW);
 	if (energy === undefined || power === undefined) return undefined;
 	if (energy < 0 || power <= 0) return undefined;
-	return energy / power;
+	return finiteOrUndefined(energy / power);
 }
 
 /**
@@ -224,7 +229,7 @@ export function turnRadiusM(
 	if (speed === undefined || rate === undefined) return undefined;
 	const radPerSec = Math.abs((rate * Math.PI) / 180);
 	if (radPerSec < 1e-6) return undefined;
-	return Math.abs(speed) / radPerSec;
+	return finiteOrUndefined(Math.abs(speed) / radPerSec);
 }
 
 /**

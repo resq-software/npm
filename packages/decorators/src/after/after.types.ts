@@ -77,7 +77,10 @@ export interface AfterConfig<T = unknown, D = unknown> {
 	/**
 	 * When `true`, the wrapper awaits the hook (and any promise it returns) before
 	 * resolving to the method's value; when `false` or absent (the default), the
-	 * hook is fired without awaiting, so its rejection goes unobserved.
+	 * hook is fired without awaiting and its failure cannot change the method's
+	 * outcome: a synchronous throw or an async rejection is reported to
+	 * `console.error` (never re-raised, so it cannot crash the process) and the
+	 * method still resolves with its value.
 	 */
 	wait?: boolean;
 }

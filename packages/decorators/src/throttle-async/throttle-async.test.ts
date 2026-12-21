@@ -16,7 +16,9 @@
  */
 
 import { describe, expect, test } from "vitest";
+import { ThrottleAsyncExecutor } from "./throttle-async-executor.js";
 import { throttleAsyncFn } from "./throttle-async.fn.js";
+import { throttleAsync } from "./throttle-async.js";
 
 describe("throttleAsync", () => {
 	describe("throttleAsyncFn", () => {
@@ -81,5 +83,94 @@ describe("throttleAsync", () => {
 			expect(results[2].status).toBe("fulfilled");
 			expect(callCount).toBe(3);
 		});
+	});
+});
+
+describe("throttleAsyncFn synchronous throws", () => {
+	test("rejects the returned promise and frees the slot when the method throws synchronously", async () => {
+		// Arrange: a plain function typed as async that throws before returning a promise.
+		let shouldThrow = true;
+		let invocations = 0;
+		const fn = throttleAsyncFn(
+			((x: number) => {
+				invocations++;
+				if (shouldThrow) throw new Error("sync boom");
+				return Promise.resolve(x * 2);
+			}) as (x: number) => Promise<number>,
+			1,
+		);
+
+		// Act + Assert: the first call rejects instead of throwing from exec.
+		let firstResult: Promise<number> | undefined;
+		expect(() => {
+			firstResult = fn(1);
+		}).not.toThrow();
+		await expect(firstResult).rejects.toThrow("sync boom");
+
+		// The single slot is released, so a later call still runs.
+		shouldThrow = false;
+		await expect(fn(2)).resolves.toBe(4);
+		expect(invocations).toBe(2);
+	});
+
+	test("keeps draining queued calls after a queued call throws synchronously", async () => {
+		// Arrange: first call blocks, second throws synchronously, third succeeds.
+		let release: () => void = () => {};
+		const gate = new Promise<void>((r) => {
+			release = r;
+		});
+		const fn = throttleAsyncFn(
+			((x: number) => {
+				if (x === 1) return gate.then(() => 1);
+				if (x === 2) throw new Error("queued sync boom");
+				return Promise.resolve(x);
+			}) as (x: number) => Promise<number>,
+			1,
+		);
+
+		// Act
+		const first = fn(1);
+		const second = fn(2);
+		const third = fn(3);
+		release();
+
+		// Assert
+		await expect(first).resolves.toBe(1);
+		await expect(second).rejects.toThrow("queued sync boom");
+		await expect(third).resolves.toBe(3);
+	});
+});
+
+describe("throttleAsyncFn parallelCalls validation", () => {
+	test.each([0, -1, 1.5, Number.NaN, Number.NEGATIVE_INFINITY])(
+		"throws a RangeError for parallelCalls = %s instead of queuing forever",
+		(parallelCalls) => {
+			// Arrange / Act / Assert
+			expect(() => throttleAsyncFn(async () => 1, parallelCalls)).toThrow(RangeError);
+		},
+	);
+
+	test("the executor rejects an invalid parallelCalls at construction", () => {
+		expect(() => new ThrottleAsyncExecutor(async () => 1, 0)).toThrow(RangeError);
+	});
+
+	test("the decorator rejects an invalid parallelCalls at decoration time", () => {
+		expect(() => {
+			class Service {
+				@throttleAsync(0)
+				async run(): Promise<number> {
+					return 1;
+				}
+			}
+			return Service;
+		}).toThrow(RangeError);
+	});
+
+	test("accepts Infinity as no limit", async () => {
+		await expect(throttleAsyncFn(async () => 7, Number.POSITIVE_INFINITY)()).resolves.toBe(7);
+	});
+
+	test("accepts a positive integer", async () => {
+		await expect(throttleAsyncFn(async () => 7, 3)()).resolves.toBe(7);
 	});
 });

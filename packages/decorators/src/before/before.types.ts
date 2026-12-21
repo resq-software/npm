@@ -55,7 +55,9 @@ export interface BeforeConfig<T> {
 	 * When `true`, the wrapper awaits the hook before running the method, so a
 	 * hook that throws or rejects prevents the method from running (a guard).
 	 * When `false` or absent (the default), the hook is fired without awaiting and
-	 * the method runs regardless of the hook's outcome.
+	 * the method runs regardless of the hook's outcome: a synchronous throw or an
+	 * async rejection is reported to `console.error` (never re-raised, so it cannot
+	 * crash the process) rather than aborting the call.
 	 */
 	wait?: boolean;
 }

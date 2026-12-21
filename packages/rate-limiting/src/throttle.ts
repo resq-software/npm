@@ -121,8 +121,11 @@ type AnyFunction = (...args: never[]) => unknown;
  * so it is neither pure nor deterministic — do not share one wrapper across
  * unrelated call streams that should throttle independently (reach for
  * {@link KeyedThrottle}). `cancel()` clears any pending trailing call and
- * resets the window. `func` is invoked with the `this` and arguments of the
- * call that triggers it.
+ * resets the window. A leading-edge invocation receives the `this` and
+ * arguments of the call that triggers it; the trailing-edge invocation receives
+ * the `this` and arguments of the **latest** call suppressed during the window
+ * (lodash convention), so a throttled `onChange`/`resize` handler always
+ * delivers the most recent value rather than a stale one.
  *
  * @param func - Function to throttle.
  * @param wait - Minimum interval between invocations, in milliseconds.
@@ -149,13 +152,20 @@ export function throttle<T extends AnyFunction>(
 	let timeout: ReturnType<typeof setTimeout> | null = null;
 	let previous = 0;
 	let result: ReturnType<T> | undefined;
+	// Latest suppressed call; replaced on every call so the trailing edge sees
+	// the freshest arguments rather than those of the call that armed the timer.
+	let lastCall: { context: unknown; args: Parameters<T> } | null = null;
 
 	const { leading = true, trailing = true } = options;
 
-	const later = (context: unknown, args: Parameters<T>) => {
+	const later = () => {
 		previous = leading === false ? 0 : Date.now();
 		timeout = null;
-		result = func.apply(context, args) as ReturnType<T>;
+		const call = lastCall;
+		lastCall = null;
+		if (call) {
+			result = func.apply(call.context, call.args) as ReturnType<T>;
+		}
 	};
 
 	const throttled = function (this: unknown, ...args: Parameters<T>): ReturnType<T> | undefined {
@@ -173,9 +183,13 @@ export function throttle<T extends AnyFunction>(
 				timeout = null;
 			}
 			previous = now;
+			lastCall = null;
 			result = func.apply(this, args) as ReturnType<T>;
-		} else if (!timeout && trailing) {
-			timeout = setTimeout(() => later(this, args), remaining);
+		} else if (trailing) {
+			lastCall = { context: this, args };
+			if (!timeout) {
+				timeout = setTimeout(later, remaining);
+			}
 		}
 
 		return result;
@@ -186,6 +200,7 @@ export function throttle<T extends AnyFunction>(
 			clearTimeout(timeout);
 			timeout = null;
 		}
+		lastCall = null;
 		previous = 0;
 	};
 
@@ -200,12 +215,27 @@ export function throttle<T extends AnyFunction>(
  * Debounce a function so it executes only after `wait` ms have elapsed with no
  * further calls.
  *
- * The returned wrapper is **stateful**: it closes over the last-call and
- * last-invoke timestamps plus a live `setTimeout`. Reads the wall clock and
- * (re)arms a timer on every call, so it is effectful and non-deterministic.
- * `func`'s return value is discarded — the wrapper returns `void`. `cancel()`
- * drops any pending fire; `flush()` clears the pending timer **without**
- * invoking `func` (it cancels rather than forces — see the body).
+ * The returned wrapper is **stateful**: it closes over the pending call's
+ * arguments and `this`, the last-call and last-invoke timestamps, plus a live
+ * `setTimeout`. Reads the wall clock and (re)arms a timer on every call, so it
+ * is effectful and non-deterministic. `func`'s return value is discarded — the
+ * wrapper returns `void`. Each call replaces the pending arguments, so the
+ * eventual invocation always receives the **latest** call's arguments.
+ *
+ * - `leading: true` invokes `func` on the first call of a burst. Following
+ *   lodash, that call is **not** replayed on the trailing edge: the trailing
+ *   invocation happens only if the wrapper was called again during the wait
+ *   (with that later call's arguments). A single call therefore invokes `func`
+ *   exactly once, and `flush()` right after it does not invoke it again.
+ * - `maxWait` is a hard ceiling: the pending call is invoked no later than
+ *   `maxWait` ms after the first call that has not been invoked yet, even if
+ *   calls keep arriving faster than `wait`. Such a forced invocation fires
+ *   before `wait` ms of quiet and runs with the latest arguments. A `maxWait`
+ *   smaller than `wait` shortens every deferral to that ceiling.
+ * - `cancel()` drops the pending call without invoking `func`.
+ * - `flush()` invokes the pending call immediately with its latest arguments
+ *   and clears its timer; it is a no-op when nothing is pending (including
+ *   right after a lone leading-edge invocation).
  *
  * @param func - Function to debounce.
  * @param wait - Quiet interval, in milliseconds, that must pass before firing.
@@ -218,6 +248,7 @@ export function throttle<T extends AnyFunction>(
  * search('a'); // Waiting...
  * search('ab'); // Waiting...
  * search('abc'); // Executes after 300ms of no calls
+ * search.flush(); // ...or run the pending call right now
  * ```
  */
 export function debounce<T extends AnyFunction>(
@@ -228,11 +259,17 @@ export function debounce<T extends AnyFunction>(
 	let timeout: ReturnType<typeof setTimeout> | null = null;
 	let lastCallTime = 0;
 	let lastInvokeTime = 0;
+	// Latest not-yet-invoked call, replaced on every call.
+	let pending: { context: unknown; args: Parameters<T> } | null = null;
+	// Time of the first call since the last invocation; the `maxWait` ceiling is
+	// measured from here. `null` while no call is waiting on the ceiling.
+	let pendingSince: number | null = null;
 
 	const { leading = false, maxWait } = options;
 
 	const invokeFunc = (context: unknown, args: Parameters<T>) => {
 		lastInvokeTime = Date.now();
+		pendingSince = null;
 		func.apply(context, args);
 	};
 
@@ -248,9 +285,26 @@ export function debounce<T extends AnyFunction>(
 		);
 	};
 
-	const timerExpired = function (this: unknown, args: Parameters<T>) {
+	/** Run the stored call (if any) and clear the timer state. */
+	const runPending = () => {
 		timeout = null;
-		invokeFunc(this, args);
+		const call = pending;
+		pending = null;
+		if (call) {
+			invokeFunc(call.context, call.args);
+		}
+	};
+
+	/** (Re)arm the single timer: the quiet interval, capped by the `maxWait` ceiling. */
+	const arm = (time: number) => {
+		if (timeout) {
+			clearTimeout(timeout);
+		}
+		let delay = wait;
+		if (maxWait !== undefined && pendingSince !== null) {
+			delay = Math.min(wait, Math.max(0, pendingSince + maxWait - time));
+		}
+		timeout = setTimeout(runPending, delay);
 	};
 
 	const debounced = function (this: unknown, ...args: Parameters<T>): void {
@@ -260,16 +314,22 @@ export function debounce<T extends AnyFunction>(
 		lastCallTime = time;
 
 		if (isInvoking && timeout === null && leading) {
+			// Nothing is pending after the leading call: the timer only marks the end
+			// of the wait window, and a trailing invocation happens only if another
+			// call arrives before it fires. The window is opened and the pending slot
+			// cleared *before* user code runs, so a call the callback makes to this
+			// same wrapper is stored as pending (and kept) instead of being wiped.
+			pending = null;
+			arm(time);
 			invokeFunc(this, args);
-			timeout = setTimeout(() => timerExpired.call(this, args), wait);
 			return;
 		}
 
-		if (timeout) {
-			clearTimeout(timeout);
+		pending = { context: this, args };
+		if (pendingSince === null) {
+			pendingSince = time;
 		}
-
-		timeout = setTimeout(() => timerExpired.call(this, args), wait);
+		arm(time);
 	} as ((...args: Parameters<T>) => void) & { cancel: () => void; flush: () => void };
 
 	debounced.cancel = () => {
@@ -277,15 +337,20 @@ export function debounce<T extends AnyFunction>(
 			clearTimeout(timeout);
 			timeout = null;
 		}
+		pending = null;
+		pendingSince = null;
 		lastCallTime = 0;
 		lastInvokeTime = 0;
 	};
 
 	debounced.flush = () => {
+		if (!pending) {
+			return;
+		}
 		if (timeout) {
 			clearTimeout(timeout);
-			timeout = null;
 		}
+		runPending();
 	};
 
 	return debounced;
@@ -296,12 +361,30 @@ export function debounce<T extends AnyFunction>(
 //#region Keyed Throttle Manager
 
 /**
+ * Reject a `maxKeys` bound that cannot hold even one key (`0`, negatives,
+ * fractions, `NaN`, `Infinity`): such a bound makes the LRU evict every wrapper
+ * immediately, silently disabling throttling/debouncing.
+ *
+ * @throws {RangeError} If `maxKeys` is not a positive integer.
+ */
+function assertMaxKeys(maxKeys: number): void {
+	if (!Number.isInteger(maxKeys) || maxKeys < 1) {
+		throw new RangeError(`maxKeys must be a positive integer, received ${String(maxKeys)}`);
+	}
+}
+
+/**
  * Per-key throttle manager — wraps {@link throttle} with a `Map` keyed
  * by user-supplied identifiers so different keys throttle independently.
  *
  * Use cases: per-endpoint throttles, per-user click handlers,
- * per-document save buffers. Memory grows with the number of distinct
- * keys; call {@link cancel} or {@link cancelAll} to free resources.
+ * per-document save buffers. Memory is bounded by `maxKeys` (default 10000,
+ * must be a positive integer): the least-recently-used key is evicted when the
+ * bound is exceeded, and **eviction cancels that key's pending trailing call and
+ * forgets its throttle window**. The "at most once per interval" guarantee
+ * therefore only holds while a key stays among the most recent `maxKeys` keys; an
+ * evicted key's next call executes immediately. Call {@link cancel} or
+ * {@link cancelAll} to free resources explicitly.
  *
  * @template T - Function being throttled.
  *
@@ -326,12 +409,15 @@ export class KeyedThrottle<T extends AnyFunction> {
 	 *   every key.
 	 * @param wait - Throttle window in milliseconds.
 	 * @param options - Forwarded to {@link throttle} for each key's
-	 *   internal throttled wrapper. Supports `maxKeys` configuration.
+	 *   internal throttled wrapper. `maxKeys` (default 10000) bounds the number
+	 *   of tracked keys.
+	 * @throws {RangeError} If `maxKeys` is not a positive integer.
 	 */
 	constructor(func: T, wait: number, options: ThrottleOptions & { maxKeys?: number } = {}) {
 		this.func = func;
 		this.wait = wait;
 		const { maxKeys = 10000, ...throttleOptions } = options;
+		assertMaxKeys(maxKeys);
 		this.options = throttleOptions;
 		this.throttles = new LRUCache({
 			maxSize: maxKeys,
@@ -404,9 +490,12 @@ export class KeyedThrottle<T extends AnyFunction> {
  * independently.
  *
  * Typical use: per-input search-as-you-type, per-form auto-save,
- * per-resource validation. Memory grows with the number of distinct
- * keys; call {@link cancel}, {@link flush}, or {@link cancelAll} to
- * release resources.
+ * per-resource validation. Memory is bounded by `maxKeys` (default 10000, must
+ * be a positive integer): the least-recently-used key is evicted when the bound
+ * is exceeded, and **eviction cancels that key's pending call without invoking
+ * it** (it is dropped, not flushed). With more than `maxKeys` distinct keys
+ * pending at once, the earliest keys' calls never run. Call {@link cancel},
+ * {@link flush}, or {@link cancelAll} to release resources explicitly.
  *
  * @template T - Function being debounced.
  *
@@ -431,12 +520,15 @@ export class KeyedDebounce<T extends AnyFunction> {
 	 *   every key.
 	 * @param wait - Quiet window in milliseconds before firing.
 	 * @param options - Forwarded to {@link debounce} for each key's
-	 *   internal debounced wrapper. Supports `maxKeys` configuration.
+	 *   internal debounced wrapper. `maxKeys` (default 10000) bounds the number
+	 *   of tracked keys.
+	 * @throws {RangeError} If `maxKeys` is not a positive integer.
 	 */
 	constructor(func: T, wait: number, options: DebounceOptions & { maxKeys?: number } = {}) {
 		this.func = func;
 		this.wait = wait;
 		const { maxKeys = 10000, ...debounceOptions } = options;
+		assertMaxKeys(maxKeys);
 		this.options = debounceOptions;
 		this.debounces = new LRUCache({
 			maxSize: maxKeys,
@@ -474,12 +566,9 @@ export class KeyedDebounce<T extends AnyFunction> {
 	}
 
 	/**
-	 * Cancel any pending timer for `key` without firing it. The bucket
-	 * stays alive — future `execute(key, …)` calls are still debounced.
-	 *
-	 * (The wrapped `debounce(...).flush()` from this implementation
-	 * cancels rather than forces — see the `debounce` source for
-	 * specifics.)
+	 * Invoke `key`'s pending call immediately with its latest arguments
+	 * (see {@link debounce}'s `flush`); a no-op when nothing is pending. The
+	 * bucket stays alive — future `execute(key, …)` calls are still debounced.
 	 */
 	public flush(key: string): void {
 		const debounced = this.debounces.get(key);
@@ -606,6 +695,8 @@ export class TokenBucketLimiter implements RateLimiter {
 	private readonly refillRate: PositiveInt;
 	private readonly refillInterval: PositiveMillis;
 	private queue = new Queue<() => void>();
+	/** The single pending refill timer, or `null` when no waiter is queued. */
+	private releaseTimer: ReturnType<typeof setTimeout> | null = null;
 
 	/**
 	 * @param capacity - Maximum bucket size (also the burst limit). Construct
@@ -644,20 +735,22 @@ export class TokenBucketLimiter implements RateLimiter {
 	/**
 	 * Take one token, awaiting future refills if the bucket is empty.
 	 *
-	 * Calls are released in FIFO order. Resolved promises consume one
-	 * token each — the resolver `await`s and proceeds with the protected
-	 * work without further bookkeeping.
+	 * Calls are released in FIFO order: a call made while others are still
+	 * queued waits behind them even if a token happens to be available.
+	 * Resolved promises consume one token each — the resolver `await`s and
+	 * proceeds with the protected work without further bookkeeping.
 	 *
 	 * Never rejects and is **not cancellable**: there is no `AbortSignal`
 	 * hook, so a waiter enqueued while the bucket is empty resolves only
 	 * once a token refills — or, if {@link reset} runs in the meantime,
-	 * **never** (see {@link reset}). Reads the wall clock and arms a
-	 * `setTimeout` per queued waiter.
+	 * **never** (see {@link reset}). Reads the wall clock and keeps at most
+	 * one `setTimeout` armed while any waiter is queued; every queued waiter
+	 * is eventually released, none is dropped.
 	 */
 	public async acquire(): Promise<void> {
 		this.refill();
 
-		if (this.tokens >= 1) {
+		if (this.queue.isEmpty() && this.tokens >= 1) {
 			this.tokens -= 1;
 			return Promise.resolve();
 		}
@@ -672,14 +765,18 @@ export class TokenBucketLimiter implements RateLimiter {
 	/**
 	 * Non-blocking variant of {@link acquire}.
 	 *
+	 * Honors the FIFO queue: while any {@link acquire} caller is waiting it
+	 * returns `false` even if a token has just accrued, so a probe can never take
+	 * a token ahead of a queued waiter.
+	 *
 	 * @returns `true` if a token was consumed, `false` if the bucket
-	 *   was empty (the caller should drop the request, return 429, or
-	 *   apply its own back-pressure).
+	 *   was empty or callers are queued (the caller should drop the request,
+	 *   return 429, or apply its own back-pressure).
 	 */
 	public tryAcquire(): boolean {
 		this.refill();
 
-		if (this.tokens >= 1) {
+		if (this.queue.isEmpty() && this.tokens >= 1) {
 			this.tokens -= 1;
 			return true;
 		}
@@ -688,21 +785,31 @@ export class TokenBucketLimiter implements RateLimiter {
 	}
 
 	/**
-	 * Arm a one-shot timer that will release the next queued caller
-	 * once the next token becomes available. Self-reschedules until
-	 * the queue drains.
+	 * Arm the single refill timer that releases queued callers (as many as
+	 * the accrued whole tokens allow, in FIFO order) once the next token is
+	 * available. Idempotent: a no-op when a timer is already
+	 * pending or nothing is queued. The timer re-arms itself until the queue
+	 * drains, and only dequeues a waiter when a whole token is available, so a
+	 * waiter is never removed without being resolved.
 	 *
 	 * @internal
 	 */
 	private scheduleNextRelease(): void {
-		if (this.queue.isEmpty()) return;
+		if (this.releaseTimer !== null || this.queue.isEmpty()) return;
 
-		const waitTime = this.refillInterval / this.refillRate;
+		// Time until the bucket holds one whole token; at least 1 ms so the
+		// timer always makes progress despite floating-point residue.
+		const missing = Math.max(0, 1 - this.tokens);
+		const waitTime = Math.max(1, (missing * this.refillInterval) / this.refillRate);
 
-		setTimeout(() => {
+		this.releaseTimer = setTimeout(() => {
+			this.releaseTimer = null;
 			this.refill();
-			const resolve = this.queue.dequeue();
-			if (resolve && this.tokens >= 1) {
+			// Release every waiter the accrued whole tokens can satisfy, oldest
+			// first; only then re-arm for the remainder.
+			while (this.tokens >= 1) {
+				const resolve = this.queue.dequeue();
+				if (!resolve) break;
 				this.tokens -= 1;
 				resolve();
 			}
@@ -737,6 +844,10 @@ export class TokenBucketLimiter implements RateLimiter {
 	public reset(): void {
 		this.tokens = this.capacity;
 		this.lastRefill = Date.now();
+		if (this.releaseTimer !== null) {
+			clearTimeout(this.releaseTimer);
+			this.releaseTimer = null;
+		}
 		this.queue = new Queue<() => void>();
 	}
 }
@@ -769,7 +880,10 @@ export class LeakyBucketLimiter implements RateLimiter {
 	private queue = new Queue<{ resolve: () => void; timestamp: number }>();
 	private readonly capacity: PositiveInt;
 	private readonly leakRate: number; // ms between requests
-	private processing = false;
+	/** Time of the most recent release; spacing is measured from here. */
+	private lastRelease = Number.NEGATIVE_INFINITY;
+	/** The single pending drain timer, or `null` when none is armed. */
+	private timer: ReturnType<typeof setTimeout> | null = null;
 
 	/**
 	 * @param capacity - Maximum queue depth. Calls to {@link acquire}
@@ -789,12 +903,17 @@ export class LeakyBucketLimiter implements RateLimiter {
 	/**
 	 * Enqueue and await release.
 	 *
+	 * Releases are spaced at least `1000 / requestsPerSecond` ms apart: a call
+	 * that arrives while the previous release is still inside that interval
+	 * waits in the queue for its slot; only a call arriving after a full
+	 * interval is released immediately.
+	 *
 	 * Because it is `async`, the overflow failure surfaces as a **rejected**
 	 * `Promise` (await/`.catch`), not a synchronous throw. Not cancellable:
 	 * no `AbortSignal` hook, and a waiter that made it into the queue resolves
 	 * on its scheduled leak — or never, if {@link reset} runs first (see
-	 * {@link reset}). Reads the wall clock and arms a `setTimeout` between
-	 * leaks.
+	 * {@link reset}). Reads the wall clock and keeps at most one `setTimeout`
+	 * armed between leaks.
 	 *
 	 * @throws {Error} With message `"Rate limit exceeded: queue full"` when
 	 *   the queue is already at `capacity`. Catch and translate to a 429 in
@@ -814,51 +933,47 @@ export class LeakyBucketLimiter implements RateLimiter {
 	/**
 	 * Non-blocking probe.
 	 *
-	 * @returns `true` only when the queue is empty **and** no drain
-	 *   timer is currently armed — i.e. the caller could fire
-	 *   immediately. Returns `false` even when there is room in the
-	 *   queue but a previous call is still mid-leak; in that case
-	 *   {@link acquire} would still succeed but with a wait.
+	 * @returns `true` only when the queue is empty **and** a full leak
+	 *   interval has passed since the last release — i.e. the caller could
+	 *   fire immediately. Returns `false` even when there is room in the
+	 *   queue but a previous release is still inside its interval; in that
+	 *   case {@link acquire} would still succeed but with a wait. The probe
+	 *   does not consume a slot.
 	 */
 	public tryAcquire(): boolean {
 		if (this.queue.getSize() >= this.capacity) {
 			return false;
 		}
 
-		// Check if we can process immediately
-		if (!this.processing && this.queue.isEmpty()) {
-			return true;
-		}
-
-		return false;
+		// Immediate only when nothing is queued and the leak interval has elapsed.
+		return this.queue.isEmpty() && Date.now() - this.lastRelease >= this.leakRate;
 	}
 
 	/**
-	 * Drive the leak: pop one waiter, resolve it, then arm a timer
-	 * for the next at `leakRate` ms in the future. Self-reschedules
-	 * until the queue drains.
+	 * Drive the leak: release the head waiter once `leakRate` ms have passed
+	 * since the previous release, otherwise arm one timer for the remainder.
+	 * After each release the next waiter (if any) is scheduled the same way, so
+	 * consecutive releases are never closer than `leakRate`. Idempotent while a
+	 * timer is pending.
 	 *
 	 * @internal
 	 */
 	private processQueue(): void {
-		if (this.processing || this.queue.isEmpty()) return;
+		if (this.timer !== null || this.queue.isEmpty()) return;
 
-		this.processing = true;
+		const wait = this.lastRelease + this.leakRate - Date.now();
+		if (wait > 0) {
+			this.timer = setTimeout(() => {
+				this.timer = null;
+				this.processQueue();
+			}, wait);
+			return;
+		}
 
-		const processNext = () => {
-			const item = this.queue.dequeue();
-			if (item) {
-				item.resolve();
-			}
-
-			if (!this.queue.isEmpty()) {
-				setTimeout(processNext, this.leakRate);
-			} else {
-				this.processing = false;
-			}
-		};
-
-		processNext();
+		const item = this.queue.dequeue();
+		this.lastRelease = Date.now();
+		item?.resolve();
+		this.processQueue();
 	}
 
 	/**
@@ -876,7 +991,9 @@ export class LeakyBucketLimiter implements RateLimiter {
 	}
 
 	/**
-	 * Drop every queued waiter and stop processing.
+	 * Drop every queued waiter and stop processing. The spacing since the
+	 * last release is kept, so a release right after `reset()` still honours
+	 * the leak interval.
 	 *
 	 * Note: pending promises returned by {@link acquire} will **never
 	 * resolve** after a `reset()`. Plumb an `AbortSignal` through call
@@ -884,13 +1001,19 @@ export class LeakyBucketLimiter implements RateLimiter {
 	 */
 	public reset(): void {
 		this.queue = new Queue<{ resolve: () => void; timestamp: number }>();
-		this.processing = false;
+		if (this.timer !== null) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
 	}
 }
 
 //#endregion
 
 //#region Sliding Window Counter
+
+/** Largest delay `setInterval` honours (2^31 - 1 ms); larger values fire immediately. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
  * Sliding-window counter for per-key rate limiting.
@@ -900,13 +1023,16 @@ export class LeakyBucketLimiter implements RateLimiter {
  * `windowMs` ms by interpolating between the two windows. This
  * provides smoother enforcement than a fixed-window counter (which
  * lets twice the limit through across a window boundary) without the
- * memory cost of a true sliding-window log.
+ * memory cost of a true sliding-window log. Being an approximation, a burst
+ * straddling a window boundary can still admit up to roughly `2 * maxRequests`
+ * within one true `windowMs`; use a strict sliding log if that is unacceptable.
  *
  * Calls a periodic `cleanup` every `windowMs` ms to drop stale
- * entries — note that this means **the limiter holds a Node timer
- * for its entire lifetime**. Long-lived processes are fine; for
- * short-lived workers, manage instances explicitly or you'll keep
- * the event loop alive.
+ * entries. The timer is `unref()`'d, so it never keeps the process alive on
+ * its own, but it (and the counters map) stays reachable until you call
+ * {@link SlidingWindowCounter.dispose}. Call `dispose()` when discarding a
+ * limiter (tests, short-lived workers, per-request instances) to release the
+ * timer; `check()` keeps working afterwards, only the periodic sweep stops.
  *
  * @example
  * ```ts
@@ -919,6 +1045,7 @@ export class SlidingWindowCounter implements KeyedRateLimiter {
 	private counters = new Map<string, { current: number; previous: number; windowStart: number }>();
 	private readonly windowMs: PositiveMillis;
 	private readonly maxRequests: PositiveInt;
+	private cleanupTimer: ReturnType<typeof setInterval> | undefined;
 
 	/**
 	 * @param windowMs - Sliding-window length in milliseconds. Construct with
@@ -931,8 +1058,24 @@ export class SlidingWindowCounter implements KeyedRateLimiter {
 		this.windowMs = windowMs;
 		this.maxRequests = maxRequests;
 
-		// Cleanup old entries periodically
-		setInterval(() => this.cleanup(), windowMs);
+		// Cleanup old entries periodically. Unref'd so an idle limiter never keeps
+		// the event loop alive; delays above the 32-bit timer limit would fire
+		// immediately, so clamp.
+		const timer = setInterval(() => this.cleanup(), Math.min(windowMs, MAX_TIMER_DELAY_MS));
+		(timer as { unref?: () => void }).unref?.();
+		this.cleanupTimer = timer;
+	}
+
+	/**
+	 * Stop the periodic cleanup sweep and release its timer. Idempotent. The
+	 * limiter remains usable afterwards; stale keys are simply no longer swept
+	 * automatically.
+	 */
+	public dispose(): void {
+		if (this.cleanupTimer !== undefined) {
+			clearInterval(this.cleanupTimer);
+			this.cleanupTimer = undefined;
+		}
 	}
 
 	/**

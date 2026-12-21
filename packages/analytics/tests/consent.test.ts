@@ -24,6 +24,7 @@ import {
 	type AnalyticsConfig,
 	CONSENT_STORAGE_KEY,
 	type ConsentState,
+	MAX_BUFFERED_EVENTS,
 	type Ga4MeasurementId,
 	localStorageConsentStore,
 } from "../src/index";
@@ -121,6 +122,24 @@ afterEach(() => {
 	delete (globalThis as { window?: unknown }).window;
 	delete (globalThis as { document?: unknown }).document;
 });
+
+/**
+ * Re-register the `posthog-js` mock with a factory that can be held open (an
+ * import "in flight") or made to fail (a chunk load error), then load a fresh
+ * copy of the package so its dynamic import sees that factory.
+ */
+const freshAnalytics = async (
+	behaviour: { gate?: Promise<void>; failure?: Error } = {},
+): Promise<typeof import("../src/index")> => {
+	vi.resetModules();
+	vi.doMock("posthog-js", async () => {
+		posthogModule.loads += 1;
+		if (behaviour.gate) await behaviour.gate;
+		if (behaviour.failure) throw behaviour.failure;
+		return { default: posthogModule.client };
+	});
+	return import("../src/index");
+};
 
 describe("analytics consent", () => {
 	it("loads no tracker before the visitor accepts", async () => {
@@ -244,6 +263,57 @@ describe("analytics consent", () => {
 		expect(browser.scripts).toEqual([]);
 	});
 
+	it("leaves no PostHog client or GA4 effects when reset() lands while the SDK is loading", async () => {
+		const browser = installBrowser("granted");
+		const a = new Analytics();
+
+		const booting = a.init(CONFIG);
+		a.reset();
+		await booting;
+
+		expect(a.config).toBeNull();
+		expect(a.posthog).toBeNull();
+		expect(posthogModule.client.init).not.toHaveBeenCalled();
+		expect(browser.scripts).toEqual([]);
+		expect(browser.window.dataLayer ?? []).toEqual([]);
+	});
+
+	it("boots exactly once after a reset() that interrupted an earlier boot", async () => {
+		const browser = installBrowser("granted");
+		const a = new Analytics();
+
+		const stale = a.init(CONFIG);
+		a.reset();
+		// Let the cancelled boot settle first: vitest hands a second same-tick
+		// dynamic import of a mocked module the real one, even when pre-warmed.
+		await stale;
+		await a.init(CONFIG);
+
+		expect(a.config).toBe(CONFIG);
+		expect(a.posthog).not.toBeNull();
+		expect(posthogModule.client.init).toHaveBeenCalledTimes(1);
+		expect(browser.scripts).toHaveLength(1);
+	});
+
+	it("starts GA4 exactly once when a new boot overlaps a stale one after reset()", async () => {
+		const browser = installBrowser("granted");
+		const a = new Analytics();
+		const ga4Only: AnalyticsConfig = { ga4: { measurementId: GA4_ID } };
+
+		// GA4 has no SDK import to hold open, so the stale boot is suspended at
+		// its start-up yield while a second boot begins.
+		const stale = a.init(ga4Only);
+		a.reset();
+		const fresh = a.init(ga4Only);
+		await Promise.all([stale, fresh]);
+
+		const verbs = (browser.window.dataLayer ?? []).map(
+			(c) => Array.from(c as ArrayLike<unknown>)[0],
+		);
+		expect(verbs).toEqual(["consent", "js", "config"]);
+		expect(browser.scripts).toHaveLength(1);
+	});
+
 	it("records an early decision and applies it at init", async () => {
 		const browser = installBrowser();
 		const a = new Analytics();
@@ -307,5 +377,151 @@ describe("analytics consent", () => {
 		await a.grantConsent();
 		expect(written).toEqual(["granted"]);
 		expect(posthogModule.client.init).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("analytics provider start-up window", () => {
+	/** A fresh package whose posthog-js import stays open until `release()`. */
+	const withHeldImport = async () => {
+		let release: () => void = () => undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const { Analytics: Fresh } = await freshAnalytics({ gate });
+		return { Fresh, release };
+	};
+
+	it("replays events tracked while posthog-js loads, in order, once it is ready", async () => {
+		installBrowser("granted");
+		const { Fresh, release } = await withHeldImport();
+		const a = new Fresh();
+		const booting = a.init({ posthog: { key: "phc_test" } });
+
+		a.track("first");
+		a.identify("user-1", { plan: "civilian" });
+		a.track("second", { n: 2 });
+		a.pageview("/x");
+		expect(posthogModule.client.capture).not.toHaveBeenCalled();
+		release();
+		await booting;
+		a.track("third");
+
+		expect(posthogModule.client.capture.mock.calls).toEqual([
+			["first", undefined],
+			["second", { n: 2 }],
+			["$pageview", { $current_url: "/x" }],
+			["third", undefined],
+		]);
+		expect(posthogModule.client.identify).toHaveBeenCalledWith("user-1", { plan: "civilian" });
+		expect(posthogModule.client.init.mock.invocationCallOrder[0]).toBeLessThan(
+			posthogModule.client.capture.mock.invocationCallOrder[0] ?? 0,
+		);
+	});
+
+	it("keeps only the newest MAX_BUFFERED_EVENTS while posthog-js loads", async () => {
+		installBrowser("granted");
+		const { Fresh, release } = await withHeldImport();
+		const a = new Fresh();
+		const booting = a.init({ posthog: { key: "phc_test" } });
+
+		for (let i = 0; i < MAX_BUFFERED_EVENTS + 5; i++) a.track(`e${i}`);
+		release();
+		await booting;
+
+		const names = posthogModule.client.capture.mock.calls.map(([name]) => name);
+		expect(names).toHaveLength(MAX_BUFFERED_EVENTS);
+		expect(names[0]).toBe("e5");
+		expect(names.at(-1)).toBe(`e${MAX_BUFFERED_EVENTS + 4}`);
+	});
+
+	it("discards buffered events when reset() lands before PostHog is ready", async () => {
+		installBrowser("granted");
+		const { Fresh, release } = await withHeldImport();
+		const a = new Fresh();
+		const booting = a.init({ posthog: { key: "phc_test" } });
+		a.track("buffered");
+
+		a.reset();
+		release();
+		await booting;
+		await a.init({ posthog: { key: "phc_test" } });
+
+		expect(posthogModule.client.capture).not.toHaveBeenCalled();
+	});
+
+	it("discards buffered events when consent is withdrawn before PostHog is ready", async () => {
+		installBrowser("granted");
+		const { Fresh, release } = await withHeldImport();
+		const a = new Fresh();
+		const booting = a.init({ posthog: { key: "phc_test" } });
+		a.track("buffered");
+
+		a.denyConsent();
+		release();
+		await booting;
+
+		expect(posthogModule.client.init).not.toHaveBeenCalled();
+		expect(posthogModule.client.capture).not.toHaveBeenCalled();
+	});
+
+	it("never buffers when PostHog is not configured", async () => {
+		installBrowser("granted");
+		const a = new Analytics();
+		await a.init({ ga4: { measurementId: GA4_ID } });
+
+		a.track("e");
+
+		expect(posthogModule.loads).toBe(0);
+		expect(posthogModule.client.capture).not.toHaveBeenCalled();
+	});
+
+	it("does not replay buffered events when the posthog-js import fails", async () => {
+		const browser = installBrowser("granted");
+		const { Analytics: Fresh } = await freshAnalytics({ failure: new Error("chunk load failed") });
+		const a = new Fresh();
+		const booting = a.init(CONFIG);
+		a.track("buffered");
+
+		await expect(booting).rejects.toThrow();
+
+		expect(posthogModule.client.capture).not.toHaveBeenCalled();
+		expect(a.posthog).toBeNull();
+		// GA4 still started, and the event queued for it follows js/config.
+		const verbs = (browser.window.dataLayer ?? []).map(
+			(c) => Array.from(c as ArrayLike<unknown>)[0],
+		);
+		expect(verbs).toEqual(["consent", "js", "config", "event"]);
+	});
+
+	it("queues GA4 js/config before any GA4 event, even while posthog-js loads", async () => {
+		const browser = installBrowser("granted");
+		const { Fresh, release } = await withHeldImport();
+		const a = new Fresh();
+		const booting = a.init(CONFIG);
+
+		a.track("early");
+		// GA4 starts without waiting for the PostHog import.
+		await Promise.resolve();
+		await Promise.resolve();
+		const beforeRelease = (browser.window.dataLayer ?? []).map(
+			(c) => Array.from(c as ArrayLike<unknown>)[0],
+		);
+		release();
+		await booting;
+
+		expect(beforeRelease).toEqual(["consent", "js", "config", "event"]);
+		expect(browser.scripts).toHaveLength(1);
+	});
+
+	it("starts GA4 even though the posthog-js import fails", async () => {
+		const browser = installBrowser("granted");
+		const { Analytics: Fresh } = await freshAnalytics({ failure: new Error("chunk load failed") });
+		const a = new Fresh();
+
+		await expect(a.init(CONFIG)).rejects.toThrow();
+
+		expect(browser.scripts).toHaveLength(1);
+		const first = browser.window.dataLayer?.[0];
+		expect(Array.from(first as ArrayLike<unknown>)[0]).toBe("consent");
 	});
 });

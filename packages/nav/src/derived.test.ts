@@ -228,3 +228,14 @@ describe("differentialDriveMotion", () => {
 		expect(differentialDriveMotion(undefined, 2, 0.5, 1)).toBeUndefined();
 	});
 });
+
+describe("non-finite results from finite extreme inputs", () => {
+	it("returns undefined instead of an infinite result", () => {
+		expect(slipRatio(1, 1e-320)).toBeUndefined();
+		expect(enduranceHours(1e308, 1e-10)).toBeUndefined();
+		expect(
+			stoppingDistanceM({ brakingMs2: 5, latencyS: 0, marginM: 0, speedMs: 1e200 }),
+		).toBeUndefined();
+		expect(turnRadiusM(1e308, 1e-4)).toBeUndefined();
+	});
+});

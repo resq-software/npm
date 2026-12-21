@@ -229,7 +229,7 @@ describe("MediaHelpers", () => {
 			pngChunk("IEND"),
 		);
 
-		const blob = (bytes: Uint8Array, type: string) => new Blob([bytes], { type });
+		const blob = (bytes: Uint8Array, type: string) => new Blob([new Uint8Array(bytes)], { type });
 
 		it.each([
 			["an animated GIF", gif(2), "image/gif"],

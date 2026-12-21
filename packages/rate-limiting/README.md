@@ -57,6 +57,7 @@ Limits function execution to at most once per `wait` milliseconds.
 - **wait** (`number`) -- interval in ms.
 - **options** (`ThrottleOptions`) -- see below.
 - Returns the throttled function with a `.cancel()` method.
+- The leading call receives its own arguments; the **trailing** call receives the `this` and arguments of the **latest** call suppressed during the window (lodash convention), never a stale earlier one.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -81,7 +82,7 @@ Delays function execution until `wait` ms after the last call.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `leading` | `boolean` | `false` | Call on leading edge |
+| `leading` | `boolean` | `false` | Call on leading edge. The leading call is not replayed on the trailing edge: the trailing call fires only if the function is called again during the wait (a single call invokes once, and `flush()` right after it does nothing) |
 | `maxWait` | `number` | -- | Maximum time before forced execution |
 
 ```ts
@@ -96,6 +97,8 @@ search.cancel(); // cancel pending
 
 Per-key throttle manager. Each key gets its own independent throttle.
 
+Memory is bounded by `maxKeys` (default `10000`; must be a positive integer, otherwise the constructor throws a `RangeError`). The least-recently-used key is evicted when the bound is exceeded, and eviction **cancels that key's pending trailing call and forgets its window**: the once-per-interval cap only holds while a key stays among the most recent `maxKeys` keys, and an evicted key's next call runs immediately.
+
 ```ts
 const perUser = new KeyedThrottle(handleRequest, 1000);
 perUser.execute("user:123", requestData);  // throttled per user
@@ -107,6 +110,8 @@ perUser.getStats();                        // { activeKeys: number, keys: string
 ### `KeyedDebounce<T>`
 
 Per-key debounce manager. Each key gets its own independent debounce.
+
+Memory is bounded by `maxKeys` (default `10000`; positive integer, otherwise `RangeError`). Evicting the least-recently-used key **cancels its pending call without running it** (the call is dropped, not flushed), so with more than `maxKeys` distinct keys pending at once the earliest keys' calls never fire.
 
 ```ts
 const perField = new KeyedDebounce(validate, 300);
@@ -169,7 +174,7 @@ const limiter = new TokenBucketLimiter(toPositiveInt(capacity), toPositiveMillis
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `acquire()` | `Promise<void>` | Wait for a token (blocks if empty) |
-| `tryAcquire()` | `boolean` | Try to get a token without waiting |
+| `tryAcquire()` | `boolean` | Try to get a token without waiting (returns `false` while callers are queued, so it never jumps the FIFO queue) |
 | `getStats()` | `RateLimiterStats` | `{ availableTokens, queueSize, capacity }` |
 | `reset()` | `void` | Reset to full capacity |
 
@@ -214,7 +219,7 @@ try {
 
 ### `SlidingWindowCounter`
 
-Sliding window counter for accurate per-key rate limiting. Implements `KeyedRateLimiter`.
+Sliding window counter for per-key rate limiting. Implements `KeyedRateLimiter`. It is an **approximation**: the previous window's count is weighted by its overlap with the trailing window, assuming even traffic, so a burst straddling a window boundary can admit up to about `2 * maxRequests` within one true `windowMs`. It is smoother than a fixed window but not a strict sliding log.
 
 ```ts
 const counter = new SlidingWindowCounter(toPositiveMillis(windowMs), toPositiveInt(maxRequests));
@@ -225,6 +230,7 @@ const counter = new SlidingWindowCounter(toPositiveMillis(windowMs), toPositiveI
 | `check(key)` | `RateLimitDecision` | Check and increment counter (`{ allowed, remaining, limit, resetAt }`) |
 | `reset(key)` | `void` | Reset counter for a key |
 | `getStats()` | `KeyedStats` | `{ activeKeys, keys }` |
+| `dispose()` | `void` | Stop the periodic cleanup timer (idempotent; `check` still works). The timer is `unref()`'d, so it never keeps the process alive, but call `dispose()` when discarding an instance to release it |
 
 ```ts
 const counter = new SlidingWindowCounter(toPositiveMillis(60000), toPositiveInt(100)); // 100 per minute
@@ -241,7 +247,12 @@ if (!allowed) {
 
 #### `MemoryRateLimitStore`
 
-In-memory store implementing `IRateLimitStore`. Suitable for single-process applications.
+In-memory store implementing `IRateLimitStore`. Suitable for single-process applications. A key is tracked by one counter: if it is checked under a different `windowMs`, its current count is carried into the new window rather than reset, so alternating window lengths cannot bypass the limit.
+
+Two caveats of the bounded, approximate design:
+
+- **Approximate window.** The limit is a sliding-window counter, not a sliding log: a burst at the end of one window plus a burst at the start of the next can admit up to roughly `2 * maxRequests` within a single true `windowMs`. Use a strict sliding log if you need an exact per-span cap.
+- **Eviction forgets counters.** At most `maxSize` keys (option, default `10000`) are tracked; the least-recently-used key is evicted beyond that and starts a fresh window on its next check. Under key churn above `maxSize` a limited key can be admitted again early (fail-open), so size `maxSize` above the number of concurrently active keys.
 
 ```ts
 const store = new MemoryRateLimitStore();
@@ -258,6 +269,20 @@ Redis-backed store using `@upstash/ratelimit` with sliding window algorithm.
 import { Redis } from "@upstash/redis";
 const store = new RedisRateLimitStore(new Redis({ url: "...", token: "..." }));
 const result = await store.check("key", 60000, 100);
+await store.reset("key"); // clears the key's counters in Redis (all window configs)
+```
+
+`reset(key)` deletes exactly the window buckets of `key` (`<prefix>:<key>:<integer>`) for every `(windowMs, maxRequests)` configuration, via `SCAN` + `DEL` on the Redis client, so it works like `MemoryRateLimitStore.reset`. Child identities are never touched: `reset("user:1")` keeps `"user:1:child"`. Glob characters in the key are escaped, so `"login:*"` resets only itself. The returned promise resolves after the delete round-trips finished, and rejects if Redis is unreachable. Locally, the blocked cache is replaced before the delete starts, so a `check` that was already in flight cannot re-block the key after `reset` resolves. The scan is not atomic with writers on other nodes.
+
+**Failure policy of `check`.** A Redis error rejects (it is never turned into a decision), so handle it in a `catch` and decide whether to admit or reject. A Redis call that does not answer within `timeoutMs` (default `5000`) is different: by default (`onTimeout: "allow"`, the behaviour `@upstash/ratelimit` has built in) it **resolves an admitting decision** `{ allowed: true, remaining: 0, limit: 0, resetAt: 0 }`, which a `catch` never sees; detect it by `limit === 0`. To fail closed on timeouts, opt in:
+
+```ts
+const store = new RedisRateLimitStore(redis, { timeoutMs: 1000, onTimeout: "reject" });
+try {
+  const decision = await store.check("key", 60000, 100);
+} catch {
+  // Redis error or timeout: reject (fail closed) or admit (fail open) per route
+}
 ```
 
 ### Presets

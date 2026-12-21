@@ -304,7 +304,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(id).toStrictEqual(7);
 	});
 
-	// packages/types/src/guards.ts:991
+	// packages/types/src/guards.ts:993
 	it("isPlainObject — Dictionaries only", () => {
 		expect.hasAssertions();
 		expect(isPlainObject({ a: 1 })).toStrictEqual(true);
@@ -314,7 +314,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isPlainObject(new (class {})())).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1039
+	// packages/types/src/guards.ts:1050
 	it("isArray — Iterating a parsed payload", () => {
 		expect.hasAssertions();
 		const parsed: unknown = JSON.parse("[1,2,3]");
@@ -324,7 +324,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(seen).toStrictEqual([1, 2, 3]);
 	});
 
-	// packages/types/src/guards.ts:1076
+	// packages/types/src/guards.ts:1087
 	it("isNonEmptyArray — Index access without an assertion", () => {
 		expect.hasAssertions();
 		const first = (xs: readonly string[]): string => {
@@ -335,7 +335,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(first(["a", "b"])).toStrictEqual("a");
 	});
 
-	// packages/types/src/guards.ts:1113
+	// packages/types/src/guards.ts:1124
 	it("isArrayLike — Indexing anything array-shaped", () => {
 		expect.hasAssertions();
 		const collect = (input: unknown): unknown[] => {
@@ -348,7 +348,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(collect("abc")).toStrictEqual(["a", "b", "c"]);
 	});
 
-	// packages/types/src/guards.ts:1160
+	// packages/types/src/guards.ts:1171
 	it("isIterable — Normalizing one-or-many", () => {
 		expect.hasAssertions();
 		const toArray = (input: unknown): unknown[] => (isIterable(input) ? [...input] : [input]);
@@ -357,7 +357,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(toArray(7)).toStrictEqual([7]);
 	});
 
-	// packages/types/src/guards.ts:1200
+	// packages/types/src/guards.ts:1211
 	it("isAsyncIterable — Telling a stream from a collection", () => {
 		expect.hasAssertions();
 		async function* frames(): AsyncGenerator<number> {
@@ -368,14 +368,14 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isAsyncIterable([1, 2])).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1248
+	// packages/types/src/guards.ts:1259
 	it("isMap — Tag plus internal slot", () => {
 		expect.hasAssertions();
 		expect(isMap(new Map([["a", 1]]))).toStrictEqual(true);
 		expect(isMap({ [Symbol.toStringTag]: "Map" })).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1284
+	// packages/types/src/guards.ts:1295
 	it("isSet — An allow-list check that survives a realm hop", () => {
 		expect.hasAssertions();
 		const allowed: unknown = new Set(["https://example.com"]);
@@ -383,7 +383,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isSet(allowed) && allowed.has("https://example.com")).toStrictEqual(true);
 	});
 
-	// packages/types/src/guards.ts:1324
+	// packages/types/src/guards.ts:1335
 	it("isFunction — Arbitrary arguments still allowed", () => {
 		expect.hasAssertions();
 		const handler: unknown = (a: number, b: number) => a + b;
@@ -392,7 +392,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(result).toStrictEqual(5);
 	});
 
-	// packages/types/src/guards.ts:1367
+	// packages/types/src/guards.ts:1378
 	it("isConstructor — Arrows have no `[[Construct]]`", () => {
 		expect.hasAssertions();
 		class Service {}
@@ -401,7 +401,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isConstructor(() => {})).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1413
+	// packages/types/src/guards.ts:1424
 	it("isPromise — Thenables count, plain objects do not", () => {
 		expect.hasAssertions();
 		expect(isPromise(Promise.resolve(1))).toStrictEqual(true);
@@ -409,7 +409,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isPromise({})).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1450
+	// packages/types/src/guards.ts:1461
 	it("isThenable — Branching on awaitability", () => {
 		expect.hasAssertions();
 		const kindOf = (x: unknown): unknown => (isThenable(x) ? "awaitable" : x);
@@ -418,7 +418,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(kindOf(7)).toStrictEqual(7);
 	});
 
-	// packages/types/src/guards.ts:1493
+	// packages/types/src/guards.ts:1504
 	it("isDate — A `Date` is a `Date` even when it is nonsense", () => {
 		expect.hasAssertions();
 		expect(isDate(new Date())).toStrictEqual(true);
@@ -427,7 +427,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isDate({ [Symbol.toStringTag]: "Date" })).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1540
+	// packages/types/src/guards.ts:1551
 	it("isValidDate — `toISOString` cannot throw after this", () => {
 		expect.hasAssertions();
 		const stamp = (input: string): string => {
@@ -440,7 +440,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isValidDate(new Date("nope"))).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1588
+	// packages/types/src/guards.ts:1599
 	it("isRegExp — Only a real pattern has a real `source`", () => {
 		expect.hasAssertions();
 		const pattern: unknown = /^a+$/u;
@@ -449,7 +449,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isRegExp({ source: "^a+$" })).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1629
+	// packages/types/src/guards.ts:1640
 	it("isError — Logging a cause without losing it", () => {
 		expect.hasAssertions();
 		const describeCause = (cause: unknown): string =>
@@ -459,7 +459,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(describeCause("boom")).toStrictEqual("boom");
 	});
 
-	// packages/types/src/guards.ts:1668
+	// packages/types/src/guards.ts:1679
 	it("isURL — Enforcing a scheme", () => {
 		expect.hasAssertions();
 		const target: unknown = new URL("https://example.com/path");
@@ -468,7 +468,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isURL({ href: "https://example.com/" })).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1714
+	// packages/types/src/guards.ts:1725
 	it("isArrayBufferView — Both halves of the family pass", () => {
 		expect.hasAssertions();
 		expect(isArrayBufferView(new Uint8Array(1))).toStrictEqual(true);
@@ -476,7 +476,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isArrayBufferView(new ArrayBuffer(8))).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1752
+	// packages/types/src/guards.ts:1763
 	it("isTypedArray — The one `ArrayBufferView` that is excluded", () => {
 		expect.hasAssertions();
 		expect(isTypedArray(new Uint8Array(1))).toStrictEqual(true);
@@ -484,14 +484,14 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isTypedArray(new ArrayBuffer(8))).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1786
+	// packages/types/src/guards.ts:1797
 	it("isUint8Array — Rejecting the wrong element width", () => {
 		expect.hasAssertions();
 		expect(isUint8Array(new Uint8Array([1, 2]))).toStrictEqual(true);
 		expect(isUint8Array(new Uint16Array([1, 2]))).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1819
+	// packages/types/src/guards.ts:1830
 	it("isArrayBuffer — Normalizing a chunk to bytes", () => {
 		expect.hasAssertions();
 		const chunk: unknown = new ArrayBuffer(2);
@@ -501,7 +501,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isArrayBuffer(new Uint8Array(2))).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1859
+	// packages/types/src/guards.ts:1870
 	it("hasKey — Reading a message off an unknown cause", () => {
 		expect.hasAssertions();
 		const messageOf = (cause: unknown): string =>
@@ -511,7 +511,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(messageOf(42)).toStrictEqual("42");
 	});
 
-	// packages/types/src/guards.ts:1903
+	// packages/types/src/guards.ts:1914
 	it("hasKeys — All-or-nothing field presence", () => {
 		expect.hasAssertions();
 		const frame: unknown = { lat: 51.5, lon: -0.12, at: 0 };
@@ -521,7 +521,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(hasKeys(frame, "lat", "alt")).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1948
+	// packages/types/src/guards.ts:1959
 	it("hasOwn — Inherited does not count", () => {
 		expect.hasAssertions();
 		const config: object = { retries: 3 };
@@ -530,14 +530,14 @@ describe("packages/types/src/guards.ts", () => {
 		expect(hasOwn({}, "toString")).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:1995
+	// packages/types/src/guards.ts:2006
 	it("hasOwnProperty — True, but proving nothing to the compiler", () => {
 		expect.hasAssertions();
 		expect(hasOwnProperty({ a: 1 }, "a")).toStrictEqual(true);
 		expect(hasOwnProperty({}, "toString")).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:2052
+	// packages/types/src/guards.ts:2063
 	it("isKeyOf — A config string becomes a safe index", () => {
 		expect.hasAssertions();
 		const palette = { primary: 1, accent: 2 } as const;
@@ -548,7 +548,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isKeyOf(palette, "toString")).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:2097
+	// packages/types/src/guards.ts:2108
 	it("isOneOf — Parsing a log level with a fallback", () => {
 		expect.hasAssertions();
 		const isLevel = isOneOf("debug", "info", "warn", "error");
@@ -559,7 +559,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isLevel("trace")).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:2143
+	// packages/types/src/guards.ts:2154
 	it("isInstanceOf — Filtering a mixed array down to errors", () => {
 		expect.hasAssertions();
 		const results: unknown[] = [new Error("a"), "b", new TypeError("c")];
@@ -567,14 +567,14 @@ describe("packages/types/src/guards.ts", () => {
 		expect(results.filter(isInstanceOf(Error)).map((error) => error.message)).toStrictEqual(["a", "c"]);
 	});
 
-	// packages/types/src/guards.ts:2188
+	// packages/types/src/guards.ts:2199
 	it("isJsonPrimitive — `bigint` is the notable exclusion", () => {
 		expect.hasAssertions();
 		expect(isJsonPrimitive(null)).toStrictEqual(true);
 		expect(isJsonPrimitive(1n)).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:2229
+	// packages/types/src/guards.ts:2240
 	it("isJsonArray — Holes do not round-trip", () => {
 		expect.hasAssertions();
 		expect(isJsonArray([1, "a", null, { b: [] }])).toStrictEqual(true);
@@ -582,7 +582,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isJsonArray(new Array(2))).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:2283
+	// packages/types/src/guards.ts:2294
 	it("isJsonObject — A non-enumerable member is still inspected", () => {
 		expect.hasAssertions();
 		expect(isJsonObject({ a: 1, b: undefined })).toStrictEqual(true);
@@ -594,7 +594,7 @@ describe("packages/types/src/guards.ts", () => {
 		expect(isJsonObject(hidden)).toStrictEqual(false);
 	});
 
-	// packages/types/src/guards.ts:2341
+	// packages/types/src/guards.ts:2352
 	it("isJsonValue — Proving a payload is cacheable", () => {
 		expect.hasAssertions();
 		const body: unknown = JSON.parse('{"a":[1,null]}');

@@ -34,13 +34,14 @@ import { throttleAsyncFn } from "./throttle-async.fn.js";
  * spans every instance of the class, not each instance separately. A call's promise
  * settles with its own method result — a rejection rejects only that promise and
  * frees its slot so the queue keeps draining. The queue is unbounded and there is
- * no cancellation (`AbortSignal` is not honoured). `parallelCalls` must be at least
- * `1`; a value below `1` never dispatches and calls queue forever. Mutates the
+ * no cancellation (`AbortSignal` is not honoured). `parallelCalls` must be a positive
+ * integer (or `Infinity`); anything else throws a `RangeError` at decoration time. Mutates the
  * supplied property descriptor in place.
  *
  * @template T - The class type that owns the decorated method.
  * @param parallelCalls - Maximum number of concurrent calls; defaults to `1`. Must
- * be `>= 1`.
+ * be a positive integer or `Infinity`.
+ * @throws {RangeError} If `parallelCalls` is not a positive integer.
  * @returns The async method decorator.
  * @throws {Error} If applied to a member without a `value` descriptor (an accessor
  * or plain property rather than a method).

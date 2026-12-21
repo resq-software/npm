@@ -209,10 +209,15 @@ function readingsOf(samples: readonly ChartSample[]): Reading[] {
 function nominalInterval(readings: readonly Reading[]): number {
 	if (readings.length < 2) return 0;
 
+	// Zero-length intervals (duplicate or batched timestamps, merged sources)
+	// say nothing about the feed's period. Left in, enough of them drive the
+	// quantile to 0 and silently switch dropout detection off.
 	const deltas: number[] = [];
 	for (let index = 1; index < readings.length; index += 1) {
-		deltas.push((readings[index]?.t ?? 0) - (readings[index - 1]?.t ?? 0));
+		const delta = (readings[index]?.t ?? 0) - (readings[index - 1]?.t ?? 0);
+		if (delta > 0) deltas.push(delta);
 	}
+	if (deltas.length === 0) return 0;
 	deltas.sort((left, right) => left - right);
 	return deltas[Math.floor((deltas.length - 1) * NOMINAL_QUANTILE)] ?? 0;
 }
@@ -391,10 +396,20 @@ function scaleOf(
 		if (bandSetHigh) high += headroom;
 	}
 	if (high <= low) {
-		// A flat series still has to be drawable, and it belongs mid-frame rather
-		// than pinned to an edge where it would read as an extreme.
-		low -= FLAT_RANGE_PAD;
-		high += FLAT_RANGE_PAD;
+		const minFixed = Number.isFinite(min);
+		const maxFixed = Number.isFinite(max);
+		if (minFixed && !maxFixed) {
+			// The caller's floor sits above every reading. Keep it exactly and open
+			// the automatic side above it, so the axis never runs backwards.
+			high = low + FLAT_RANGE_PAD;
+		} else if (maxFixed && !minFixed) {
+			low = high - FLAT_RANGE_PAD;
+		} else {
+			// A flat series still has to be drawable, and it belongs mid-frame rather
+			// than pinned to an edge where it would read as an extreme.
+			low -= FLAT_RANGE_PAD;
+			high += FLAT_RANGE_PAD;
+		}
 	}
 
 	return { ...span, high, low };

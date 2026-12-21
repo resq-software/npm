@@ -248,4 +248,25 @@ describe("ExecutionQueue", () => {
 		// Only the running task should have executed
 		expect(executionOrder).toEqual(["running"]);
 	});
+
+	it("runs a duplicate push of the same function once per push and settles each", async () => {
+		const queue = new ExecutionQueue();
+		let calls = 0;
+		const task = () => ++calls;
+
+		const results = await Promise.all([queue.push(task), queue.push(task), queue.push(task)]);
+
+		expect(results).toEqual([1, 2, 3]);
+		expect(queue.isEmpty()).toBe(true);
+	});
+
+	it.each([0, undefined])("treats timeout %s as no delay between tasks", async (timeout) => {
+		const queue = new ExecutionQueue(timeout);
+		const order: number[] = [];
+
+		await Promise.all([queue.push(() => order.push(1)), queue.push(() => order.push(2))]);
+
+		expect(order).toEqual([1, 2]);
+		expect(queue.isEmpty()).toBe(true);
+	});
 });

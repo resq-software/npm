@@ -100,7 +100,8 @@ export interface AsyncMemoizeConfig<T, D> {
 	/**
 	 * How cache keys are derived. A {@link KeyResolver} is called with the
 	 * arguments; a `keyof T` names an instance method resolved and bound to `this`
-	 * at call time. When omitted, the key is `JSON.stringify` of the arguments.
+	 * at call time. When omitted, the key is a type-aware `JSON.stringify` of the
+	 * arguments (`null`, `undefined`, `NaN`, `±Infinity` and bigints stay distinct).
 	 */
 	keyResolver?: KeyResolver | keyof T;
 	/**

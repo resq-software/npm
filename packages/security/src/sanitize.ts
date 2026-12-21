@@ -77,9 +77,20 @@ export const UserInputOptionsSchema = S.Struct({
 export type UserInputOptions = typeof UserInputOptionsSchema.Type;
 
 /**
- * Schema for a safe URL — validates URL format and restricts to safe protocols.
- * @compliance NIST 800-53 SI-10 (Information Input Validation)
+ * The string a WHATWG URL parser actually reads: leading and trailing C0 controls and
+ * spaces are trimmed, then every TAB, LF and CR is removed wherever it sits.
+ *
+ * `/<TAB>/evil.example` is therefore `//evil.example` to a browser while looking like
+ * a harmless root-relative path to a check on the raw text.
+ *
+ * @internal
  */
+const asParserSees = (url: string): string =>
+	url
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: matching C0 controls is the purpose
+		.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+		.replace(/[\t\n\r]/g, "");
+
 /**
  * Whether a reference opens a URL *authority* component — i.e. can name a different
  * host once resolved against a base.
@@ -95,14 +106,18 @@ export type UserInputOptions = typeof UserInputOptionsSchema.Type;
  *
  * @internal
  */
-const opensAuthority = (url: string): boolean => /^[/\\]{2}/.test(url.trim());
+const opensAuthority = (url: string): boolean => /^[/\\]{2}/.test(asParserSees(url));
 
+/**
+ * Schema for a safe URL — validates URL format and restricts to safe protocols.
+ * @compliance NIST 800-53 SI-10 (Information Input Validation)
+ */
 export const SafeUrlSchema = S.String.check(
 	S.makeFilter(
 		(url: string) => {
 			if (!url || url.trim() === "") return false;
 			if (opensAuthority(url)) return false;
-			if (url.startsWith("/")) return true;
+			if (asParserSees(url).startsWith("/")) return true;
 			try {
 				const parsed = new URL(url);
 				const safeProtocols = ["http:", "https:", "mailto:"];
@@ -284,7 +299,7 @@ export const sanitizeUrlEffect = (
 				// Before the root-relative fast path: an authority-opening reference can
 				// name a different host and bypasses `allowedProtocols` entirely.
 				if (opensAuthority(trimmed)) return false;
-				if (trimmed.startsWith("/")) return true;
+				if (asParserSees(trimmed).startsWith("/")) return true;
 				try {
 					const parsed = new URL(trimmed);
 					if (!allowedProtocols.includes(parsed.protocol)) return false;
@@ -443,6 +458,37 @@ export const sanitizeHtml = (html: string, options?: Config): string => {
 };
 
 /**
+ * Remove every HTML tag, then every angle bracket that is left, in one linear pass.
+ *
+ * A lone `<` is the opening of a tag for whatever `>` a template appends later, so
+ * it goes too. `indexOf` is not repeated once a scan has proved no `>` remains,
+ * which keeps a long run of `<` linear.
+ *
+ * @internal
+ */
+const stripAngleBrackets = (text: string): string => {
+	const kept: string[] = [];
+	let hasClose = true;
+	let index = 0;
+	while (index < text.length) {
+		const char = text[index];
+		if (char === "<") {
+			const close = hasClose ? text.indexOf(">", index + 1) : -1;
+			if (close === -1) {
+				hasClose = false;
+				index += 1;
+			} else {
+				index = close + 1;
+			}
+		} else {
+			if (char !== ">") kept.push(char as string);
+			index += 1;
+		}
+	}
+	return kept.join("");
+};
+
+/**
  * Validates user input using Effect Schema and returns an Exit.
  *
  * Strips HTML (unless `allowHtml`), collapses whitespace, and repeatedly
@@ -479,11 +525,7 @@ export const validateUserInputEffect = (
 	}
 
 	if (!allowHtml) {
-		let prev: string;
-		do {
-			prev = result;
-			result = result.replaceAll(/<[^>]*>/g, "");
-		} while (result !== prev);
+		result = stripAngleBrackets(result);
 	} else {
 		result = sanitizeHtml(result);
 	}
@@ -502,7 +544,7 @@ export const validateUserInputEffect = (
 			.replaceAll(/javascript:/gi, "")
 			.replaceAll(/data:/gi, "")
 			.replaceAll(/vbscript:/gi, "")
-			.replaceAll(/on\w+=/gi, "");
+			.replaceAll(/on\w+\s*=/gi, "");
 	} while (result !== prevScheme);
 
 	return Exit.succeed(result.slice(0, maxLength));
@@ -736,7 +778,8 @@ const PII_PATTERNS = {
 	// hyphen, leaving `--p1ai` unredacted. (Also drops the stray `|` from the
 	// former `[A-Z|a-z]` class.)
 	email: {
-		pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?:xn--[A-Za-z0-9-]+|[A-Za-z]{2,})\b/g,
+		pattern:
+			/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?:xn--[A-Za-z0-9-]+|[A-Za-z]{2,})\b/g,
 		marker: "[EMAIL]",
 	},
 	phone: { pattern: /\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, marker: "[PHONE]" },
