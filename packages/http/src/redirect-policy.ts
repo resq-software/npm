@@ -95,9 +95,29 @@ export const makePrepare = (
 			if (refusal !== undefined) return refusal;
 		}
 		const scoped = headersForOrigin(originEntries, url.origin);
-		return scoped === undefined ? request : HttpClientRequest.setHeaders(request, scoped);
+		return scoped === undefined
+			? request
+			: withMultipartBoundary(HttpClientRequest.setHeaders(request, scoped));
 	};
 };
+
+/**
+ * `request` without a `Content-Type` header when its body is FormData. Only the
+ * runtime knows the multipart boundary, and it writes
+ * `multipart/form-data; boundary=…` only when no content type is set; a caller's
+ * bare `multipart/form-data` would leave the server unable to parse the body.
+ *
+ * Applied wherever headers are set after the body: the caller's `headers`, and
+ * `originHeaders` on every request and redirect hop.
+ *
+ * @internal
+ */
+export const withMultipartBoundary = (
+	request: HttpClientRequest.HttpClientRequest,
+): HttpClientRequest.HttpClientRequest =>
+	request.body._tag === "FormData"
+		? HttpClientRequest.removeHeader(request, "content-type")
+		: request;
 
 /** Why `url` must not be requested, worded for a first request or a redirect hop. */
 const refuseTarget = (
