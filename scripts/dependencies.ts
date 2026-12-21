@@ -183,8 +183,9 @@ function collect(tree: Node): Map<string, DependencyRecord> {
 	/* Guards against re-expanding a node in a state already covered. */
 	const expanded = new Set<string>();
 
-	while (queue.length > 0) {
-		const current = queue.shift();
+	/* Read through a head index: draining with queue.shift() re-indexes the array every step. */
+	for (let head = 0; head < queue.length; head++) {
+		const current = queue[head];
 		if (!current) {
 			break;
 		}

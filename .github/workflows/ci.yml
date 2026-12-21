@@ -27,6 +27,9 @@ jobs:
       # keep the examples compiling. Tracked separately so example-only changes are
       # still checked.
       examples: ${{ steps.detect.outputs.examples }}
+      # Same gap for the repo-local lint rules: a PR that edits only biome-plugins/
+      # or their self-test changes no package, yet it changes how every file lints.
+      lint_rules: ${{ steps.detect.outputs.lint_rules }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,6 +136,15 @@ jobs:
             echo "examples=false" >> "$GITHUB_OUTPUT"
           fi
 
+          # No pipe into grep -q: under pipefail an early-exiting grep can SIGPIPE git
+          # diff and turn a real change into "false".
+          LINT_RULE_CHANGES=$(git diff --name-only "$BASE" HEAD -- 'biome-plugins/' 'scripts/check-biome-plugins.mjs')
+          if [ "$LINT_RULE_CHANGES" != "" ]; then
+            echo "lint_rules=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lint_rules=false" >> "$GITHUB_OUTPUT"
+          fi
+
           if echo "$PACKAGES" | node -e "process.exit(JSON.parse(require('fs').readFileSync(0,'utf8')).includes('ui') ? 0 : 1)"; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
@@ -146,7 +158,7 @@ jobs:
   lint:
     name: Lint
     needs: detect
-    if: needs.detect.outputs.any == 'true'
+    if: needs.detect.outputs.any == 'true' || needs.detect.outputs.lint_rules == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,6 +171,11 @@ jobs:
       # Lint is the right place for that to surface; a pre-push hook is not.
       - name: Biome
         run: bunx biome ci .
+      # The repo-local GritQL rules in biome-plugins/ report "nothing found" the same
+      # way whether the code is clean or the rule stopped matching; this proves they
+      # still match, and that biome.json registers each one.
+      - name: Biome plugin self-test
+        run: node scripts/check-biome-plugins.mjs
       - name: "No workspace: protocol in published deps"
         run: node scripts/check-no-workspace-protocol.mjs
 

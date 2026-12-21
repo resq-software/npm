@@ -100,6 +100,7 @@ export function getHashForBuffer(buffer: ArrayBuffer): string {
  * @returns The transformed string, same length as `str`.
  */
 export function lns(str: string): string {
+	// biome-ignore lint/plugin/no-char-splits: lns is defined over UTF-16 code units; switching to code points would change its output for existing callers.
 	const result = str.split("");
 	result.push(...result.splice(0, Math.round(result.length / 5)));
 	result.push(...result.splice(0, Math.round(result.length / 4)));

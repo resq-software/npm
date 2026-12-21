@@ -70,6 +70,13 @@
 			}
 		}
 	},
+	"plugins": [
+		"./biome-plugins/no-alias-imports.grit",
+		"./biome-plugins/no-char-splits.grit",
+		"./biome-plugins/no-json-clones.grit",
+		"./biome-plugins/no-queue-shifts.grit",
+		"./biome-plugins/no-sort-for-extremes.grit"
+	],
 	"vcs": {
 		"clientKind": "git",
 		"enabled": true,

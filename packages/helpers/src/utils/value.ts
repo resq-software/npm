@@ -51,6 +51,7 @@ function getStructuredClone(): [<T>(i: T) => T, boolean] {
 		return [window.structuredClone as <T>(i: T) => T, true];
 	}
 
+	// biome-ignore lint/plugin/no-json-clones: documented fallback for runtimes without structuredClone; deepClone's JSDoc lists what it loses.
 	return [<T>(i: T): T => (i ? (JSON.parse(JSON.stringify(i)) as T) : i), false];
 }
 

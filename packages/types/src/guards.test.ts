@@ -1229,6 +1229,7 @@ describe("isJsonValue", () => {
 	test("accepts a deeply nested round-trippable value", () => {
 		const value = { a: [1, "b", null, { c: [true, {}] }], d: {} };
 		expect(isJsonValue(value)).toBe(true);
+		// biome-ignore lint/plugin/no-json-clones: the JSON round trip is the behavior under test.
 		expect(isJsonValue(JSON.parse(JSON.stringify(value)))).toBe(true);
 	});
 
