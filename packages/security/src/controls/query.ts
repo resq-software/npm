@@ -186,7 +186,8 @@ export function analyzeQueryComplexity(
 		const char = query[i] as string;
 
 		if (inComment) {
-			if (char === "\n") inComment = false;
+			// GraphQL ends a comment at LF or CR; a bare CR is a line terminator too.
+			if (char === "\n" || char === "\r") inComment = false;
 			continue;
 		}
 		if (inBlockString) {
@@ -343,14 +344,22 @@ function topLevelText(document: string): { text: string; hasSelection: boolean }
 		const char = document[index];
 
 		if (char === "#") {
-			while (index < document.length && document[index] !== "\n") index++;
+			// A comment ends at LF or CR, as in analyzeQueryComplexity.
+			while (index < document.length && document[index] !== "\n" && document[index] !== "\r") {
+				index++;
+			}
+			if (depth === 0) text += " ";
 			continue;
 		}
 
 		if (document.startsWith('"""', index)) {
 			index += 3;
-			while (index < document.length && !document.startsWith('"""', index)) index++;
+			while (index < document.length && !document.startsWith('"""', index)) {
+				// Inside a block string only `\"""` is an escape, as in analyzeQueryComplexity.
+				index += document.startsWith('\\"""', index) ? 4 : 1;
+			}
 			index += 3;
+			if (depth === 0) text += " ";
 			continue;
 		}
 
@@ -360,11 +369,18 @@ function topLevelText(document: string): { text: string; hasSelection: boolean }
 				index += document[index] === "\\" ? 2 : 1;
 			}
 			index++;
+			if (depth === 0) text += " ";
 			continue;
 		}
 
+		// Braces, strings and comments are dropped from the text but leave a separator, so
+		// `query A{a}query B{b}` does not collapse to `query Aquery B` and lose a keyword
+		// boundary.
 		if (char === "{") {
-			if (depth === 0) hasSelection = true;
+			if (depth === 0) {
+				hasSelection = true;
+				text += " ";
+			}
 			depth++;
 			index++;
 			continue;
@@ -372,6 +388,7 @@ function topLevelText(document: string): { text: string; hasSelection: boolean }
 
 		if (char === "}") {
 			depth = Math.max(0, depth - 1);
+			if (depth === 0) text += " ";
 			index++;
 			continue;
 		}
