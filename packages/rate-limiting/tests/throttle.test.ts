@@ -324,6 +324,30 @@ describe("branded limiter constructors", () => {
 });
 
 describe("SlidingWindowCounter", () => {
+	describe("cleanup timer lifecycle", () => {
+		it("does not keep the event loop alive (timer is unref'd)", () => {
+			const handle = { unref: vi.fn(), ref: vi.fn() };
+			const spy = vi.spyOn(globalThis, "setInterval").mockReturnValue(handle as never);
+			try {
+				new SlidingWindowCounter(toPositiveMillis(1000), toPositiveInt(5));
+				expect(handle.unref).toHaveBeenCalledTimes(1);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		it("dispose() clears the cleanup timer and is idempotent", () => {
+			const counter = new SlidingWindowCounter(toPositiveMillis(1000), toPositiveInt(5));
+			counter.check("k");
+			expect(vi.getTimerCount()).toBe(1);
+			counter.dispose();
+			expect(vi.getTimerCount()).toBe(0);
+			expect(() => counter.dispose()).not.toThrow();
+			// Still usable after dispose; only the periodic sweep stops.
+			expect(counter.check("k").allowed).toBe(true);
+		});
+	});
+
 	beforeEach(() => {
 		vi.useFakeTimers();
 	});

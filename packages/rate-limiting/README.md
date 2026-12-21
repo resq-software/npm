@@ -230,6 +230,7 @@ const counter = new SlidingWindowCounter(toPositiveMillis(windowMs), toPositiveI
 | `check(key)` | `RateLimitDecision` | Check and increment counter (`{ allowed, remaining, limit, resetAt }`) |
 | `reset(key)` | `void` | Reset counter for a key |
 | `getStats()` | `KeyedStats` | `{ activeKeys, keys }` |
+| `dispose()` | `void` | Stop the periodic cleanup timer (idempotent; `check` still works). The timer is `unref()`'d, so it never keeps the process alive, but call `dispose()` when discarding an instance to release it |
 
 ```ts
 const counter = new SlidingWindowCounter(toPositiveMillis(60000), toPositiveInt(100)); // 100 per minute

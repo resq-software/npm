@@ -1012,6 +1012,9 @@ export class LeakyBucketLimiter implements RateLimiter {
 
 //#region Sliding Window Counter
 
+/** Largest delay `setInterval` honours (2^31 - 1 ms); larger values fire immediately. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 /**
  * Sliding-window counter for per-key rate limiting.
  *
@@ -1025,10 +1028,11 @@ export class LeakyBucketLimiter implements RateLimiter {
  * within one true `windowMs`; use a strict sliding log if that is unacceptable.
  *
  * Calls a periodic `cleanup` every `windowMs` ms to drop stale
- * entries — note that this means **the limiter holds a Node timer
- * for its entire lifetime**. Long-lived processes are fine; for
- * short-lived workers, manage instances explicitly or you'll keep
- * the event loop alive.
+ * entries. The timer is `unref()`'d, so it never keeps the process alive on
+ * its own, but it (and the counters map) stays reachable until you call
+ * {@link SlidingWindowCounter.dispose}. Call `dispose()` when discarding a
+ * limiter (tests, short-lived workers, per-request instances) to release the
+ * timer; `check()` keeps working afterwards, only the periodic sweep stops.
  *
  * @example
  * ```ts
@@ -1041,6 +1045,7 @@ export class SlidingWindowCounter implements KeyedRateLimiter {
 	private counters = new Map<string, { current: number; previous: number; windowStart: number }>();
 	private readonly windowMs: PositiveMillis;
 	private readonly maxRequests: PositiveInt;
+	private cleanupTimer: ReturnType<typeof setInterval> | undefined;
 
 	/**
 	 * @param windowMs - Sliding-window length in milliseconds. Construct with
@@ -1053,8 +1058,24 @@ export class SlidingWindowCounter implements KeyedRateLimiter {
 		this.windowMs = windowMs;
 		this.maxRequests = maxRequests;
 
-		// Cleanup old entries periodically
-		setInterval(() => this.cleanup(), windowMs);
+		// Cleanup old entries periodically. Unref'd so an idle limiter never keeps
+		// the event loop alive; delays above the 32-bit timer limit would fire
+		// immediately, so clamp.
+		const timer = setInterval(() => this.cleanup(), Math.min(windowMs, MAX_TIMER_DELAY_MS));
+		(timer as { unref?: () => void }).unref?.();
+		this.cleanupTimer = timer;
+	}
+
+	/**
+	 * Stop the periodic cleanup sweep and release its timer. Idempotent. The
+	 * limiter remains usable afterwards; stale keys are simply no longer swept
+	 * automatically.
+	 */
+	public dispose(): void {
+		if (this.cleanupTimer !== undefined) {
+			clearInterval(this.cleanupTimer);
+			this.cleanupTimer = undefined;
+		}
 	}
 
 	/**
