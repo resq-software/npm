@@ -21,7 +21,7 @@
 
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Cause, Duration, Effect, Exit, Fiber, Layer, Tracer } from "effect";
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Tracer } from "effect";
 import {
 	FetchHttpClient,
 	HttpClient,
@@ -200,14 +200,19 @@ describe("3.2.x – the package span never ends with a response body", () => {
 
 	it("records an interrupted call as an interruption", async () => {
 		const { ended, layer: tracer } = exitTracer();
-		const { layer } = recordingClient(() => Effect.never);
+		// The client signals once the request is in flight, so the interrupt
+		// lands inside the call without waiting on the wall clock.
+		const inFlight = Deferred.makeUnsafe<void>();
+		const { layer } = recordingClient(() =>
+			Deferred.succeed(inFlight, undefined).pipe(Effect.andThen(Effect.never)),
+		);
 
 		await Effect.runPromise(
 			Effect.gen(function* () {
 				const fiber = yield* Effect.forkChild(
 					get("https://api.test/x", { timeout: Number.POSITIVE_INFINITY }),
 				);
-				yield* Effect.sleep(Duration.millis(20));
+				yield* Deferred.await(inFlight);
 				yield* Fiber.interrupt(fiber);
 			}).pipe(Effect.provide(layer), Effect.provide(tracer)),
 		);
