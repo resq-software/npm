@@ -26,7 +26,7 @@ Each package has its own `AGENTS.md` (and synced `CLAUDE.md`) with package-speci
 | `@resq-systems/http` | Effect-based HTTP client with retry, timeout, schema validation | @resq-systems/types; effect, @effect/platform-bun (peers) |
 | `@resq-systems/logger` | Structured logging with levels and decorators (Node + Bun) | **zero deps** |
 | `@resq-systems/decorators` | TypeScript method/class decorators (memoize, throttle, bind, etc.) | **zero deps** |
-| `@resq-systems/security` | Encryption, input validation, PII sanitization | @resq-systems/types, dompurify; effect, jsdom (peers) |
+| `@resq-systems/security` | Encryption, context-aware threat detection, UTS #39 identifier security, CWE-22 path containment, PII sanitization | @resq-systems/types, dompurify; effect, jsdom (peers) |
 | `@resq-systems/rate-limiting` | Token bucket, leaky bucket, sliding window, throttle/debounce | @resq-systems/dsa, @resq-systems/types; effect, @upstash/* (peers) |
 | `@resq-systems/constants` | Design tokens (oklch + email-safe hex), brand identity, cross-app values | **zero deps** |
 | `@resq-systems/email-templates` | Type-safe transactional emails (Effect Schema + React Email + optional Resend) | @resq-systems/constants, @react-email/*; effect, react, resend (peers) |
@@ -66,6 +66,7 @@ Bump types: `patch` (bug fix), `minor` (new feature), `major` (breaking change).
 
 - [Contributing Guide](.github/CONTRIBUTING.md)
 - [Development Guide](.github/DEVELOPMENT.md)
+- [Releasing](.github/RELEASING.md) — npm trusted publishing setup, the token fallback, recovering a failed publish
 - [Code Style](CODE_STYLE.md) — JSDoc, comments, `#region`, file headers
 - [Style Guide](design/STYLE_GUIDE.md) — visual design system
 - [Vehicle Telemetry Instruments](design/VEHICLE_TELEMETRY_INSTRUMENTS.md) — air/ground/sea instrument inventory, data-shape contracts, package placement

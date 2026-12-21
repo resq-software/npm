@@ -16,6 +16,24 @@
   limitations under the License.
 -->
 
+## 3.2.0
+
+### Minor Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add per-provider buffering of analytics calls made while a provider starts, start GA4 independently of the posthog-js import, and observe rejections from non-native promises returned by Logger transports
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Logger dispatch skipping a sibling transport when one unsubscribes itself in write(), and Analytics.reset() leaving a stale PostHog client and GA4 init from a boot still in flight
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix provider start-up so a deny and re-grant during boot starts every provider once, GA4 start-up failures reject init, and buffered replays are isolated, snapshotted and cancelled by reset or consent withdrawal
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix a re-grant during boot so GA4 restarts and flushes its buffered events without waiting for a pending PostHog import, and the reverse
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix GA4 parameter flattening silently dropping a **proto** parameter
+- Updated dependencies [[`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6)]:
+  - @resq-systems/types@0.2.1
+
 ## 3.1.0
 
 ### Minor Changes
@@ -38,7 +56,6 @@
 
 - Updated dependencies [[`b43014e`](https://github.com/resq-software/npm/commit/b43014e16296172959680150ad1a31d6cf346b04)]:
   - @resq-systems/types@0.2.0
-
 
 ## 2.0.1
 

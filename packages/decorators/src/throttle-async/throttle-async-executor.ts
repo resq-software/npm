@@ -31,8 +31,9 @@ import type { AsyncMethod } from "../types.js";
  *
  * Queued calls dispatch in FIFO order; each slot is released once its call settles
  * (resolve or reject), which drives the next dispatch. `parallelCalls` must be
- * `>= 1` — the constructor does not validate it, and a value below `1` leaves
- * `tryCall` unable to ever dispatch, so every queued call hangs.
+ * a positive integer (or `Infinity` for no limit); the constructor throws a
+ * `RangeError` otherwise, since a value below `1` (or `NaN`) could never dispatch
+ * and every queued call would hang.
  *
  * @template D - The resolved type of the async method.
  * @example
@@ -65,12 +66,23 @@ export class ThrottleAsyncExecutor<D> {
 	 * Create a new executor.
 	 *
 	 * @param fun - The async method to throttle.
-	 * @param parallelCalls - Maximum number of concurrent calls allowed.
+	 * @param parallelCalls - Maximum number of concurrent calls allowed: a positive
+	 * integer, or `Infinity` for no limit.
+	 * @throws {RangeError} When `parallelCalls` is `NaN`, below `1`, or fractional.
 	 */
 	constructor(
 		private readonly fun: AsyncMethod<D>,
 		private readonly parallelCalls: number,
-	) {}
+	) {
+		const isValid =
+			parallelCalls === Number.POSITIVE_INFINITY ||
+			(Number.isSafeInteger(parallelCalls) && parallelCalls >= 1);
+		if (!isValid) {
+			throw new RangeError(
+				`parallelCalls must be a positive integer, received ${String(parallelCalls)}`,
+			);
+		}
+	}
 
 	/**
 	 * Queue a method call, executing it immediately if a slot is free or deferring
@@ -78,7 +90,8 @@ export class ThrottleAsyncExecutor<D> {
 	 *
 	 * Appends to the internal queue and may synchronously start the call; queued
 	 * calls preserve FIFO order. The returned promise mirrors the method outcome —
-	 * a thrown/rejected method rejects it with the same reason.
+	 * a thrown/rejected method (including a synchronous throw before any
+	 * promise exists) rejects it with the same reason, and its slot is always released.
 	 *
 	 * @param context - The `this` context for the method call.
 	 * @param args - The arguments to pass to the method.
@@ -116,10 +129,14 @@ export class ThrottleAsyncExecutor<D> {
 			if (callArgs) {
 				const { context, args, resolve, reject } = callArgs;
 				this.onGoingCallsCount += 1;
-				this.fun
-					.apply(context, args)
-					.then(resolve)
-					.catch(reject)
+				// Run the method inside a promise executor so a synchronous throw (a
+				// plain function typed as async, or argument validation before the first
+				// await) becomes a rejection of the caller's promise instead of escaping
+				// `exec`/`tryCall` after the slot was already claimed.
+				new Promise<D>((settle) => {
+					settle(this.fun.apply(context, args));
+				})
+					.then(resolve, reject)
 					.finally(() => {
 						this.onGoingCallsCount -= 1;
 						this.tryCall();

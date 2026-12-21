@@ -27,6 +27,10 @@ jobs:
       # keep the examples compiling. Tracked separately so example-only changes are
       # still checked.
       examples: ${{ steps.detect.outputs.examples }}
+      # Same gap for the repo-local lint rules: a PR that edits only biome-plugins/
+      # or their self-test changes no package, yet it changes how every file lints.
+      lint_rules: ${{ steps.detect.outputs.lint_rules }}
+      release_scripts: ${{ steps.detect.outputs.release_scripts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,6 +137,25 @@ jobs:
             echo "examples=false" >> "$GITHUB_OUTPUT"
           fi
 
+          # No pipe into grep -q: under pipefail an early-exiting grep can SIGPIPE git
+          # diff and turn a real change into "false".
+          LINT_RULE_CHANGES=$(git diff --name-only "$BASE" HEAD -- 'biome-plugins/' 'scripts/check-biome-plugins.mjs')
+          if [ "$LINT_RULE_CHANGES" != "" ]; then
+            echo "lint_rules=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lint_rules=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # The release tooling's node:test suites, which no package job runs. Like
+          # `examples`, independent of $PACKAGES: a release-script-only PR changes no
+          # package, so a job gated only on `any` would skip them.
+          RELEASE_SCRIPT_CHANGES=$(git diff --name-only "$BASE" HEAD -- 'scripts/release/')
+          if [ "$RELEASE_SCRIPT_CHANGES" != "" ]; then
+            echo "release_scripts=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_scripts=false" >> "$GITHUB_OUTPUT"
+          fi
+
           if echo "$PACKAGES" | node -e "process.exit(JSON.parse(require('fs').readFileSync(0,'utf8')).includes('ui') ? 0 : 1)"; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
@@ -146,7 +169,7 @@ jobs:
   lint:
     name: Lint
     needs: detect
-    if: needs.detect.outputs.any == 'true'
+    if: needs.detect.outputs.any == 'true' || needs.detect.outputs.lint_rules == 'true' || needs.detect.outputs.release_scripts == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,8 +182,24 @@ jobs:
       # Lint is the right place for that to surface; a pre-push hook is not.
       - name: Biome
         run: bunx biome ci .
+      # The repo-local GritQL rules in biome-plugins/ report "nothing found" the same
+      # way whether the code is clean or the rule stopped matching; this proves they
+      # still match, and that biome.json registers each one.
+      - name: Biome plugin self-test
+        run: node scripts/check-biome-plugins.mjs
       - name: "No workspace: protocol in published deps"
         run: node scripts/check-no-workspace-protocol.mjs
+      # The local copyright hook prepends a licence comment to CHANGELOG.md files.
+      # Committed by mistake, that pushes "# Changelog" off the first line, where
+      # `changeset version` inserts release notes. Until now only `bun run lint`
+      # ran this guard, so one such file reached master.
+      - name: Changelog structure
+        run: node scripts/check-changelog-comments.mjs
+      # Nothing else runs these. Two of the release scripts run only inside the
+      # Release workflow on master, where a bug surfaces as a failed publish, and the
+      # trusted-publisher script runs only on a maintainer's machine.
+      - name: Release script tests
+        run: node --test 'scripts/release/*.test.mjs'
 
   # ── Build all changed packages ────────────────────────────────────────
 

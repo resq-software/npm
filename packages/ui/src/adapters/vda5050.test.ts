@@ -146,6 +146,13 @@ describe("stateToErrorSummary", () => {
 		});
 	});
 
+	it("ignores null error entries from malformed wire frames", () => {
+		const state = { errors: [null, { errorLevel: "FATAL" }] } as unknown as Parameters<
+			typeof stateToErrorSummary
+		>[0];
+		expect(stateToErrorSummary(state)).toEqual({ fatal: 1, warnings: 0 });
+	});
+
 	it("reports zero for a clean state", () => {
 		expect(stateToErrorSummary({})).toEqual({ fatal: 0, warnings: 0 });
 		expect(stateToErrorSummary({ errors: [] })).toEqual({ fatal: 0, warnings: 0 });

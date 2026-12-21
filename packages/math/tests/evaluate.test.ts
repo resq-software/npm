@@ -16,6 +16,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+// biome-ignore lint/plugin/no-alias-imports: this file defines its own evaluate() that compiles first, so the raw export needs another name.
 import { evaluate as evaluateCompiled } from "../src/evaluate.js";
 import { compile } from "../src/compile.js";
 

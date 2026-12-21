@@ -98,7 +98,10 @@ function clamp(value: number, min: number, max: number): number {
 
 /** Wrap a roll angle into the (−180, 180] range so 190° reads as −170°. */
 function normalizeRoll(value: number): number {
-	return ((((value + HALF_TURN) % FULL_TURN) + FULL_TURN) % FULL_TURN) - HALF_TURN;
+	const wrapped = ((((value + HALF_TURN) % FULL_TURN) + FULL_TURN) % FULL_TURN) - HALF_TURN;
+	// The modulo lands the half-open interval on [-180, 180); fold the inverted
+	// point back so +180 stays +180 and the spoken bank direction cannot flip.
+	return wrapped === -HALF_TURN ? HALF_TURN : wrapped;
 }
 
 /** Build a screen-reader sentence describing the current attitude. */

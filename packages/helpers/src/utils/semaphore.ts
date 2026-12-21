@@ -30,7 +30,15 @@
  * @module @resq-systems/helpers/utils/semaphore
  */
 
+import { Fifo } from "./_fifo.js";
 import { ManualPromise } from "./manual-promise.js";
+
+/** Reject limits that cannot be honoured: `NaN`, fractions and `-Infinity`. */
+function assertValidMax(max: number): void {
+	if (!Number.isInteger(max) && max !== Number.POSITIVE_INFINITY) {
+		throw new RangeError(`Semaphore max must be an integer or Infinity, received ${max}`);
+	}
+}
 
 /**
  * An async counting semaphore that caps how many holders may proceed
@@ -58,21 +66,30 @@ import { ManualPromise } from "./manual-promise.js";
 export class Semaphore {
 	#max: number;
 	#acquired = 0;
-	#queue: ManualPromise[] = [];
+	#queue = new Fifo<ManualPromise>();
 
 	/**
-	 * @param max - Maximum number of holders allowed at once. Values `<= 0` block
-	 *   every acquirer until {@link Semaphore.setMax | setMax} raises the limit.
+	 * @param max - Maximum number of holders allowed at once: an integer or
+	 *   `Infinity` (unbounded). Integers `<= 0` block every acquirer until
+	 *   {@link Semaphore.setMax | setMax} raises the limit.
+	 * @throws {RangeError} If `max` is `NaN`, fractional or `-Infinity` — such a
+	 *   limit would either block forever (`NaN`) or admit a surprising number of
+	 *   holders (`1.5` admits two).
 	 */
 	constructor(max: number) {
+		assertValidMax(max);
 		this.#max = max;
 	}
 
 	/**
 	 * Change the maximum concurrency. Raising it flushes any waiters that now
 	 * fit; lowering it only takes effect as in-flight holders release.
+	 *
+	 * @throws {RangeError} If `max` is `NaN`, fractional or `-Infinity`; the
+	 *   previous limit is kept.
 	 */
 	public setMax(max: number): void {
+		assertValidMax(max);
 		this.#max = max;
 		this.#flush();
 	}
@@ -92,6 +109,10 @@ export class Semaphore {
 	 * ignored rather than driving the counter negative, which would silently
 	 * admit more than `max` concurrent holders. Ignoring (instead of throwing)
 	 * keeps `release()` safe to call from a `finally` block.
+	 *
+	 * The semaphore cannot tell holders apart, so a *double* release by a holder
+	 * that did acquire frees a slot that belongs to another holder. Call it
+	 * exactly once per successful `acquire()`.
 	 */
 	public release(): void {
 		if (this.#acquired <= 0) {
@@ -102,9 +123,9 @@ export class Semaphore {
 	}
 
 	#flush(): void {
-		while (this.#acquired < this.#max && this.#queue.length) {
+		while (this.#acquired < this.#max && this.#queue.size > 0) {
 			++this.#acquired;
-			this.#queue.shift()?.resolve();
+			this.#queue.take()?.resolve();
 		}
 	}
 }

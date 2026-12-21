@@ -117,7 +117,7 @@ const { subject, html, text } = await renderEmail({
 // pass subject/html/text to SES, Postmark, Nodemailer, etc.
 ```
 
-The payload is validated at the boundary — an unknown `name`, a missing required `data` field, or a malformed recipient `to` (including one carrying a CR/LF header-injection payload) throws `EmailValidationError`. The decoded `to` is a branded `EmailAddress`, so a validated recipient can't be confused with a raw string downstream.
+The payload is validated at the boundary — an unknown `name`, a missing required `data` field, or a malformed recipient `to` (including one carrying a CR/LF header-injection payload) throws `EmailValidationError`. The decoded `to` is a branded `EmailAddress`, so a validated recipient can't be confused with a raw string downstream. The rendered `subject` is also sanitised: CR/LF (and U+2028/U+2029) collapse to a space and other control characters are stripped, so subjects built from untrusted free text cannot inject headers when forwarded to a raw SMTP, SES or Nodemailer path.
 
 ## Marketing opt-out controls
 

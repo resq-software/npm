@@ -16,6 +16,36 @@
   limitations under the License.
 -->
 
+## 3.0.4
+
+### Patch Changes
+
+- [#414](https://github.com/resq-software/npm/pull/414) [`1403596`](https://github.com/resq-software/npm/commit/140359669f1d9fbfc776c65ab307919281a85c3a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix lns splitting surrogate pairs and emitting malformed UTF-16 for astral characters
+
+## 3.0.3
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Require dompurify 3.5 or later so consumers pick up the fix for the SAFE_FOR_TEMPLATES nested-form bypass
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix GraphQL block-string and spaced-alias miscounting, missing IPv6 special-purpose ranges, UTF-8 sniffing at the 256-byte boundary, payload counting past the counter cap and unparseable scheme-prefixed redirect targets
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix URL, filename, name and user-input sanitizers that accepted tab-split authorities, whitespace-exposed dots, line terminators and unterminated tags, and make them linear-time
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix sanitizeFilename returning a name that ends in a dot or space after truncation
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix scanForThreats dropping the correlation event for empty or non-string input
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix GraphQL request analysis undercounting operations and depth for adjacent operations, CR-terminated comments and escaped block-string quotes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Refuse IPv6 outside global unicast and numeric opaque hosts in outbound URL checks, parse dotted IPv4 tails after '::', and reject an empty query, fragment or subdomain label in origin matching
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix sanitizeForLogging dropping own **proto** keys and overflowing the stack on deep nesting, and make checkJsonPayloadLimits fail closed past 512 nesting levels
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Harden upload type sniffing against mp4, SVG and short-magic-number polyglots, and classify SVG with a DOCTYPE or a prefixed root as svg
+- Updated dependencies [[`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6)]:
+  - @resq-systems/types@0.2.1
+
 ## 3.0.2
 
 ### Patch Changes

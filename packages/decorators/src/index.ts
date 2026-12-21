@@ -62,7 +62,7 @@ export { memoize } from "./memoize/index.js";
 export type { Cache, KeyResolver, Memoizable, MemoizeConfig } from "./memoize/index.js";
 export { memoizeAsync, memoizeAsyncFn } from "./memoize-async/index.js";
 export type { AsyncCache, AsyncMemoizable, AsyncMemoizeConfig } from "./memoize-async/index.js";
-export { observe } from "./observer/index.js";
+export { observe, observed } from "./observer/index.js";
 export type { ObserverCallback } from "./observer/index.js";
 export { rateLimit, SimpleRateLimitCounter } from "./rate-limit/index.js";
 export type {

@@ -80,3 +80,19 @@ describe("closestApproach", () => {
 		).toBeNull();
 	});
 });
+
+describe("closestApproach extreme magnitudes", () => {
+	it("returns null when squaring finite components overflows", () => {
+		expect(closestApproach({ east: 1e160, north: 0 }, { east: 1e160, north: 0 })).toBeNull();
+	});
+
+	it("keeps opening true when the time to CPA underflows to negative zero", () => {
+		const result = closestApproach({ east: 1, north: 0 }, { east: 1e-200, north: 1e100 });
+		expect(result?.opening).toBe(true);
+		expect(result?.tcpa).toBe(0);
+	});
+
+	it("returns null when only the squared speed overflows and the dot product stays finite", () => {
+		expect(closestApproach({ east: 1, north: 0 }, { east: 1e200, north: 0 })).toBeNull();
+	});
+});

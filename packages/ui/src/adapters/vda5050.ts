@@ -215,6 +215,7 @@ export function stateToErrorSummary(state: Readonly<Vda5050State>): Vda5050Error
 	let fatal = 0;
 
 	for (const error of state.errors ?? []) {
+		if (error == null) continue;
 		if (error.errorLevel?.toUpperCase() === "FATAL") {
 			fatal += 1;
 		} else {

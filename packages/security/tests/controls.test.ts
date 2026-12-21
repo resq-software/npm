@@ -1185,11 +1185,16 @@ describe("checkJsonPayloadLimits", () => {
 	// Without a cap on the counter stack, a deeply nested payload grows one stack entry
 	// per level — reintroducing the unbounded allocation this function exists to avoid.
 	it("stays bounded on input nested 200000 deep", () => {
-		const started = performance.now();
-		const report = checkJsonPayloadLimits(nested(200_000));
-		expect(report.depth).toBe(200_000);
-		expect(report.exceeded).toContain("depth");
-		expect(performance.now() - started).toBeLessThan(1000);
+		// Fastest of three runs: contention only adds time, an unbounded stack costs far more.
+		let elapsed = Number.POSITIVE_INFINITY;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const started = performance.now();
+			const report = checkJsonPayloadLimits(nested(200_000));
+			elapsed = Math.min(elapsed, performance.now() - started);
+			expect(report.depth).toBe(200_000);
+			expect(report.exceeded).toContain("depth");
+		}
+		expect(elapsed).toBeLessThan(1000);
 	});
 
 	it("does not let braces inside a string inflate the depth", () => {

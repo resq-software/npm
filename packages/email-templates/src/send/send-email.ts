@@ -29,7 +29,7 @@ import type { EmailSender, SendResult } from "./sender.js";
 
 /** Delivery options for {@link sendEmail} — everything the render step can't supply. */
 export interface SendEmailOptions {
-	/** Verified sender address, e.g. "ResQ Systems <updates@send.resq.software>". */
+	/** Verified sender address: a bare address or "Name <address>", e.g. "ResQ Systems <updates@send.resq.software>". */
 	from: string;
 	/** Reply-To address(es); absent means the provider default applies. */
 	replyTo?: string | string[];

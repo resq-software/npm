@@ -31,6 +31,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # npm trusted publishing (OIDC) needs npm 11.5.1 or later, and the runner
+      # image's default Node ships npm 10.x. Node 24 bundles a new enough npm.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          # No registry-url: setup-node would write its own .npmrc and point
+          # NPM_CONFIG_USERCONFIG at it. The npm-publish-auth step owns auth.
+          package-manager-cache: false
+
       - uses: $/.github/actions/prepare
 
       - name: Resolve package from tag
@@ -40,13 +51,21 @@ jobs:
           INPUT_PACKAGE: ${{ github.event.inputs.package }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            PKG_DIR="packages/$INPUT_PACKAGE"
+            PKG_NAME="$INPUT_PACKAGE"
           else
             # @resq-systems/dsa@v1.0.0 → dsa
             PKG_NAME=$(echo "$REF_NAME" | sed -E 's/@resq-systems\/([^@]+)@v.*/\1/')
-            PKG_DIR="packages/$PKG_NAME"
           fi
+
+          # The name becomes a path and is spliced into the `node -e` calls
+          # below, so accept only a plain package directory name.
+          if ! [[ "$PKG_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "::error::Invalid package name: ${PKG_NAME}"
+            exit 1
+          fi
+          PKG_DIR="packages/$PKG_NAME"
 
           if [ ! -f "$PKG_DIR/package.json" ]; then
             echo "::error::Package not found at $PKG_DIR"
@@ -64,14 +83,33 @@ jobs:
         working-directory: ${{ steps.resolve.outputs.dir }}
         run: bun run build
 
+      # Same auth as release.yml: trusted publishing first, NPM_TOKEN as the
+      # fallback. A package's trusted publisher is release.yml, and npm's
+      # `npm trust` docs say a package can have only one, so this workflow
+      # normally publishes with NPM_TOKEN; the step says so in the log. See
+      # .github/RELEASING.md.
+      - name: Set up npm publishing
+        uses: $/.github/actions/npm-publish-auth
+        with:
+          npm-token: ${{ secrets.NPM_TOKEN }}
+
+      # npm, not `bun publish`: Bun cannot do the trusted-publishing (OIDC)
+      # exchange, and it refuses to publish a package whose publishConfig asks
+      # for provenance, which every package here does. npm ships a `workspace:`
+      # range literally, so the guard below fails the job first if one is
+      # present. This matches how `changeset publish` publishes in release.yml.
+      - name: Check published dependency ranges
+        run: node scripts/check-no-workspace-protocol.mjs
+
+      # The script skips a version that is already on npm, so a re-run after a
+      # later step failed still reaches the GitHub Packages and attestation
+      # steps. It also passes an explicit dist-tag: npm refuses a pre-release
+      # without one, and a pre-release must never become `latest` (which
+      # `bun publish` used to do). See scripts/release/publish-package.mjs.
       - name: Publish to npm
-        working-directory: ${{ steps.resolve.outputs.dir }}
-        run: |
-          echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" > ~/.npmrc
-          # `bun publish` rewrites Bun's `workspace:*` protocol to concrete versions
-          # at pack time. `bunx npm publish` does NOT, and previously shipped packages
-          # with unresolvable `workspace:*` deps (breaking downstream installs).
-          bun publish --access public
+        env:
+          PKG_DIR: ${{ steps.resolve.outputs.dir }}
+        run: node scripts/release/publish-package.mjs "$PKG_DIR"
 
       - name: Publish to GitHub Packages
         uses: $/.github/actions/publish-github-packages

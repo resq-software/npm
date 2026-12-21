@@ -26,6 +26,7 @@
  */
 
 import type { BinaryOp, BinderOp, Expr, LogicOp, RelOp, UnaryOp } from "./ast.js";
+import { assertNever } from "./_assert.js";
 import { ParseError, RecursionLimitError } from "./error.js";
 import { bool, mkSet, num } from "./value.js";
 
@@ -338,6 +339,52 @@ const FUNC_UNARY: ReadonlyMap<string, UnaryOp> = new Map([
 
 //#endregion
 
+//#region Tree depth
+
+/** Direct sub-expressions of a node, in evaluation order. */
+const childrenOf = (e: Expr): readonly Expr[] => {
+	switch (e.kind) {
+		case "lit":
+		case "var":
+			return [];
+		case "unary":
+			return [e.arg];
+		case "binary":
+		case "relation":
+		case "logic":
+			return [e.left, e.right];
+		case "binder":
+			return [e.domain, e.body];
+		case "cond":
+			return [e.test, e.then, e.else];
+		case "lambda":
+			return [e.body];
+		case "call":
+			return [e.func, e.arg];
+		case "member":
+			return [e.obj];
+		default:
+			return assertNever(e);
+	}
+};
+
+/**
+ * Reject trees deeper than `limit`. Left-associative chains (`1+1+...`) are
+ * folded iteratively by the parser, so the parse-time nesting counter never
+ * sees them; yet every later pass (print, compile, evaluate, check) recurses
+ * with the same limit. Enforcing it on the finished tree, with an explicit
+ * stack, keeps "parse accepted it" equivalent to "the pipeline can process it".
+ */
+const assertTreeDepth = (root: Expr, limit: number): void => {
+	const stack: { node: Expr; depth: number }[] = [{ node: root, depth: 0 }];
+	for (let top = stack.pop(); top !== undefined; top = stack.pop()) {
+		if (top.depth >= limit) throw new RecursionLimitError(limit);
+		for (const child of childrenOf(top.node)) stack.push({ node: child, depth: top.depth + 1 });
+	}
+};
+
+//#endregion
+
 //#region Parser
 
 /**
@@ -568,6 +615,7 @@ export function parse(input: string): Expr {
 		const t = peek();
 		throw new ParseError(`Unexpected token after expression: '${t.value}'`, t.pos, t.value);
 	}
+	assertTreeDepth(result, MAX_PARSE_DEPTH);
 	return result;
 }
 

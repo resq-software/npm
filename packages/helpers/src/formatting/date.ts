@@ -173,14 +173,16 @@ export function formatMonthYear(date: string | Date): string {
  * Reads the current clock (`new Date()`), so the result is **non-deterministic**
  * and depends on when it is called. Only past instants are described: a `date`
  * in the future yields a negative delta that falls through every branch and
- * returns `"Just now"`. Granularity tops out at days (no weeks/months/years).
+ * returns `"Just now"`. An unparseable date returns `"Invalid date"`, matching
+ * {@link formatDate}. Granularity tops out at days (no weeks/months/years).
  *
  * @param date - The date to compare against now (ISO string or `Date`).
  * @returns The relative time string — one of `"Just now"`, `"N minute(s) ago"`,
- *   `"N hour(s) ago"`, or `"N day(s) ago"`.
+ *   `"N hour(s) ago"`, `"N day(s) ago"`, or `"Invalid date"`.
  */
 export function formatRelativeTime(date: Date | string): string {
 	const d = typeof date === "string" ? new Date(date) : date;
+	if (Number.isNaN(d.getTime())) return "Invalid date";
 	const now = new Date();
 	const diff = now.getTime() - d.getTime();
 

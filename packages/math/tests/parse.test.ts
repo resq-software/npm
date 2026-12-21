@@ -17,8 +17,11 @@
 
 import { describe, expect, it } from "vitest";
 import { parse } from "../src/parse.js";
+// biome-ignore lint/plugin/no-alias-imports: this file defines its own evaluate() that compiles first, so the raw export needs another name.
 import { evaluate as evaluateCompiled } from "../src/evaluate.js";
 import { compile } from "../src/compile.js";
+import { checkExpr } from "../src/check.js";
+import { print } from "../src/print.js";
 
 const evaluate = (expr: import("../src/ast.js").Expr, env?: import("../src/evaluate.js").Env) =>
 	evaluateCompiled(compile(expr), env);
@@ -169,6 +172,23 @@ describe("Pratt Parser", () => {
 		it("throws RecursionLimitError on deeply nested expressions", () => {
 			const nested = `${"(".repeat(250)}1${")".repeat(250)}`;
 			expect(() => parse(nested)).toThrow(RecursionLimitError);
+		});
+
+		it("rejects long left-associative chains at parse time, not in a later pass", () => {
+			// Parse accepted these but print/compile/evaluate/check threw RecursionLimitError.
+			expect(() => parse(Array(250).fill("1").join("+"))).toThrow(RecursionLimitError);
+			expect(() => parse(Array(2000).fill("1").join("+"))).toThrow(RecursionLimitError);
+			expect(() => parse(Array(250).fill("a").join(" ∧ "))).toThrow(RecursionLimitError);
+			expect(() => parse(`x${".p".repeat(250)}`)).toThrow(RecursionLimitError);
+		});
+
+		it("accepts every chain the rest of the pipeline can process", () => {
+			for (const n of [150, 200]) {
+				const e = parse(Array(n).fill("1").join("+"));
+				expect(() => print(e)).not.toThrow();
+				expect(() => evaluate(e)).not.toThrow();
+				expect(checkExpr(e).ok).toBe(true);
+			}
 		});
 	});
 });

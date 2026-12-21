@@ -112,3 +112,10 @@ describe("formatBearing", () => {
 		expect(formatBearing(-10)).toBe("350");
 	});
 });
+
+describe("compareByRisk non-finite ranges", () => {
+	it("never returns NaN when both ranges are infinite", () => {
+		const a = { cpa: undefined, range: Number.POSITIVE_INFINITY };
+		expect(compareByRisk(a, a)).toBe(0);
+	});
+});

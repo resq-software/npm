@@ -66,14 +66,14 @@ export class BloomFilter {
 	 *   rejected at the type level; the runtime check below still guards
 	 *   untrusted callers that reach this boundary via a cast.
 	 *
-	 * @throws {RangeError} If `capacity <= 0` or `errorRate` is outside `(0, 1)`.
+	 * @throws {RangeError} If `capacity` is not a finite number `> 0`, or if `errorRate` is outside `(0, 1)`.
 	 */
 	constructor(capacity: number, errorRate?: Probability) {
 		const rate: number = errorRate ?? DEFAULT_ERROR_RATE;
-		if (rate <= 0 || rate >= 1) {
+		if (!(rate > 0 && rate < 1)) {
 			throw new RangeError(`BloomFilter: errorRate must be in (0, 1), got ${rate}`);
 		}
-		if (capacity <= 0) {
+		if (!(capacity > 0) || !Number.isFinite(capacity)) {
 			throw new RangeError(`BloomFilter: capacity must be > 0, got ${capacity}`);
 		}
 		const m = Math.ceil((-capacity * Math.log(rate)) / Math.LN2 ** 2);

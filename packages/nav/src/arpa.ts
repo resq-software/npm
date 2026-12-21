@@ -75,8 +75,10 @@ export function compareByRisk(
 ): number {
 	const leftCpa = isUsableCpa(left.cpa) ? left.cpa : Number.POSITIVE_INFINITY;
 	const rightCpa = isUsableCpa(right.cpa) ? right.cpa : Number.POSITIVE_INFINITY;
-	if (leftCpa !== rightCpa) return leftCpa - rightCpa;
-	return left.range - right.range;
+	if (leftCpa !== rightCpa) return leftCpa < rightCpa ? -1 : 1;
+	// Compare rather than subtract: `Infinity - Infinity` is NaN, which corrupts a sort.
+	if (left.range === right.range) return 0;
+	return left.range < right.range ? -1 : 1;
 }
 
 /**

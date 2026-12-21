@@ -121,3 +121,19 @@ describe("formatPercent", () => {
 		expect(formatPercent(-0.1)).toBe("-10.0%");
 	});
 });
+
+describe("formatBytes unit boundaries (tla-ts H5)", () => {
+	test("promotes to the next unit when rounding reaches 1024", () => {
+		expect(formatBytes(1_048_575)).toBe("1 MB");
+		expect(formatBytes(1023.996 * 1024)).toBe("1 MB");
+		expect(formatBytes(1024 ** 3 - 1)).toBe("1 GB");
+	});
+
+	test("does not promote values that stay below the boundary after rounding", () => {
+		expect(formatBytes(1023.4 * 1024)).toBe("1023.4 KB");
+	});
+
+	test("does not promote beyond the largest unit", () => {
+		expect(formatBytes(1024 ** 5)).toBe("1024 TB");
+	});
+});

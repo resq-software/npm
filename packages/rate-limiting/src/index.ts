@@ -72,4 +72,9 @@ export {
 	RateLimitConfigSchema,
 	RedisRateLimitStore,
 } from "./rate-limit.js";
-export type { IRateLimitStore, RateLimitConfig } from "./rate-limit.js";
+export type {
+	IRateLimitStore,
+	RateLimitConfig,
+	RedisRateLimitStoreOptions,
+	RedisTimeoutPolicy,
+} from "./rate-limit.js";

@@ -46,6 +46,27 @@ const malformedHttpUrls = [
 ] as const;
 
 describe("createMailer", () => {
+	it("neutralises CR/LF header-injection in the subject line", async () => {
+		const { subject } = await mailer.renderEmail({
+			name: "notification",
+			to: "u@example.com",
+			data: { title: "Hello\r\nBcc: evil@evil.co", body: "b" },
+		});
+
+		for (const ch of ["\r", "\n", "\u2028", "\u2029"]) expect(subject).not.toContain(ch);
+		expect(subject).toBe("Hello Bcc: evil@evil.co");
+	});
+
+	it("strips other control characters from the subject line", async () => {
+		const { subject } = await mailer.renderEmail({
+			name: "ping",
+			to: "a@b.com",
+			data: { message: "a\u0000b\u001fc\u007fd\u2028e" },
+		});
+
+		expect(subject).toBe("Ping: abcd e");
+	});
+
 	it("renders a custom template composed with the ResQ Systems set", async () => {
 		const { subject, html, text } = await mailer.renderEmail({
 			name: "ping",

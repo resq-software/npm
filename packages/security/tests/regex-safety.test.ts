@@ -48,6 +48,20 @@ const RULE_BUDGET_MS = 30;
 /** Budget for a full every-context scan of one adversarial input. */
 const SCAN_BUDGET_MS = 750;
 
+/**
+ * Fastest of several runs. Scheduler noise under CPU contention only ever adds time,
+ * while a quadratic regression is slow on every run, so the minimum keeps the guard.
+ */
+const fastestMs = (run: () => unknown, attempts = 3): number => {
+	let best = Number.POSITIVE_INFINITY;
+	for (let i = 0; i < attempts; i += 1) {
+		const started = performance.now();
+		run();
+		best = Math.min(best, performance.now() - started);
+	}
+	return best;
+};
+
 /** Length of the adversarial strings built for the per-rule benchmark. */
 const ADVERSARIAL_LENGTH = 100_000;
 
@@ -238,9 +252,8 @@ describe("full-scan cost", () => {
 		(label, testCase) => {
 			const input = testCase.build();
 
-			const started = performance.now();
 			const result = scanForThreats(input, { contexts: ALL_THREAT_CONTEXTS });
-			const elapsed = performance.now() - started;
+			const elapsed = fastestMs(() => scanForThreats(input, { contexts: ALL_THREAT_CONTEXTS }));
 
 			expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(SCAN_BUDGET_MS);
 			// The scan must still produce a usable result rather than bailing out.
@@ -251,9 +264,8 @@ describe("full-scan cost", () => {
 	it("bounds work by truncating over-long input", () => {
 		const huge = "a".repeat(5_000_000);
 
-		const started = performance.now();
 		const result = scanForThreats(huge, { contexts: ALL_THREAT_CONTEXTS });
-		const elapsed = performance.now() - started;
+		const elapsed = fastestMs(() => scanForThreats(huge, { contexts: ALL_THREAT_CONTEXTS }));
 
 		expect(result.truncated).toBe(true);
 		expect(elapsed).toBeLessThan(SCAN_BUDGET_MS);

@@ -139,3 +139,12 @@ describe("WCAG contrast compliance", () => {
 		expect(globalPass).toBe(true);
 	});
 });
+
+describe("toLinearRGB prototype-key inputs", () => {
+	it.each(["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"])(
+		"rejects %s with the documented Unsupported color format error",
+		(name) => {
+			expect(() => toLinearRGB(name)).toThrow(`Unsupported color format: "${name}"`);
+		},
+	);
+});
