@@ -76,6 +76,11 @@ export function normalizeOrigin(origin: string): string | null {
 	// `null`. It is never a grant of trust, so it never survives normalization.
 	if (trimmed.length === 0 || trimmed === "null" || trimmed === "*") return null;
 
+	// WHATWG URL reports "" for both an absent and an empty query/fragment, so `search` and
+	// `hash` cannot tell `https://a.com` from `https://a.com?`. An origin has neither
+	// delimiter, so refuse the raw text.
+	if (trimmed.includes("?") || trimmed.includes("#")) return null;
+
 	let parsed: URL;
 	try {
 		parsed = new URL(trimmed);
@@ -115,7 +120,10 @@ export interface OriginPolicyOptions {
 
 /** True when `host` is a strict subdomain of `parentHost`, on a label boundary. */
 function isSubdomainOf(host: string, parentHost: string): boolean {
-	return host.length > parentHost.length && host.endsWith(`.${parentHost}`);
+	if (host.length <= parentHost.length || !host.endsWith(`.${parentHost}`)) return false;
+	// Every label before the parent must be non-empty: `x..a.com` is not a hostname.
+	const prefix = host.slice(0, host.length - parentHost.length - 1);
+	return !prefix.split(".").includes("");
 }
 
 /**
