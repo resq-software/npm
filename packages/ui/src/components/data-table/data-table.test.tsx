@@ -624,7 +624,7 @@ describe("DataTable review fixes", () => {
 		expect(host.querySelectorAll("[aria-rowindex]")).toHaveLength(0);
 	});
 
-	it("keeps a hideable column toggleable while a fixed column stays visible", () => {
+	it("still lets a column be hidden while a fixed column stays visible", () => {
 		const columns: readonly DataTableColumn<Entry>[] = [
 			{ accessorKey: "id", enableHiding: false, header: "Id" },
 			{ accessorKey: "name", header: "Name" },
@@ -797,7 +797,7 @@ describe("useControllable", () => {
 		expect(seen.at(-1)).toEqual({ a: true, b: true });
 	});
 
-	it("builds on a value the parent committed and normalised within the same event", () => {
+	it("builds on a value the parent committed and normalized within the same event", () => {
 		const probe: React.MutableRefObject<
 			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
 		> = { current: null };

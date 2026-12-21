@@ -54,7 +54,7 @@ function useControllable<T>(
 	// event still accumulate: the pending value lives until the next microtask,
 	// and separate user events are separate tasks, so it is always gone by then.
 	// It also lapses as soon as the parent commits a newer value (say, a
-	// normalised one via flushSync), because that value is the new truth.
+	// normalized one via flushSync), because that value is the new truth.
 	const pending = React.useRef<{ readonly value: T; readonly basis: T } | null>(null);
 
 	const set = React.useCallback(
