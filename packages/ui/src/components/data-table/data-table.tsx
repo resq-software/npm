@@ -67,6 +67,21 @@ const EXPAND_ID = "__expand";
 const NO_FLAGS: DataTableFlags = {};
 const NO_SORTING: SortingState = [];
 
+/**
+ * Props for {@link DataTable}.
+ *
+ * Sorting, column visibility, density, expansion and row selection are each
+ * controlled when you pass the value (`sorting`, `columnVisibility`, ...) and
+ * uncontrolled otherwise. When controlled, each `on*Change` receives the next
+ * value, resolved against the value you last passed in:
+ * - changes requested within one event build on each other;
+ * - if you do not pass a requested value back (you rejected it), the next event
+ *   starts again from your value;
+ * - if you commit asynchronously (URL state, a transition, a debounce), a change
+ *   requested before that commit also starts from your last committed value, so
+ *   the earlier request is superseded. Commit synchronously, or merge requests
+ *   yourself, if every intermediate change must survive.
+ */
 interface DataTableProps<TData> {
 	/** Accessible name of the table (rendered as `aria-label`). */
 	label: string;
@@ -225,15 +240,23 @@ function SelectBox({
 	onChange: (next: boolean) => void;
 }>) {
 	const ref = React.useRef<HTMLInputElement>(null);
+	// `indeterminate` is a DOM property React never reconciles and the browser
+	// clears on activation, so it is re-applied after every commit...
 	React.useEffect(() => {
 		if (ref.current !== null) ref.current.indeterminate = indeterminate;
-	}, [indeterminate]);
+	});
 	return (
 		<input
 			aria-label={label}
 			checked={checked}
 			className="accent-primary focus-visible:ring-ring/50 size-4 rounded-sm outline-none focus-visible:ring-[3px] pointer-coarse:size-6"
-			onChange={(event) => onChange(event.target.checked)}
+			onChange={(event) => {
+				const next = event.target.checked;
+				// ...and right after activation too: when the parent rejects the change
+				// nothing re-renders, so the cleared mixed state would otherwise stay.
+				event.target.indeterminate = indeterminate;
+				onChange(next);
+			}}
 			ref={ref}
 			type="checkbox"
 		/>
@@ -303,9 +326,16 @@ function controlColumns<TData>(
 	return out;
 }
 
+/** Whole, non-negative, finite skeleton row count; anything else renders none. */
+function skeletonRowCount(requested: number): number {
+	return Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+}
+
 function isRowTarget(event: React.KeyboardEvent): HTMLElement | null {
 	const target = event.target;
 	if (!(target instanceof HTMLElement)) return null;
+	// A table nested in a detail panel bubbles its keys through this tbody too.
+	if (target.closest("tbody") !== event.currentTarget) return null;
 	return target.matches("tr[data-row-index]") ? target : null;
 }
 
@@ -323,8 +353,41 @@ function isRowTarget(event: React.KeyboardEvent): HTMLElement | null {
  * />
  * ```
  */
-/** Native controls that would otherwise add a tab stop to every row. */
+/** Controls that would otherwise add a tab stop to every row. */
 const ROW_CONTROLS = "a[href], button, input, select, textarea, [tabindex='0']";
+/** Marks a control whose tabindex was suppressed, and keeps what it had. */
+const ROVING_MARK = "data-roving-tab";
+const ROVING_ORIGINAL = "data-roving-tabindex";
+
+/**
+ * Puts only the active row's controls in the tab order. A suppressed control is
+ * found again through its marker (a custom `tabindex=0` element stops matching
+ * {@link ROW_CONTROLS} once set to -1) and gets its original tabindex back.
+ */
+function applyRovingTabindex(body: HTMLElement, activeIndex: number): void {
+	const selector = `${ROW_CONTROLS}, [${ROVING_MARK}]`;
+	for (const row of body.querySelectorAll<HTMLElement>("tr[data-slot='table-row']")) {
+		// Rows of a table nested in a detail panel manage themselves.
+		if (row.closest("tbody") !== body) continue;
+		const isActive = Number(row.dataset.rowIndex) === activeIndex;
+		for (const control of row.querySelectorAll<HTMLElement>(selector)) {
+			if (control.closest("tr[data-slot='table-row']") !== row) continue;
+			const suppressed = control.hasAttribute(ROVING_MARK);
+			if (isActive) {
+				if (!suppressed) continue;
+				const original = control.getAttribute(ROVING_ORIGINAL);
+				if (original === null || original === "") control.removeAttribute("tabindex");
+				else control.setAttribute("tabindex", original);
+				control.removeAttribute(ROVING_MARK);
+				control.removeAttribute(ROVING_ORIGINAL);
+			} else if (!suppressed && control.getAttribute("tabindex") !== "-1") {
+				control.setAttribute(ROVING_ORIGINAL, control.getAttribute("tabindex") ?? "");
+				control.setAttribute(ROVING_MARK, "true");
+				control.setAttribute("tabindex", "-1");
+			}
+		}
+	}
+}
 
 function DataTable<TData>({
 	className,
@@ -408,44 +471,54 @@ function DataTable<TData>({
 	const rows = table.getRowModel().rows;
 	const leafColumns = table.getVisibleLeafColumns();
 	const optionalColumns = table.getAllLeafColumns().filter((column) => column.getCanHide());
+	// Visible data columns the user cannot hide (the built-in select/expand
+	// columns are not data) keep the table non-empty on their own.
+	const visibleFixedData = leafColumns.filter(
+		(column) => !column.getCanHide() && column.id !== SELECT_ID && column.id !== EXPAND_ID,
+	).length;
 	const visibleOptional = optionalColumns.filter((column) => column.getIsVisible()).length;
 
 	// Roving focus: exactly one row is in the tab order.
 	const [activeIndex, setActiveIndex] = React.useState(0);
 	const rowRefs = React.useRef(new Map<number, HTMLTableRowElement>());
 	const clampedActive = Math.min(activeIndex, Math.max(rows.length - 1, 0));
+	// Keep the state in step with what is shown, so a row count that shrinks and
+	// grows again does not bring back a tab stop at a long-gone index.
+	React.useEffect(() => {
+		if (clampedActive !== activeIndex) setActiveIndex(clampedActive);
+	}, [clampedActive, activeIndex]);
 	const bodyRef = React.useRef<HTMLTableSectionElement>(null);
 
 	// Controls inside a row (buttons, links, inputs) are only in the tab order for
 	// the active row, so a long table is one Tab stop plus the active row's own
 	// controls rather than hundreds. Tab from the focused row reaches them.
+	// Re-applied when the active row or the rendered rows/columns change, and by
+	// an observer for controls a cell mounts later on its own.
+	const activeRef = React.useRef(clampedActive);
+	React.useEffect(() => {
+		activeRef.current = clampedActive;
+		if (bodyRef.current !== null) applyRovingTabindex(bodyRef.current, clampedActive);
+	}, [clampedActive, rows, leafColumns]);
 	React.useEffect(() => {
 		const body = bodyRef.current;
-		if (body === null) return;
-		for (const row of body.querySelectorAll<HTMLElement>("tr[data-slot='table-row']")) {
-			const isActive = Number(row.dataset.rowIndex) === clampedActive;
-			for (const control of row.querySelectorAll<HTMLElement>(ROW_CONTROLS)) {
-				if (isActive) {
-					if (control.dataset.rovingTab === "true") {
-						control.removeAttribute("tabindex");
-						delete control.dataset.rovingTab;
-					}
-				} else if (control.getAttribute("tabindex") !== "-1") {
-					control.setAttribute("tabindex", "-1");
-					control.dataset.rovingTab = "true";
-				}
-			}
-		}
-	});
+		if (body === null || typeof MutationObserver === "undefined") return;
+		const observer = new MutationObserver(() => applyRovingTabindex(body, activeRef.current));
+		observer.observe(body, { childList: true, subtree: true });
+		return () => observer.disconnect();
+	}, []);
 
 	const focusRow = React.useCallback((index: number) => {
 		setActiveIndex(index);
 		rowRefs.current.get(index)?.focus();
 	}, []);
 
-	const activate = (row: Row<TData>) => {
+	/** Runs the row's action; false when it has none, so the key stays native. */
+	const activate = (row: Row<TData>, isSpace: boolean): boolean => {
 		if (expandable) row.toggleExpanded();
-		else onRowActivate?.(row.original);
+		else if (isSpace && enableRowSelection && row.getCanSelect()) row.toggleSelected();
+		else if (onRowActivate !== undefined) onRowActivate(row.original);
+		else return false;
+		return true;
 	};
 
 	const onBodyKeyDown = (event: React.KeyboardEvent<HTMLTableSectionElement>) => {
@@ -473,7 +546,7 @@ function DataTable<TData>({
 				break;
 			case "Enter":
 			case " ":
-				activate(row);
+				handled = activate(row, event.key === " ");
 				break;
 			case "ArrowRight":
 				if (expandable && !row.getIsExpanded()) row.toggleExpanded(true);
@@ -492,13 +565,14 @@ function DataTable<TData>({
 		const meta = readColumnMeta(column.columnDef.meta);
 		const header = column.columnDef.header;
 		return {
-			disabled: column.getIsVisible() && visibleOptional <= 1,
+			disabled: column.getIsVisible() && visibleOptional + visibleFixedData <= 1,
 			id: column.id,
 			label: meta.label ?? (typeof header === "string" ? header : column.id),
 			visible: column.getIsVisible(),
 		};
 	});
-	const hasBuiltInControls = showColumnMenu || showDensityToggle;
+	const renderColumnMenu = showColumnMenu && menuItems.length > 0;
+	const hasBuiltInControls = renderColumnMenu || showDensityToggle;
 
 	return (
 		<div
@@ -514,7 +588,7 @@ function DataTable<TData>({
 					<div className="flex min-w-0 flex-wrap items-center gap-2">{toolbar}</div>
 					<div className="flex flex-wrap items-center gap-2">
 						{toolbarEnd}
-						{showColumnMenu ? (
+						{renderColumnMenu ? (
 							<ColumnMenu
 								items={menuItems}
 								onToggle={(id, visible) => table.getColumn(id)?.toggleVisibility(visible)}
@@ -560,7 +634,7 @@ function DataTable<TData>({
 					</thead>
 					<tbody data-slot="table-body" onKeyDown={onBodyKeyDown} ref={bodyRef}>
 						{showSkeleton
-							? Array.from({ length: loadingRows }, (_, index) => (
+							? Array.from({ length: skeletonRowCount(loadingRows) }, (_, index) => (
 									<tr
 										className="border-border border-b"
 										data-slot="data-table-skeleton"
@@ -594,7 +668,6 @@ function DataTable<TData>({
 									return (
 										<React.Fragment key={row.id}>
 											<tr
-												aria-rowindex={index + 2}
 												className={cn(
 													"border-border hover:bg-card data-[state=selected]:bg-card focus-visible:bg-card focus-visible:outline-ring border-b outline-none transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2",
 													open && "bg-card/60",

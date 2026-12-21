@@ -68,28 +68,49 @@ function CopyButton({
 	value,
 	...props
 }: Readonly<CopyButtonProps>) {
-	const [state, setState] = React.useState<CopyState>("idle");
+	// The outcome is stored with the value it belongs to, so a confirmation is
+	// only ever shown for the value that was actually written.
+	const [result, setResult] = React.useState<{ state: CopyState; value: string } | null>(null);
+	const state: CopyState = result !== null && result.value === value ? result.state : "idle";
 	const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+	const mounted = React.useRef(true);
+	const currentValue = React.useRef(value);
 
-	React.useEffect(
-		() => () => {
-			if (timer.current !== null) clearTimeout(timer.current);
-		},
-		[],
-	);
+	const clearTimer = React.useCallback(() => {
+		if (timer.current !== null) clearTimeout(timer.current);
+		timer.current = null;
+	}, []);
+
+	React.useEffect(() => {
+		mounted.current = true;
+		return () => {
+			mounted.current = false;
+			clearTimer();
+		};
+	}, [clearTimer]);
+
+	// A different value invalidates any confirmation (and its pending reset).
+	React.useEffect(() => {
+		currentValue.current = value;
+		clearTimer();
+		setResult(null);
+	}, [value, clearTimer]);
 
 	const handleClick = React.useCallback(
 		(event: React.MouseEvent<HTMLButtonElement>) => {
 			event.stopPropagation();
 			void writeClipboard(value).then((ok) => {
-				const result = ok ? "copied" : "failed";
-				setState(result);
-				onCopied?.(result, value);
-				if (timer.current !== null) clearTimeout(timer.current);
-				timer.current = setTimeout(() => setState("idle"), resetAfterMs);
+				if (!mounted.current) return;
+				const outcome = ok ? "copied" : "failed";
+				onCopied?.(outcome, value);
+				// The value moved on while the write was in flight: report it, show nothing.
+				if (currentValue.current !== value) return;
+				setResult({ state: outcome, value });
+				clearTimer();
+				timer.current = setTimeout(() => setResult(null), resetAfterMs);
 			});
 		},
-		[onCopied, resetAfterMs, value],
+		[clearTimer, onCopied, resetAfterMs, value],
 	);
 
 	const name =

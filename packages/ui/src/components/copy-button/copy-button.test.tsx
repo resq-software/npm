@@ -49,6 +49,11 @@ function render(element: React.ReactElement): HTMLElement {
 	return container;
 }
 
+function must<T>(value: T | null): T {
+	if (value === null) throw new Error("missing");
+	return value;
+}
+
 function stubClipboard(writeText: (text: string) => Promise<void>): void {
 	Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 }
@@ -117,5 +122,64 @@ describe("CopyButton", () => {
 		await clickButton(host);
 		document.body.removeEventListener("click", parent);
 		expect(parent).not.toHaveBeenCalled();
+	});
+
+	it("does not confirm a value that was not the one written when the value changes mid-write", async () => {
+		let resolve: () => void = () => undefined;
+		stubClipboard(
+			() =>
+				new Promise<void>((done) => {
+					resolve = done;
+				}),
+		);
+		const onCopied = vi.fn();
+		const host = render(<CopyButton label="id" onCopied={onCopied} value="A" />);
+		const button = host.querySelector("button");
+		if (button === null) throw new Error("no button");
+		React.act(() => {
+			button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+		});
+		React.act(() => must(root).render(<CopyButton label="id" onCopied={onCopied} value="B" />));
+		await React.act(async () => {
+			resolve();
+		});
+
+		expect(onCopied).toHaveBeenCalledWith("copied", "A");
+		expect(button.getAttribute("data-state")).toBe("idle");
+		expect(button.getAttribute("aria-label")).toBe("Copy id");
+		expect(host.querySelector("[role='status']")?.textContent).toBe("");
+	});
+
+	it("drops a visible confirmation when the value changes", async () => {
+		stubClipboard(vi.fn().mockResolvedValue(undefined));
+		const host = render(<CopyButton label="id" value="A" />);
+		const button = await clickButton(host);
+		expect(button.getAttribute("data-state")).toBe("copied");
+		React.act(() => must(root).render(<CopyButton label="id" value="B" />));
+		expect(button.getAttribute("data-state")).toBe("idle");
+	});
+
+	it("does nothing when the write settles after unmount", async () => {
+		vi.useFakeTimers();
+		let resolve: () => void = () => undefined;
+		stubClipboard(
+			() =>
+				new Promise<void>((done) => {
+					resolve = done;
+				}),
+		);
+		const onCopied = vi.fn();
+		const host = render(<CopyButton onCopied={onCopied} value="x" />);
+		const button = host.querySelector("button");
+		if (button === null) throw new Error("no button");
+		React.act(() => {
+			button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+		});
+		React.act(() => must(root).unmount());
+		await React.act(async () => {
+			resolve();
+		});
+		expect(vi.getTimerCount()).toBe(0);
+		expect(onCopied).not.toHaveBeenCalled();
 	});
 });

@@ -42,14 +42,40 @@ function useControllable<T>(
 	const [inner, setInner] = React.useState<T>(initial);
 	const isControlled = controlled !== undefined;
 	const value = isControlled ? controlled : inner;
+	// Snapshot updaters resolve against. It follows the committed value (never a
+	// render that was discarded or suspended). While uncontrolled it runs ahead of
+	// the commit, so back-to-back updates in one event accumulate.
 	const latest = React.useRef(value);
-	latest.current = value;
+	React.useLayoutEffect(() => {
+		latest.current = value;
+	}, [value]);
+	// While controlled, the parent may reject a request (never pass it back), so a
+	// request must not leak into the next event. Requests within one synchronous
+	// event still accumulate: the pending value lives until the next microtask,
+	// and separate user events are separate tasks, so it is always gone by then.
+	// It also lapses as soon as the parent commits a newer value (say, a
+	// normalised one via flushSync), because that value is the new truth.
+	const pending = React.useRef<{ readonly value: T; readonly basis: T } | null>(null);
 
 	const set = React.useCallback(
 		(updater: T | ((previous: T) => T)) => {
-			const next = resolveUpdater(updater, latest.current);
-			latest.current = next;
-			if (!isControlled) setInner(next);
+			if (!isControlled) {
+				const next = resolveUpdater(updater, latest.current);
+				latest.current = next;
+				setInner(next);
+				onChange?.(next);
+				return;
+			}
+			const committed = latest.current;
+			const queued = pending.current;
+			const base = queued !== null && Object.is(queued.basis, committed) ? queued.value : committed;
+			const next = resolveUpdater(updater, base);
+			if (queued === null) {
+				queueMicrotask(() => {
+					pending.current = null;
+				});
+			}
+			pending.current = { value: next, basis: committed };
 			onChange?.(next);
 		},
 		[isControlled, onChange],

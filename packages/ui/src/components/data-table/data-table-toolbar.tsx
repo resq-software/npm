@@ -17,9 +17,8 @@
 
 /**
  * @fileoverview Toolbar controls for DataTable: a column-visibility menu and a
- * comfortable/compact density toggle. Both are plain disclosure / pressed-state
- * buttons (no portal), so they work the same in every host and are easy to
- * drive from the keyboard: Esc closes the menu and returns focus to its button.
+ * comfortable/compact density toggle. The column menu is a Popover (so it joins
+ * the Escape / outside-press dismissal stack); density is a pressed-state group.
  *
  * @module @resq-systems/ui/components/data-table/data-table-toolbar
  */
@@ -27,9 +26,9 @@
 "use client";
 
 import { ColumnsIcon, RowsIcon } from "@phosphor-icons/react";
-import * as React from "react";
 
 import { cn } from "../../lib/utils.js";
+import { Popover, PopoverContent, PopoverTrigger } from "../popover/popover.js";
 import type { DataTableDensity } from "./data-table-types.js";
 
 interface ColumnMenuItem {
@@ -50,56 +49,25 @@ function ColumnMenu({
 	items: readonly ColumnMenuItem[];
 	onToggle: (id: string, visible: boolean) => void;
 }>) {
-	const [open, setOpen] = React.useState(false);
-	const rootRef = React.useRef<HTMLDivElement>(null);
-	const buttonRef = React.useRef<HTMLButtonElement>(null);
-	const panelId = React.useId();
-
-	React.useEffect(() => {
-		if (!open) return;
-		const onPointerDown = (event: PointerEvent) => {
-			if (event.target instanceof Node && rootRef.current?.contains(event.target)) return;
-			setOpen(false);
-		};
-		const onKeyDown = (event: KeyboardEvent) => {
-			// One Escape closes one thing: leave it to whoever already handled it,
-			// and keep it from reaching a surrounding dialog or dismiss stack.
-			if (event.key !== "Escape" || event.defaultPrevented) return;
-			event.preventDefault();
-			event.stopPropagation();
-			setOpen(false);
-			buttonRef.current?.focus();
-		};
-		document.addEventListener("pointerdown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown);
-		return () => {
-			document.removeEventListener("pointerdown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown);
-		};
-	}, [open]);
-
 	const hidden = items.filter((item) => !item.visible).length;
 
+	// Radix Popover owns Escape and outside-press, so Columns takes its turn in
+	// the dismissal stack: inside a Dialog, Escape closes Columns first and the
+	// Dialog on the next press, and focus returns to this trigger.
 	return (
-		<div className="relative" data-slot="data-table-columns" ref={rootRef}>
-			<button
-				aria-controls={open ? panelId : undefined}
-				aria-expanded={open}
-				aria-haspopup="true"
-				className={CONTROL}
-				onClick={() => setOpen((current) => !current)}
-				ref={buttonRef}
-				type="button"
-			>
-				<ColumnsIcon aria-hidden="true" className="size-3.5" />
-				Columns{hidden > 0 ? ` (${hidden} hidden)` : ""}
-			</button>
-			{open ? (
-				<div
+		<div data-slot="data-table-columns">
+			<Popover>
+				<PopoverTrigger asChild>
+					<button className={CONTROL} type="button">
+						<ColumnsIcon aria-hidden="true" className="size-3.5" />
+						Columns{hidden > 0 ? ` (${hidden} hidden)` : ""}
+					</button>
+				</PopoverTrigger>
+				<PopoverContent
+					align="end"
 					aria-label="Visible columns"
-					className="border-border bg-surface absolute right-0 z-20 mt-1 min-w-44 rounded-md border p-1 shadow-lg"
-					id={panelId}
-					role="group"
+					className="border-border bg-surface w-auto min-w-44 gap-0 rounded-md border p-1 shadow-lg ring-0"
+					data-slot="data-table-columns-panel"
 				>
 					{items.map((item) => (
 						<label
@@ -116,8 +84,8 @@ function ColumnMenu({
 							{item.label}
 						</label>
 					))}
-				</div>
-			) : null}
+				</PopoverContent>
+			</Popover>
 		</div>
 	);
 }

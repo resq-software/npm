@@ -17,9 +17,12 @@
 
 import axe from "axe-core";
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../dialog/dialog";
+import { useControllable } from "./use-controllable";
 import { type DataTableColumn, DataTable } from "./index";
 
 interface Entry {
@@ -241,7 +244,7 @@ describe("DataTable sorting", () => {
 });
 
 describe("DataTable column visibility and density", () => {
-	it("hides a column from the menu and closes the menu on Escape, restoring focus", () => {
+	it("hides a column from the menu and closes the menu on Escape, restoring focus", async () => {
 		const host = render(table());
 		const trigger = must(
 			host.querySelector<HTMLButtonElement>("[data-slot='data-table-columns'] button"),
@@ -252,7 +255,9 @@ describe("DataTable column visibility and density", () => {
 		click(trigger);
 		expect(trigger.getAttribute("aria-expanded")).toBe("true");
 
-		const boxes = host.querySelectorAll<HTMLInputElement>("[role='group'] input[type='checkbox']");
+		const boxes = document.querySelectorAll<HTMLInputElement>(
+			"[role='dialog'] input[type='checkbox']",
+		);
 		expect(boxes).toHaveLength(3);
 		click(must(boxes[1], "count checkbox"));
 
@@ -261,6 +266,10 @@ describe("DataTable column visibility and density", () => {
 
 		press(document.body, "Escape");
 		expect(trigger.getAttribute("aria-expanded")).toBe("false");
+		// Radix returns focus to the trigger on the next task.
+		await React.act(async () => {
+			await new Promise((done) => setTimeout(done, 0));
+		});
 		expect(document.activeElement).toBe(trigger);
 	});
 
@@ -268,7 +277,9 @@ describe("DataTable column visibility and density", () => {
 		const host = render(table({ columnVisibility: { count: false, id: false } }));
 		click(must(host.querySelector("[data-slot='data-table-columns'] button"), "menu"));
 
-		const boxes = host.querySelectorAll<HTMLInputElement>("[role='group'] input[type='checkbox']");
+		const boxes = document.querySelectorAll<HTMLInputElement>(
+			"[role='dialog'] input[type='checkbox']",
+		);
 		const name = [...boxes].find((box) => box.checked);
 		expect(name?.disabled).toBe(true);
 	});
@@ -277,7 +288,7 @@ describe("DataTable column visibility and density", () => {
 		const onColumnVisibilityChange = vi.fn();
 		const host = render(table({ columnVisibility: {}, onColumnVisibilityChange }));
 		click(must(host.querySelector("[data-slot='data-table-columns'] button"), "menu"));
-		click(must(host.querySelectorAll("[role='group'] input")[0], "checkbox"));
+		click(must(document.querySelectorAll("[role='dialog'] input")[0], "checkbox"));
 
 		expect(onColumnVisibilityChange).toHaveBeenCalledWith({ name: false });
 	});
@@ -456,26 +467,6 @@ describe("DataTable in-row controls", () => {
 	});
 });
 
-describe("DataTable column menu Escape", () => {
-	it("does not let one Escape also reach an outer handler", () => {
-		const outer = vi.fn();
-		document.addEventListener("keydown", outer);
-		const host = render(table());
-		const trigger = must(
-			host.querySelector<HTMLButtonElement>("[data-slot='data-table-columns'] button"),
-			"menu",
-		);
-		click(trigger);
-		const outerWindow = vi.fn();
-		window.addEventListener("keydown", outerWindow);
-		press(document.body, "Escape");
-		window.removeEventListener("keydown", outerWindow);
-		document.removeEventListener("keydown", outer);
-		expect(trigger.getAttribute("aria-expanded")).toBe("false");
-		expect(outerWindow).not.toHaveBeenCalled();
-	});
-});
-
 describe("DataTable row selection", () => {
 	it("adds labelled checkboxes and a select-all with a mixed state", () => {
 		const onRowSelectionChange = vi.fn();
@@ -516,5 +507,419 @@ describe("DataTable accessibility audit", () => {
 		});
 
 		expect(results.violations.map((v) => `${v.id}: ${v.help}`)).toEqual([]);
+	});
+});
+
+const PANEL_BOXES = "[role='group'] input[type='checkbox'], [role='dialog'] input[type='checkbox']";
+
+describe("DataTable review fixes", () => {
+	const withSlider: readonly DataTableColumn<Entry>[] = [
+		...COLUMNS,
+		{
+			cell: ({ row }) => (
+				<div aria-label={`level ${row.original.id}`} role="slider" tabIndex={0}>
+					x
+				</div>
+			),
+			enableSorting: false,
+			header: "Level",
+			id: "level",
+		},
+		{
+			cell: ({ row }) => <button type="button">act {row.original.id}</button>,
+			enableSorting: false,
+			header: "Act",
+			id: "act",
+		},
+	];
+
+	function sliders(host: HTMLElement): HTMLElement[] {
+		return [...host.querySelectorAll<HTMLElement>("[role='slider']")];
+	}
+
+	it("restores a custom control's original tabindex when its row becomes active again", () => {
+		const host = render(table({ columns: withSlider }));
+		const rows = bodyRows(host);
+
+		expect(sliders(host).map((s) => s.getAttribute("tabindex"))).toEqual(["0", "-1", "-1"]);
+		focus(must(rows[2], "row"));
+		expect(sliders(host).map((s) => s.getAttribute("tabindex"))).toEqual(["-1", "-1", "0"]);
+		focus(must(rows[0], "row"));
+		expect(sliders(host).map((s) => s.getAttribute("tabindex"))).toEqual(["0", "-1", "-1"]);
+	});
+
+	it("restores an explicit tabindex on a native control rather than dropping it", () => {
+		const columns: readonly DataTableColumn<Entry>[] = [
+			...COLUMNS,
+			{
+				cell: () => (
+					<button tabIndex={0} type="button">
+						go
+					</button>
+				),
+				header: "Go",
+				id: "go",
+			},
+		];
+		const host = render(table({ columns }));
+		const buttons = [...host.querySelectorAll<HTMLButtonElement>("td button")];
+		focus(must(bodyRows(host)[1], "row"));
+		focus(must(bodyRows(host)[0], "row"));
+		expect(buttons[0]?.getAttribute("tabindex")).toBe("0");
+		expect(buttons[1]?.getAttribute("tabindex")).toBe("-1");
+	});
+
+	it("applies roving tabindex to rows that appear after the first render", () => {
+		const first = render(table({ columns: withSlider }));
+		const extra: Entry = { count: 9, id: "z", name: "Zulu" };
+		React.act(() =>
+			must(root, "root").render(table({ columns: withSlider, data: [...ENTRIES, extra] })),
+		);
+		expect(sliders(first).map((s) => s.getAttribute("tabindex"))).toEqual(["0", "-1", "-1", "-1"]);
+		expect(
+			[...first.querySelectorAll<HTMLButtonElement>("td button")].map((b) => b.tabIndex),
+		).toEqual([0, -1, -1, -1]);
+
+		// A new row inserted ahead of the active one pushes it out of the tab order.
+		React.act(() =>
+			must(root, "root").render(table({ columns: withSlider, data: [extra, ...ENTRIES] })),
+		);
+		expect(sliders(first).map((s) => s.getAttribute("tabindex"))).toEqual(["0", "-1", "-1", "-1"]);
+	});
+
+	it("applies roving tabindex to controls a cell mounts after the table rendered", async () => {
+		function Late({ id }: Readonly<{ id: string }>) {
+			const [shown, setShown] = React.useState(false);
+			return (
+				<span>
+					<button data-testid={`reveal-${id}`} onClick={() => setShown(true)} type="button">
+						reveal
+					</button>
+					{shown ? (
+						<button data-late="true" type="button">
+							late {id}
+						</button>
+					) : null}
+				</span>
+			);
+		}
+		const columns: readonly DataTableColumn<Entry>[] = [
+			...COLUMNS,
+			{ cell: ({ row }) => <Late id={row.original.id} />, header: "Late", id: "late" },
+		];
+		const host = render(table({ columns }));
+		await React.act(async () => {
+			for (const reveal of host.querySelectorAll("[data-testid^='reveal-']")) {
+				reveal.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+			}
+		});
+		const late = [...host.querySelectorAll<HTMLButtonElement>("td button[data-late]")];
+		expect(late.map((b) => b.tabIndex)).toEqual([0, -1, -1]);
+	});
+
+	it("does not stamp row positions that ignore header and detail rows", () => {
+		const host = render(
+			table({ expanded: { a: true }, renderDetail: (row) => <p>detail {row.name}</p> }),
+		);
+		expect(host.querySelectorAll("[aria-rowindex]")).toHaveLength(0);
+	});
+
+	it("keeps a hideable column toggleable while a fixed column stays visible", () => {
+		const columns: readonly DataTableColumn<Entry>[] = [
+			{ accessorKey: "id", enableHiding: false, header: "Id" },
+			{ accessorKey: "name", header: "Name" },
+		];
+		const host = render(table({ columns }));
+		click(must(host.querySelector("[data-slot='data-table-columns'] button"), "menu"));
+		const boxes = document.querySelectorAll<HTMLInputElement>(PANEL_BOXES);
+		expect(boxes).toHaveLength(1);
+		expect(boxes[0]?.disabled).toBe(false);
+	});
+
+	it("still protects the last data column when the fixed column is hidden", () => {
+		const columns: readonly DataTableColumn<Entry>[] = [
+			{ accessorKey: "name", header: "Name" },
+			{ accessorKey: "id", enableHiding: false, header: "Id" },
+		];
+		const host = render(table({ columns, columnVisibility: { id: false } }));
+		click(must(host.querySelector("[data-slot='data-table-columns'] button"), "menu"));
+		const box = must(document.querySelector<HTMLInputElement>(PANEL_BOXES), "box");
+		expect(box.disabled).toBe(true);
+	});
+
+	it("restores the mixed state when the parent rejects a select-all change", () => {
+		const onRowSelectionChange = vi.fn();
+		const host = render(
+			table({ enableRowSelection: true, onRowSelectionChange, rowSelection: { a: true } }),
+		);
+		const all = must(
+			host.querySelector<HTMLInputElement>("input[aria-label='Select all rows']"),
+			"all",
+		);
+		expect(all.indeterminate).toBe(true);
+		click(all);
+		expect(onRowSelectionChange).toHaveBeenCalled();
+		expect(all.indeterminate).toBe(true);
+	});
+
+	it("does not throw for a negative or non-finite loadingRows", () => {
+		for (const loadingRows of [-3, Number.NaN, Number.POSITIVE_INFINITY, 2.7]) {
+			const host = render(table({ data: [], loading: true, loadingRows }));
+			expect(
+				host.querySelectorAll("[data-slot='data-table-skeleton']").length,
+			).toBeGreaterThanOrEqual(0);
+			React.act(() => must(root, "root").unmount());
+			container?.remove();
+			root = null;
+			container = null;
+		}
+	});
+
+	it("does not accumulate a rejected controlled expansion into the next request", async () => {
+		const onExpandedChange = vi.fn();
+		const host = render(
+			table({ expanded: {}, onExpandedChange, renderDetail: (row) => <p>{row.name}</p> }),
+		);
+		const toggles = host.querySelectorAll<HTMLButtonElement>("button[aria-label='Expand row']");
+		click(must(toggles[0], "first"));
+		// Two clicks are two tasks in a browser, so microtasks drain in between;
+		// synchronous act() calls back to back would not model that.
+		await Promise.resolve();
+		click(must(toggles[1], "second"));
+		expect(onExpandedChange).toHaveBeenNthCalledWith(1, { a: true });
+		expect(onExpandedChange).toHaveBeenNthCalledWith(2, { b: true });
+	});
+
+	it("marks the Columns trigger as opening a dialog, not a menu", () => {
+		const host = render(table());
+		const trigger = must(host.querySelector("[data-slot='data-table-columns'] button"), "menu");
+		expect(trigger.getAttribute("aria-haspopup")).not.toBe("true");
+		expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+	});
+
+	it("closes only Columns on Escape when it is inside a dialog, then the dialog on the next", () => {
+		function Host() {
+			const [open, setOpen] = React.useState(true);
+			return (
+				<Dialog onOpenChange={setOpen} open={open}>
+					<DialogContent>
+						<DialogTitle>Table</DialogTitle>
+						<DialogDescription>Entries</DialogDescription>
+						{table()}
+					</DialogContent>
+				</Dialog>
+			);
+		}
+		render(<Host />);
+		const trigger = must(
+			document.querySelector<HTMLButtonElement>("[data-slot='data-table-columns'] button"),
+			"menu",
+		);
+		click(trigger);
+		expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+		press(document.activeElement ?? document.body, "Escape");
+		expect(trigger.getAttribute("aria-expanded")).toBe("false");
+		expect(document.querySelector("[role='dialog'][data-slot='dialog-content']")).not.toBeNull();
+
+		press(document.activeElement ?? document.body, "Escape");
+		expect(document.querySelector("[data-slot='dialog-content']")).toBeNull();
+	});
+});
+
+describe("useControllable", () => {
+	function Probe({
+		controlled,
+		onChange,
+		probe,
+	}: Readonly<{
+		controlled: Record<string, boolean> | undefined;
+		onChange: (next: Record<string, boolean>) => void;
+		probe: React.MutableRefObject<
+			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
+		>;
+	}>) {
+		const [, set] = useControllable<Record<string, boolean>>(controlled, {}, onChange);
+		probe.current = set;
+		return null;
+	}
+
+	it("does not let a render that never committed change what updates resolve against", () => {
+		const onChange = vi.fn();
+		const probe: React.MutableRefObject<
+			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
+		> = { current: null };
+		const committed = { a: true };
+		const control = { value: committed as Record<string, boolean> | undefined };
+		function Suspender({ gate }: Readonly<{ gate: Promise<void> | null }>) {
+			if (gate !== null) throw gate;
+			return null;
+		}
+		function App({
+			gate,
+			value,
+		}: Readonly<{ gate: Promise<void> | null; value: Record<string, boolean> }>) {
+			return (
+				<React.Suspense fallback={null}>
+					<Probe controlled={value} onChange={onChange} probe={probe} />
+					<Suspender gate={gate} />
+				</React.Suspense>
+			);
+		}
+		render(<App gate={null} value={committed} />);
+
+		const gate = new Promise<void>(() => undefined);
+		React.act(() => {
+			React.startTransition(() =>
+				must(root, "root").render(<App gate={gate} value={{ b: true }} />),
+			);
+		});
+		control.value = undefined;
+		React.act(() => probe.current?.((previous) => ({ ...previous, c: true })));
+		expect(onChange).toHaveBeenLastCalledWith({ a: true, c: true });
+	});
+
+	it("accumulates functional updates issued in one event while controlled", () => {
+		const probe: React.MutableRefObject<
+			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
+		> = { current: null };
+		const seen: Record<string, boolean>[] = [];
+		function Parent() {
+			const [value, setValue] = React.useState<Record<string, boolean>>({});
+			seen.push(value);
+			return <Probe controlled={value} onChange={setValue} probe={probe} />;
+		}
+		render(<Parent />);
+		React.act(() => {
+			probe.current?.((previous) => ({ ...previous, a: true }));
+			probe.current?.((previous) => ({ ...previous, b: true }));
+		});
+		expect(seen.at(-1)).toEqual({ a: true, b: true });
+	});
+
+	it("builds on a value the parent committed and normalised within the same event", () => {
+		const probe: React.MutableRefObject<
+			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
+		> = { current: null };
+		const requested: Record<string, boolean>[] = [];
+		function Parent() {
+			const [value, setValue] = React.useState<Record<string, boolean>>({});
+			return (
+				<Probe
+					controlled={value}
+					onChange={(next) => {
+						requested.push(next);
+						flushSync(() => setValue({ ...next, norm: true }));
+					}}
+					probe={probe}
+				/>
+			);
+		}
+		render(<Parent />);
+		React.act(() => {
+			probe.current?.((previous) => ({ ...previous, a: true }));
+			probe.current?.((previous) => ({ ...previous, b: true }));
+		});
+		// The second request must build on what the parent committed, not on the raw first request.
+		expect(requested).toEqual([{ a: true }, { a: true, norm: true, b: true }]);
+	});
+
+	it("starts each event from the committed value after the parent rejected the last one", async () => {
+		const onChange = vi.fn();
+		const probe: React.MutableRefObject<
+			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
+		> = { current: null };
+		render(<Probe controlled={{}} onChange={onChange} probe={probe} />);
+		React.act(() => probe.current?.((previous) => ({ ...previous, a: true })));
+		// Separate user events are separate tasks, so microtasks drain between them.
+		await Promise.resolve();
+		React.act(() => probe.current?.((previous) => ({ ...previous, b: true })));
+		expect(onChange).toHaveBeenNthCalledWith(1, { a: true });
+		expect(onChange).toHaveBeenNthCalledWith(2, { b: true });
+	});
+});
+
+describe("DataTable round-two review fixes", () => {
+	it("keeps a nested table's keystrokes from driving the outer table", () => {
+		const host = render(
+			table({
+				expanded: { a: true },
+				renderDetail: () => (
+					<DataTable<Entry>
+						columns={COLUMNS}
+						data={ENTRIES}
+						getRowId={(row) => row.id}
+						label="Inner"
+					/>
+				),
+			}),
+		);
+		const inner = must(host.querySelector<HTMLElement>("table[aria-label='Inner']"), "inner");
+		const innerRows = [...inner.querySelectorAll<HTMLElement>("tr[data-row-index]")];
+		const first = must(innerRows[0], "inner row");
+		focus(first);
+		press(first, "ArrowDown");
+		expect(document.activeElement).toBe(innerRows[1]);
+	});
+
+	it("does not swallow Space or Enter on a row that has no action", () => {
+		const host = render(table());
+		const row = must(bodyRows(host)[0], "row");
+		focus(row);
+		const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: " " });
+		React.act(() => {
+			row.dispatchEvent(event);
+		});
+		expect(event.defaultPrevented).toBe(false);
+	});
+
+	it("toggles selection with Space on a focused row when selection is enabled", () => {
+		const onRowSelectionChange = vi.fn();
+		const host = render(table({ enableRowSelection: true, onRowSelectionChange }));
+		const row = must(bodyRows(host)[0], "row");
+		focus(row);
+		press(row, " ");
+		expect(onRowSelectionChange).toHaveBeenLastCalledWith({ a: true });
+	});
+
+	it("omits the Columns menu when no column can be hidden", () => {
+		const fixed = COLUMNS.map((column) => ({ ...column, enableHiding: false }));
+		const host = render(table({ columns: fixed }));
+		expect(host.textContent).not.toContain("Columns");
+	});
+
+	it("does not let a stale active index resurface when data shrinks and regrows", () => {
+		const host = render(table());
+		const r0 = must(bodyRows(host)[0], "r0");
+		focus(r0);
+		press(r0, "End");
+		expect(bodyRows(host)[2]?.tabIndex).toBe(0);
+		React.act(() => must(root, "root").render(table({ data: ENTRIES.slice(0, 1) })));
+		expect(bodyRows(host)[0]?.tabIndex).toBe(0);
+		React.act(() => must(root, "root").render(table()));
+		expect(bodyRows(host).map((row) => row.tabIndex)).toEqual([0, -1, -1]);
+	});
+});
+
+describe("DataTable nested roving tabindex", () => {
+	it("leaves a nested table's own tab stop alone", () => {
+		const host = render(
+			table({
+				expanded: { a: true },
+				renderDetail: () => (
+					<DataTable<Entry>
+						columns={COLUMNS}
+						data={ENTRIES}
+						getRowId={(row) => row.id}
+						label="Inner"
+					/>
+				),
+			}),
+		);
+		const inner = must(host.querySelector<HTMLElement>("table[aria-label='Inner']"), "inner");
+		const tabs = [...inner.querySelectorAll<HTMLElement>("tr[data-row-index]")].map(
+			(row) => row.tabIndex,
+		);
+		expect(tabs).toEqual([0, -1, -1]);
 	});
 });
