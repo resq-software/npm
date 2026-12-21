@@ -48,11 +48,48 @@ import {
 	UrlParams,
 } from "effect/http";
 import {
+	capText,
+	DEFAULT_MAX_ERROR_BODY_CHARS,
+	MESSAGE_SNIPPET_CHARS,
+	messageExcerpt,
+} from "./error-text.js";
+import {
 	DEFAULT_REDACTED_HEADER_NAMES,
 	DEFAULT_REDACTED_QUERY_PARAMS,
 	redactUrl,
 	redactUrlWithPatterns,
 } from "./observability.js";
+import { findInvalidNumericOption } from "./options.js";
+import {
+	clientForMode,
+	DEFAULT_MAX_REDIRECTS,
+	heldResponseOf,
+	isRedirectStatus,
+	type PrepareRequest,
+	type RedirectMode,
+	RedirectRefusal,
+	redirectRefusalOf,
+	releaseBody,
+	withRedirectMode,
+} from "./redirect.js";
+import {
+	appendQueryString,
+	type BaseUrl,
+	type CompiledOriginHeaders,
+	checkHostPolicy,
+	compileOriginHeaders,
+	type HostPattern,
+	headersForOrigin,
+	isAbsoluteHttpUrl,
+	isHttpProtocol,
+	joinBaseUrl,
+	type OriginHeaders,
+	type RequestTarget,
+	resolveBaseUrl,
+	resolveLikeTransport,
+	resolveRequestTarget,
+	stripFragment,
+} from "./url.js";
 
 //#region Types
 
@@ -66,22 +103,28 @@ import {
  */
 type SyncSchema<T> = Schema.Codec<T, unknown, never>;
 
+export type { BaseUrl, HostPattern, OriginHeaders };
+
 /**
- * A host-matching pattern for the SSRF allow/block lists
- * ({@link FetcherOptions.allowedHosts}, {@link FetcherOptions.blockedHosts}).
- *
- * Either an exact hostname (`"api.example.com"`) or a wildcard-subdomain
- * pattern (`` `*.example.com` ``).
- *
- * The two members document the supported shapes, but this is **not** a
- * compile-time SSRF guarantee: `Lowercase<string>` evaluates to `string`, so
- * the union widens to `string` and does not reject uppercase or otherwise
- * malformed literals at the type level. Case-insensitive matching and host
- * normalization are enforced at **runtime** by `matchHost` (which lowercases
- * both the pattern and the request host before comparing), so an entry like
- * `"API.example.com"` still matches correctly.
+ * What {@link FetcherOptions.retryOn} receives after a failed attempt.
  */
-export type HostPattern = Lowercase<string> | `*.${string}`;
+export interface RetryContext {
+	/** The attempt's failure. */
+	readonly error: FetcherError | FetcherValidationError;
+	/** HTTP status of the failure, when a response (or its headers) arrived. */
+	readonly status: number | undefined;
+	/** The request's method. */
+	readonly method: HttpMethod;
+	/** The attempt that just failed, counting from `1`. */
+	readonly attempt: number;
+	/**
+	 * The built-in decision: `true` for network errors, timeouts, `429`, `5xx` and
+	 * unparseable `2xx` bodies; `false` for other `4xx` and schema failures.
+	 */
+	readonly retryableByDefault: boolean;
+	/** Whether the request runs in a browser (a `window` global exists). */
+	readonly isBrowser: boolean;
+}
 
 /**
  * Configuration for a single {@link fetcher} call (and the verb helpers built on
@@ -94,25 +137,40 @@ export type HostPattern = Lowercase<string> | `*.${string}`;
 export interface FetcherOptions<T = unknown> {
 	/**
 	 * Number of **additional** attempts after the first; total attempts are
-	 * `retries + 1`. Non-negative; defaults
-	 * to `0` (no retry). Retries are filtered: a `429` is always retried, other
-	 * `4xx` responses and {@link FetcherValidationError} are never retried
-	 * regardless of this value.
+	 * `retries + 1`. A non-negative integer, or `Infinity` (stopped only by
+	 * {@link deadline}); defaults to `0` (no retry). Retries are filtered: by
+	 * default a `429` is retried while other `4xx` responses and
+	 * {@link FetcherValidationError} are not; {@link retryOn} replaces that rule.
 	 */
 	retries?: number;
 	/**
 	 * Base delay in **milliseconds** for the exponential backoff — the wait
-	 * doubles per retry (`retryDelay`, `2 × retryDelay`, ...), not a fixed gap. Defaults to `1000`. Ignored when {@link retries} is `0`.
+	 * doubles per retry (`retryDelay`, `2 × retryDelay`, ...), not a fixed gap.
+	 * A finite, non-negative number; defaults to `1000`. Ignored when
+	 * {@link retries} is `0`.
 	 */
 	retryDelay?: number;
+	/**
+	 * Decides whether a failed attempt is retried, replacing the built-in rule
+	 * (whose verdict it receives as `retryableByDefault`, so it can narrow or widen
+	 * it). For example, to stop retrying `429` in the browser:
+	 * `retryOn: (c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)`.
+	 *
+	 * It is consulted only while retries remain, and it cannot override the limits
+	 * around it: {@link retries}, {@link deadline}, a `Retry-After` beyond
+	 * {@link maxRetryAfter}, and failures that are final by nature (a refused
+	 * redirect). It runs synchronously; if it throws, the call ends with that
+	 * exception as a defect, as for {@link onError}.
+	 */
+	retryOn?: (context: RetryContext) => boolean;
 	/**
 	 * Callback fired with the failing error. May be invoked **more than once** for
 	 * a single call: once per rejected schema decode inside the retry cycle (see
 	 * {@link schema}) and once again when the effect ultimately fails. "Ultimately
 	 * fails" includes pre-flight rejections that never reach the network: an
-	 * invalid URL, an {@link FetcherOptions.allowedHosts} / {@link FetcherOptions.blockedHosts}
-	 * rejection, a `bodyType: "form"` mismatch and a request-body serialisation
-	 * failure. Runs
+	 * invalid option, base URL or URL, an {@link FetcherOptions.allowedHosts} /
+	 * {@link FetcherOptions.blockedHosts} rejection, a `bodyType: "form"` mismatch
+	 * and a request-body serialisation failure. Runs
 	 * synchronously for its side effects; its return value is discarded and it is
 	 * never awaited. Throwing from it propagates out of the fetch.
 	 */
@@ -121,9 +179,12 @@ export interface FetcherOptions<T = unknown> {
 	 * Per-attempt timeout in **milliseconds** — applied to each retry attempt
 	 * independently, not to the call as a whole. The budget covers the whole
 	 * attempt: receiving the response headers **and** reading the response body
-	 * (including an error-status body). Defaults to `10000`. Elapsing it fails the
-	 * attempt with a {@link FetcherError}. `status` is absent unless headers had already
-	 * arrived with a non-2xx status, which is kept so a stalled non-429 `4xx` body is not retried.
+	 * (including an error-status body), across any redirects. A non-negative
+	 * number, or `Infinity` for none; defaults to `10000`. Elapsing it fails the
+	 * attempt with a {@link FetcherError}. `status` is absent unless headers had
+	 * already arrived with a non-2xx status, which is kept (with its `Retry-After`)
+	 * so a stalled non-429 `4xx` body is not retried and a stalled `429`/`503` body
+	 * still waits as the server asked.
 	 */
 	timeout?: number;
 	/**
@@ -134,7 +195,8 @@ export interface FetcherOptions<T = unknown> {
 	 * (`"Request exceeded deadline"`). A retry wait that would end at or after the
 	 * deadline is not slept: the call fails right away. The deadline error keeps the
 	 * last real failure: its `status`, `responseData` and `retryAfterMs` are copied
-	 * from it and the failure itself is the error's `cause`.
+	 * from it and the failure itself is the error's `cause`. A non-negative number,
+	 * or `Infinity` for none.
 	 */
 	deadline?: number;
 	/**
@@ -151,9 +213,18 @@ export interface FetcherOptions<T = unknown> {
 	 * Longest `Retry-After` in **milliseconds** the fetcher will wait out when
 	 * {@link respectRetryAfter} is enabled; anything longer fails fast instead of
 	 * sleeping. Prevents a misconfigured or malicious upstream from stalling a caller
-	 * indefinitely. Defaults to `60000` (60 s).
+	 * indefinitely. A non-negative number, or `Infinity` for no limit; defaults to
+	 * `60000` (60 s).
 	 */
 	maxRetryAfter?: number;
+	/**
+	 * Most characters of an upstream response body kept on a {@link FetcherError}:
+	 * in a non-2xx error's `message`, and as `responseData.responseText` when a
+	 * 2xx body is not valid JSON. Longer text is cut and ends with `...`. A
+	 * non-negative integer, or `Infinity` to keep everything; defaults to `2000`.
+	 * Parsed JSON in `responseData` is never cut.
+	 */
+	maxErrorBodyChars?: number;
 	/**
 	 * Additional query-parameter names or regular expressions whose values should be
 	 * redacted in error messages, {@link FetcherError.url}, and trace span attributes
@@ -166,6 +237,35 @@ export interface FetcherOptions<T = unknown> {
 	redactedQueryParams?: readonly (string | RegExp)[];
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */
 	headers?: Record<string, string>;
+	/**
+	 * Headers sent only to one exact origin, for values such as a deployment
+	 * bypass token that must never reach another host. Keyed by origin
+	 * (`{ "https://app.example.com": { "x-bypass": token } }`); see
+	 * {@link OriginHeaders} for how keys are matched. Applied after
+	 * {@link headers}, so they win on a clash.
+	 *
+	 * Redirects are checked: outside browsers the fetcher follows them itself (up
+	 * to {@link maxRedirects}) and adds the headers only to hops on a matching
+	 * origin. Browsers and workers hide a redirect's target, so there a request
+	 * with origin headers fails on any redirect instead of following it.
+	 */
+	originHeaders?: OriginHeaders;
+	/**
+	 * Where relative paths resolve: an absolute `http(s)` URL, or a function called
+	 * each time the request runs. Replaces the default (no prefix in a browser or
+	 * web worker; otherwise `VITE_SITE_URL`, `SITE_URL`, then
+	 * `http://localhost:5173`). A base
+	 * with a path keeps it: `"https://api.example.com/v1"` + `"/users"` requests
+	 * `/v1/users`. See {@link BaseUrl}.
+	 */
+	baseUrl?: BaseUrl;
+	/**
+	 * Most redirects followed when the fetcher follows them itself (see
+	 * {@link originHeaders}, {@link allowedHosts}); one more fails the call. A
+	 * non-negative integer; defaults to `20`, the Fetch standard's limit. `0`
+	 * fails on any redirect.
+	 */
+	maxRedirects?: number;
 	/**
 	 * Effect Schema used to decode and validate the response body. When present,
 	 * the resolved value is the schema's output type and a decode failure fails
@@ -190,6 +290,15 @@ export interface FetcherOptions<T = unknown> {
 	/**
 	 * Optional list of allowed hosts (e.g. `['api.example.com']` or `['*.example.com']`).
 	 * If provided, requests to other hosts fail with FetcherError.
+	 *
+	 * Applies to absolute URLs and to relative paths that resolve off the base
+	 * origin (such as `//other.example` in a browser); a plain relative path on the
+	 * base origin is not checked. The check is made again on the URL the client
+	 * actually sends, after any rewriting by a custom client. With a host list set,
+	 * a URL that leaves the base origin must be `http(s)`. Outside browsers,
+	 * redirects are followed by the fetcher and every hop is checked (up to
+	 * {@link maxRedirects}).
+	 *
 	 * NOTE: This offers basic hostname-based security filtering. It does not protect against
 	 * advanced DNS rebinding or IP-based bypasses (e.g., alternative IP encodings, IPv6 vs IPv4)
 	 * unless such filtering is enabled at the lower network transport or HttpClient layer.
@@ -197,7 +306,9 @@ export interface FetcherOptions<T = unknown> {
 	allowedHosts?: readonly HostPattern[];
 	/**
 	 * Optional list of blocked hosts (e.g. `['localhost', '127.0.0.1']`).
-	 * If provided, requests to these hosts fail with FetcherError.
+	 * If provided, requests to these hosts fail with FetcherError. Checked in the
+	 * same places as {@link allowedHosts}, redirects included.
+	 *
 	 * NOTE: This offers basic hostname-based security filtering. It does not protect against
 	 * advanced DNS rebinding or IP-based bypasses (e.g., alternative IP encodings, IPv6 vs IPv4)
 	 * unless such filtering is enabled at the lower network transport or HttpClient layer.
@@ -287,21 +398,15 @@ const safeStringify = (error: unknown): string => {
 	}
 };
 
+/** Whether the code runs in a browser page, where `fetch` follows the page's rules. */
+const isBrowser = (): boolean => globalThis.window !== undefined;
+
 /**
- * Get the base URL for API requests.
+ * Whether the code runs in a browser page or a worker. There a manual redirect
+ * comes back opaque (status `0`, no `Location`), so it can be refused but not
+ * followed.
  */
-const getBaseURL = (): string => {
-	if (globalThis.window !== undefined) {
-		return "";
-	}
-	if (process.env.VITE_SITE_URL) {
-		return process.env.VITE_SITE_URL.replace(/\/+$/, "");
-	}
-	if (process.env.SITE_URL) {
-		return process.env.SITE_URL.replace(/\/+$/, "");
-	}
-	return "http://localhost:5173";
-};
+const hasPageContext = (): boolean => isBrowser() || typeof globalThis.location !== "undefined";
 
 // HTTP Method type definition
 const HttpMethod = Schema.Literals(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]);
@@ -572,21 +677,6 @@ const validateResponse = Effect.fnUntraced(function* <T>(
 });
 
 /**
- * Canonical form of a hostname for allow/block matching: lowercased, IPv6
- * brackets removed and trailing root-label dots stripped (`localhost.` is the
- * fully-qualified spelling of `localhost`). `"block"` strips every trailing dot
- * (fail closed); `"allow"` strips exactly one.
- */
-const normaliseHost = (hostname: string, mode: "allow" | "block" = "block"): string => {
-	const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-	// Block matching fails closed: any run of trailing dots is stripped so a malformed
-	// spelling such as "localhost.." can never slip past a block entry. Allow matching
-	// is strict: exactly one root-label dot is a valid FQDN spelling, so "example.com.."
-	// (not a DNS name) does not satisfy an allow entry.
-	return mode === "allow" ? bare.replace(/\.$/, "") : bare.replace(/\.+$/, "");
-};
-
-/**
  * Replaces each raw request URL in `message` with its redacted form, in order,
  * then redacts any other absolute URL it embeds. Transport errors format the
  * request URL into their message, and a custom client may echo it in its own
@@ -651,31 +741,43 @@ const withSanitizedSpan =
 		});
 
 /**
- * Wraps an Effect with a per-attempt timeout, converting timeout errors to FetcherError.
+ * Wraps an Effect with a per-attempt timeout, converting timeout errors to
+ * FetcherError. An infinite `timeout` leaves the effect unbounded.
+ *
+ * @param received - What had arrived by the time the timeout fired: the status
+ *   of a non-2xx response whose body stalled, and its `Retry-After`.
  */
 const withTimeout = <A, E, R>(
 	eff: Effect.Effect<A, E, R>,
 	timeout: number,
 	url: string,
 	attempt: number,
-	receivedStatus: () => number | undefined,
+	received: () => {
+		readonly status: number | undefined;
+		readonly retryAfterMs: number | undefined;
+	},
 ): Effect.Effect<A, FetcherError | E, R> =>
-	Effect.timeoutOrElse(eff, {
-		duration: Duration.millis(timeout),
-		// Once headers arrived with a non-2xx status, keep it on the timeout error so the
-		// retry predicate still treats a stalled non-429 4xx body as non-retryable.
-		// Header timeouts (no status) and 2xx stalls stay status-less and retryable.
-		orElse: () =>
-			Effect.gen(function* () {
-				const traceId = yield* currentTraceId;
-				yield* Effect.annotateCurrentSpan({ "resq.http.timeout": true });
-				return yield* Effect.fail(
-					new FetcherError("Request timed out", url, receivedStatus(), undefined, attempt, {
-						traceId,
+	timeout === Number.POSITIVE_INFINITY
+		? eff
+		: Effect.timeoutOrElse(eff, {
+				duration: Duration.millis(timeout),
+				// Once headers arrived with a non-2xx status, keep it on the timeout error so the
+				// retry predicate still treats a stalled non-429 4xx body as non-retryable, and
+				// keep its Retry-After so a stalled 429/503 body still waits as asked.
+				// Header timeouts (no status) and 2xx stalls stay status-less and retryable.
+				orElse: () =>
+					Effect.gen(function* () {
+						const traceId = yield* currentTraceId;
+						const head = received();
+						yield* Effect.annotateCurrentSpan({ "resq.http.timeout": true });
+						return yield* Effect.fail(
+							new FetcherError("Request timed out", url, head.status, undefined, attempt, {
+								traceId,
+								retryAfterMs: head.retryAfterMs,
+							}),
+						);
 					}),
-				);
-			}),
-	});
+			});
 
 /**
  * Fails with `error` after notifying `onError` (if any). Used for failures that
@@ -708,13 +810,37 @@ const isFetcherError = (error: unknown): error is FetcherError => error instance
 const isFetcherValidationError = (error: unknown): error is FetcherValidationError =>
 	error instanceof FetcherValidationError;
 
+/**
+ * Failures that are final by nature and never retried, whatever
+ * {@link FetcherOptions.retryOn} says: refused or unfollowable redirects.
+ */
+const finalFailures = new WeakSet<FetcherError>();
+
+/** Marks `error` as final (see {@link finalFailures}) and returns it. */
+const asFinal = (error: FetcherError): FetcherError => {
+	finalFailures.add(error);
+	return error;
+};
+
 /** Retry policy resolved from {@link FetcherOptions}. */
 interface RetryPolicy {
 	readonly retries: number;
 	readonly retryDelay: number;
 	readonly respectRetryAfter: boolean;
 	readonly maxRetryAfter: number;
+	readonly retryOn: ((context: RetryContext) => boolean) | undefined;
+	readonly method: HttpMethod;
 }
+
+/**
+ * The built-in retry rule: network errors, timeouts, `429`, `5xx` and
+ * unparseable `2xx` bodies are retryable; other `4xx` and schema failures are not.
+ */
+const isRetryableByDefault = (error: FetcherError | FetcherValidationError): boolean => {
+	if (isFetcherValidationError(error)) return false;
+	const { status } = error;
+	return !(status !== undefined && status !== 429 && status >= 400 && status < 500);
+};
 
 /**
  * What to do after a failed attempt.
@@ -742,20 +868,30 @@ const STOP: RetryDecision = { _tag: "Stop" };
  * @param retriesDone - Retries already performed (0 after the first attempt).
  * @param now - Current clock time in milliseconds.
  * @param deadlineAt - Absolute deadline in clock milliseconds, when one is set.
+ * @throws Whatever {@link FetcherOptions.retryOn} throws.
  */
 const decideRetry = (
-	error: unknown,
+	error: FetcherError | FetcherValidationError,
 	retriesDone: number,
 	policy: RetryPolicy,
 	now: number,
 	deadlineAt: number | undefined,
 ): RetryDecision => {
 	if (retriesDone >= policy.retries) return STOP;
-	// Don't retry validation errors or client errors (except 429).
-	if (isFetcherValidationError(error)) return STOP;
-	if (isFetcherError(error) && error.status) {
-		if (error.status !== 429 && error.status >= 400 && error.status < 500) return STOP;
-	}
+	if (isFetcherError(error) && finalFailures.has(error)) return STOP;
+	const retryableByDefault = isRetryableByDefault(error);
+	const retry =
+		policy.retryOn === undefined
+			? retryableByDefault
+			: policy.retryOn({
+					error,
+					status: isFetcherError(error) ? error.status : undefined,
+					method: policy.method,
+					attempt: retriesDone + 1,
+					retryableByDefault,
+					isBrowser: isBrowser(),
+				});
+	if (!retry) return STOP;
 	const backoffMs = policy.retryDelay * 2 ** retriesDone;
 	const retryAfterMs =
 		policy.respectRetryAfter &&
@@ -773,19 +909,24 @@ const decideRetry = (
 };
 
 /**
- * Parses the response, handling HTTP errors, `Retry-After` extraction, and JSON parsing.
+ * Parses the response, handling HTTP errors and JSON parsing.
+ *
+ * @param retryAfterMs - The response's `Retry-After` delay, already parsed by the
+ *   caller (it also needs it for a timeout that fires while the body is read).
+ * @param maxBodyChars - Cap for upstream text kept on an error.
  */
 const parseResponse = Effect.fnUntraced(function* (
 	response: HttpClientResponse.HttpClientResponse,
 	url: string,
 	attempt: number,
+	retryAfterMs: number | undefined,
+	maxBodyChars: number,
 ): Effect.fn.Return<unknown, FetcherError> {
 	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
 	const traceId = yield* resolveTraceId(response.headers);
 
 	// Check for HTTP errors (non-2xx status codes)
 	if (response.status < 200 || response.status >= 300) {
-		const retryAfterMs = yield* parseRetryAfterMs(response);
 		if (retryAfterMs !== undefined) {
 			yield* Effect.annotateCurrentSpan({ "resq.http.retry_after_ms": retryAfterMs });
 		}
@@ -798,7 +939,7 @@ const parseResponse = Effect.fnUntraced(function* (
 		const errorMessage =
 			response.status === 429
 				? `Rate limit exceeded (429). Please slow down requests to ${url}`
-				: `HTTP ${response.status}: ${errorText}`;
+				: `HTTP ${response.status}: ${messageExcerpt(errorText, maxBodyChars)}`;
 		return yield* Effect.fail(
 			new FetcherError(errorMessage, url, response.status, errorData, attempt, {
 				traceId,
@@ -821,13 +962,14 @@ const parseResponse = Effect.fnUntraced(function* (
 						HttpHeaders.get(response.headers, "content-type"),
 						() => "unknown",
 					);
-					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${contentType}, Body: ${text.slice(0, 200)}${text.length > 200 ? "..." : ""}`;
+					const snippet = messageExcerpt(text, Math.min(MESSAGE_SNIPPET_CHARS, maxBodyChars));
+					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${messageExcerpt(contentType, MESSAGE_SNIPPET_CHARS)}, Body: ${snippet}`;
 					return yield* Effect.fail(
 						new FetcherError(
 							errorMessage,
 							url,
 							response.status,
-							{ originalError: error, responseText: text },
+							{ originalError: error, responseText: capText(text, maxBodyChars) },
 							attempt,
 							{ traceId },
 						),
@@ -903,12 +1045,14 @@ export function fetcher<T = unknown>(
  * Effect-based HTTP client with retry, timeout, schema validation,
  * and structured error handling.
  *
- * Resolves the URL by prepending the runtime-detected base URL
- * (Vite/Next env, fallback to `http://localhost:5173` server-side; no
- * prefix in the browser). Encodes `params` into a query string,
- * picks the body encoding (`json` / `text` / `form`) per
- * `options.bodyType`, and runs the request through `HttpClient` with
- * exponential-backoff retry on failure.
+ * Resolves a relative path against {@link FetcherOptions.baseUrl}, or by
+ * default against the runtime-detected base URL (`VITE_SITE_URL`, then
+ * `SITE_URL`, falling back to `http://localhost:5173` server-side; no
+ * prefix in the browser). Appends `params` to the URL's query string
+ * (before any fragment, joined with `&` to an existing query), picks the
+ * body encoding (`json` / `text` / `form`) per `options.bodyType`, and
+ * runs the request through `HttpClient` with exponential-backoff retry on
+ * failure.
  *
  * On 4xx/5xx, timeout, transport, or body-parse failure: fails with
  * {@link FetcherError}. When `options.schema` is supplied and the
@@ -923,14 +1067,15 @@ export function fetcher<T = unknown>(
  *
  * Failure is signalled through the `Effect` error channel (a failed
  * effect), never a resolved error-shaped value. The returned effect is
- * a cold description: building it performs no I/O, and each `runFork`/
- * `runPromise` executes an independent request, so the same effect
- * value may be run concurrently. Cancellation follows Effect fiber
- * interruption; `options.signal` is **not** honoured (see
+ * a cold description: building it performs no I/O and reads nothing
+ * (no environment, globals or `baseUrl` function), and each `runFork`/
+ * `runPromise` resolves and executes an independent request, so the
+ * same effect value may be run concurrently. Cancellation follows Effect
+ * fiber interruption; `options.signal` is **not** honoured (see
  * {@link FetcherOptions.signal}). The `timeout` applies per attempt, so
  * a retried call can outlive a single `timeout` window. As side
- * effects, the call performs network I/O, reads the runtime environment
- * and base-URL globals ({@link getBaseURL}), and invokes
+ * effects, a run performs network I/O, reads the runtime environment
+ * and base-URL globals (or calls `options.baseUrl`), and invokes
  * `options.onError` — possibly more than once (see
  * {@link FetcherOptions.onError}).
  *
@@ -959,138 +1104,275 @@ export function fetcher<T = unknown>(
 	params?: QueryParams,
 	body?: RequestBody,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	// Everything happens when the effect runs, never when it is built: the base URL
+	// (environment, globals, a `baseUrl` function) is read on every run, and nothing
+	// here can throw synchronously, even in runtimes without `process`.
+	return Effect.suspend(() => {
+		const preflight = runPreflight(input, options, params);
+		if (preflight._tag === "Rejected") return failPreflight(preflight.error, options.onError);
+		return executeFetch(preflight, method, options, body);
+	});
+}
+
+/** Options the pre-flight checks read; none depends on the response type. */
+type PreflightOptions = Pick<
+	FetcherOptions,
+	| "retries"
+	| "retryDelay"
+	| "timeout"
+	| "deadline"
+	| "maxRetryAfter"
+	| "maxErrorBodyChars"
+	| "maxRedirects"
+	| "redactedQueryParams"
+	| "baseUrl"
+	| "originHeaders"
+	| "allowedHosts"
+	| "blockedHosts"
+>;
+
+/** Result of {@link runPreflight}: a request ready to send, or why it must not be. */
+type Preflight =
+	| {
+			readonly _tag: "Ready";
+			readonly target: RequestTarget;
+			readonly originEntries: CompiledOriginHeaders;
+	  }
+	| { readonly _tag: "Rejected"; readonly error: FetcherError };
+
+const rejectPreflight = (message: string, url: string, cause?: unknown): Preflight => ({
+	_tag: "Rejected",
+	error: new FetcherError(
+		message,
+		url,
+		undefined,
+		undefined,
+		1,
+		cause === undefined ? undefined : { cause },
+	),
+});
+
+/**
+ * Validates the options, builds and resolves the request URL, and applies the
+ * host lists, all before any I/O.
+ */
+const runPreflight = (
+	input: string,
+	options: PreflightOptions,
+	params: QueryParams | undefined,
+): Preflight => {
+	const { redactedQueryParams, allowedHosts, blockedHosts } = options;
+	const safeInput = redactUrl(input, redactedQueryParams);
+
+	const invalidOption = findInvalidNumericOption(options);
+	if (invalidOption !== undefined) return rejectPreflight(invalidOption, safeInput);
+
+	const origins = compileOriginHeaders(options.originHeaders);
+	if (!origins.ok) {
+		return rejectPreflight(
+			`Invalid originHeaders key '${redactUrl(origins.key)}': expected a bare http(s) origin such as "https://app.example.com"`,
+			safeInput,
+		);
+	}
+
+	let base: ReturnType<typeof resolveBaseUrl>;
+	try {
+		base = resolveBaseUrl(options.baseUrl);
+	} catch (error) {
+		return rejectPreflight("Failed to resolve the base URL", safeInput, error);
+	}
+	if (!base.ok) return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput);
+
+	const absoluteInput = isAbsoluteHttpUrl(input);
+	const url = appendQueryString(
+		absoluteInput ? input : joinBaseUrl(base.base, input),
+		buildQueryString(params),
+	);
+	const safeUrl = redactUrl(url, redactedQueryParams);
+
+	const target = resolveRequestTarget(url, base.base, absoluteInput);
+	if (target === undefined) return rejectPreflight(`Invalid URL: ${safeUrl}`, safeUrl);
+
+	if (target.checkHosts) {
+		// Bun's fetch reads `file:` URLs and every fetch serves `data:` ones. A target
+		// off the trusted origin must be http(s) wherever that matters: outside
+		// browsers, and whenever host lists or origin headers set a policy (an empty
+		// `file:` hostname would otherwise slip past a block-list).
+		const { protocol } = target.parsed;
+		const policy = hasHostLists(options) || origins.entries.length > 0;
+		if (!isHttpProtocol(protocol) && (policy || !hasPageContext())) {
+			return rejectPreflight(`URL scheme '${protocol}' is not allowed`, safeUrl);
+		}
+		const verdict = checkHostPolicy(target.parsed.hostname, allowedHosts, blockedHosts);
+		if (verdict !== undefined) {
+			const hostname = target.parsed.hostname;
+			return rejectPreflight(
+				verdict === "blocked"
+					? `Host '${hostname}' is blocked`
+					: `Host '${hostname}' is not allowed`,
+				safeUrl,
+			);
+		}
+	}
+
+	return { _tag: "Ready", target, originEntries: origins.entries };
+};
+
+/** Whether either host list has entries. */
+const hasHostLists = (options: PreflightOptions): boolean =>
+	(options.allowedHosts?.length ?? 0) > 0 || (options.blockedHosts?.length ?? 0) > 0;
+
+/**
+ * Chooses how redirects are handled. Origin-scoped headers and host lists need
+ * every hop checked, which only works where a manual redirect exposes its
+ * target: outside browsers and workers. In a page, a request with origin headers
+ * refuses redirects; one with only host lists keeps the browser's own following.
+ */
+const redirectModeFor = (
+	originEntries: CompiledOriginHeaders,
+	hostLists: boolean,
+): RedirectMode => {
+	if (originEntries.length > 0) return hasPageContext() ? "refuse" : "follow";
+	return hostLists && !hasPageContext() ? "follow" : "transport";
+};
+
+/**
+ * Builds the per-attempt hook that checks every request the client sends (the
+ * first one and each redirect hop) against the host lists and adds the headers
+ * scoped to its origin, or `undefined` when neither applies.
+ *
+ * The first request is checked again because a custom client's request
+ * preprocessing (`prependUrl`, a rewrite) runs after the pre-flight check and
+ * can change where it goes. A request on the trusted origin (the base URL's or
+ * the page's) of an unchecked relative request remains exempt, as that request
+ * was; a placeholder origin used only to parse a relative URL on a server is not
+ * trusted. Hops to a scheme other
+ * than http(s) are refused, as `fetch` refuses them.
+ */
+const makePrepare = (
+	target: RequestTarget,
+	originEntries: CompiledOriginHeaders,
+	options: PreflightOptions,
+): PrepareRequest | undefined => {
+	const checkHosts = hasHostLists(options);
+	if (originEntries.length === 0 && !checkHosts) return undefined;
+	// Only a real trusted origin (the base URL's, or the page's) is exempt. On a
+	// server with `baseUrl: ""` the relative URL was parsed against a placeholder
+	// origin that nobody trusts, so every request, the first included, is checked.
+	const exemptOrigin = target.checkHosts ? undefined : target.trustedOrigin;
+	let sent = 0;
+	return (request) => {
+		sent++;
+		const url = resolveLikeTransport(request.url);
+		if (url === undefined) return request;
+		if (url.origin !== exemptOrigin) {
+			const refusal = refuseTarget(url, sent > 1, options);
+			if (refusal !== undefined) return refusal;
+		}
+		const scoped = headersForOrigin(originEntries, url.origin);
+		return scoped === undefined ? request : HttpClientRequest.setHeaders(request, scoped);
+	};
+};
+
+/** Why `url` must not be requested, worded for a first request or a redirect hop. */
+const refuseTarget = (
+	url: URL,
+	isHop: boolean,
+	options: PreflightOptions,
+): RedirectRefusal | undefined => {
+	if (!isHttpProtocol(url.protocol)) {
+		return new RedirectRefusal(
+			isHop
+				? `Redirect to a '${url.protocol}' URL is not allowed`
+				: `URL scheme '${url.protocol}' is not allowed`,
+		);
+	}
+	const verdict = checkHostPolicy(url.hostname, options.allowedHosts, options.blockedHosts);
+	if (verdict === undefined) return undefined;
+	const outcome = verdict === "blocked" ? "blocked" : "not allowed";
+	return new RedirectRefusal(
+		isHop
+			? `Redirect to host '${url.hostname}' is ${outcome}`
+			: `Host '${url.hostname}' is ${outcome}`,
+	);
+};
+
+/**
+ * Explains a redirect response that reached the fetcher unfollowed, when the
+ * fetcher was responsible for following it: the hop limit was hit, the
+ * `Location` was unusable, or the runtime hid the target.
+ *
+ * @returns The failure message, or `undefined` when `response` is not such a redirect.
+ */
+const unfollowedRedirect = (
+	response: HttpClientResponse.HttpClientResponse,
+	mode: RedirectMode,
+	maxRedirects: number,
+): string | undefined => {
+	if (mode === "transport") return undefined;
+	if (response.status === 0) {
+		return "Redirect not followed: the runtime hides where it leads, so it cannot be checked";
+	}
+	if (!isRedirectStatus(response.status)) return undefined;
+	const location = HttpHeaders.get(response.headers, "location");
+	if (Option.isNone(location)) return undefined;
+	if (mode === "refuse") {
+		return "Redirect not followed: origin-scoped headers are set and redirects cannot be checked here";
+	}
+	return resolveLocation(location.value, response.request.url) === undefined
+		? "Redirect has an invalid Location header"
+		: `Redirect limit reached (maxRedirects: ${maxRedirects})`;
+};
+
+const resolveLocation = (location: string, base: string): URL | undefined => {
+	try {
+		return new URL(location, base);
+	} catch {
+		return undefined;
+	}
+};
+
+/** What had arrived when an attempt timed out. */
+interface ReceivedHead {
+	readonly status: number | undefined;
+	readonly retryAfterMs: number | undefined;
+}
+
+/**
+ * Sends a pre-flighted request: encodes the body, runs the attempts with retry,
+ * the deadline and the final `onError`, all inside the sanitised client span.
+ */
+const executeFetch = <T>(
+	preflight: Extract<Preflight, { _tag: "Ready" }>,
+	method: HttpMethod,
+	options: FetcherOptions<T>,
+	body: RequestBody | undefined,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> => {
 	const {
 		retries = 0,
 		retryDelay = 1_000,
 		onError,
 		timeout = 10_000,
-		deadline,
+		deadline: deadlineOption,
 		respectRetryAfter = true,
 		maxRetryAfter = DEFAULT_MAX_RETRY_AFTER_MS,
+		maxErrorBodyChars = DEFAULT_MAX_ERROR_BODY_CHARS,
+		maxRedirects = DEFAULT_MAX_REDIRECTS,
+		retryOn,
 		redactedQueryParams,
 		headers = {},
 		schema,
 		bodyType = "json",
-		allowedHosts,
-		blockedHosts,
 	} = options;
-
-	const queryString = buildQueryString(params);
-
-	// Whether the caller passed an absolute URL. Relative inputs are joined to the
-	// trusted base URL, so the allowedHosts/blockedHosts SSRF filters below apply
-	// only to absolute URLs — a relative path can't target an arbitrary host, and
-	// blocking e.g. "localhost" must not reject internal `fetcher("/api/...")` calls.
-	// Match any `http:`/`https:` scheme (case-insensitive per RFC 3986), regardless
-	// of the slashes that follow. The WHATWG URL parser resolves `HTTP://evil.com`,
-	// `http:evil.com` (no slashes), and `https:\\evil.com` (backslashes normalized
-	// to `/`) all as absolute; classifying them absolute here ensures none slip past
-	// the allowedHosts/blockedHosts SSRF filter as a mistaken relative path.
-	const isAbsoluteInput = /^https?:/i.test(input);
-	let url: string;
-	if (isAbsoluteInput) {
-		url = queryString ? `${input}?${queryString}` : input;
-	} else {
-		const baseURL = getBaseURL();
-		let fullPath: string;
-		if (baseURL) {
-			const separator = input.startsWith("/") ? "" : "/";
-			fullPath = `${baseURL}${separator}${input}`;
-		} else {
-			fullPath = input;
-		}
-		url = queryString ? `${fullPath}?${queryString}` : fullPath;
-	}
-
-	const preflightSafeUrl = redactUrl(url, redactedQueryParams);
-
-	let parsedUrl: URL;
-	try {
-		if (url.startsWith("http:") || url.startsWith("https:")) {
-			parsedUrl = new URL(url);
-		} else if (typeof globalThis.location !== "undefined") {
-			parsedUrl = new URL(url, globalThis.location.href);
-		} else {
-			parsedUrl = new URL(url, "http://localhost");
-		}
-	} catch {
-		return failPreflight(
-			new FetcherError(
-				`Invalid URL: ${preflightSafeUrl}`,
-				preflightSafeUrl,
-				undefined,
-				undefined,
-				1,
-			),
-			onError,
-		);
-	}
-
-	// Lowercase (hostnames are case-insensitive per RFC 3986) and strip IPv6
-	// brackets so `[::1]` matches a `::1` entry. This remains basic hostname
-	// filtering (see the allowedHosts/blockedHosts docs); robust SSRF defence
-	// against alternate IP encodings and DNS rebinding belongs at the
-	// transport/HttpClient layer.
-	// A trailing dot marks the fully-qualified spelling (`localhost.`), which
-	// resolves to the same host, so it is stripped here, once, for both lists.
-	const hostFor = (mode: "allow" | "block"): string => normaliseHost(parsedUrl.hostname, mode);
-
-	// `pattern` is a HostPattern: an exact lowercased host or a `*.`-prefixed
-	// wildcard. `targetHost` is already lowercased above; we still lowercase the
-	// pattern defensively because the `*.${string}` arm permits an uppercased
-	// suffix (e.g. `*.Example.com`).
-	const matchHost = (
-		targetHost: string,
-		pattern: HostPattern,
-		mode: "allow" | "block",
-	): boolean => {
-		const patternLower = pattern.toLowerCase();
-		if (patternLower.startsWith("*.")) {
-			const apex = normaliseHost(patternLower.slice(2), mode); // "example.com"
-			const dotSuffix = `.${apex}`; // ".example.com"
-			// Wildcard matches the apex itself and any subdomain, but not an
-			// unrelated host that merely ends with the bare label (e.g. "evil.com"
-			// vs "notexample.com" — the leading dot in `dotSuffix` prevents that).
-			return targetHost === apex || targetHost.endsWith(dotSuffix);
-		}
-		return targetHost === normaliseHost(patternLower, mode);
-	};
-
-	if (isAbsoluteInput && allowedHosts && allowedHosts.length > 0) {
-		const isAllowed = allowedHosts.some((allowed) => matchHost(hostFor("allow"), allowed, "allow"));
-		if (!isAllowed) {
-			return failPreflight(
-				new FetcherError(
-					`Host '${parsedUrl.hostname}' is not allowed`,
-					preflightSafeUrl,
-					undefined,
-					undefined,
-					1,
-				),
-				onError,
-			);
-		}
-	}
-
-	if (isAbsoluteInput && blockedHosts && blockedHosts.length > 0) {
-		const isBlocked = blockedHosts.some((blocked) => matchHost(hostFor("block"), blocked, "block"));
-		if (isBlocked) {
-			return failPreflight(
-				new FetcherError(
-					`Host '${parsedUrl.hostname}' is blocked`,
-					preflightSafeUrl,
-					undefined,
-					undefined,
-					1,
-				),
-				onError,
-			);
-		}
-	}
+	const { target, originEntries } = preflight;
+	const { url, parsed: parsedUrl } = target;
+	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
+	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;
+	const redirectMode = redirectModeFor(originEntries, hasHostLists(options));
 
 	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
-	// relative URL was resolved against a placeholder origin that says nothing true.
-	const serverAttributes: Record<string, string | number> = /^https?:/i.test(url)
+	// relative URL is resolved by the transport, not here.
+	const serverAttributes: Record<string, string | number> = isAbsoluteHttpUrl(url)
 		? {
 				"url.scheme": parsedUrl.protocol.replace(/:$/, ""),
 				"server.address": parsedUrl.hostname.replace(/^\[|\]$/g, ""),
@@ -1121,8 +1403,7 @@ export function fetcher<T = unknown>(
 		// fetch drops it), so the request carries the URL without it. That also keeps
 		// it out of the HttpClient's own span and error messages, whose redaction
 		// covers only the query string.
-		const hashIndex = url.indexOf("#");
-		const wireUrl = hashIndex === -1 ? url : url.slice(0, hashIndex);
+		const wireUrl = stripFragment(url);
 		const safeWireUrl = redactUrlWithPatterns(wireUrl, redactedQueryNames);
 		const scrub = (message: string): string =>
 			scrubUrls(
@@ -1198,10 +1479,28 @@ export function fetcher<T = unknown>(
 
 			req = HttpClientRequest.setHeaders(headers)(req);
 
-			const retryPolicy: RetryPolicy = { retries, retryDelay, respectRetryAfter, maxRetryAfter };
+			const retryPolicy: RetryPolicy = {
+				retries,
+				retryDelay,
+				respectRetryAfter,
+				maxRetryAfter,
+				retryOn,
+				method,
+			};
 			// The most recent attempt failure, kept so a deadline error can report what
 			// the server actually said instead of discarding it.
 			let lastFailure: FetcherError | FetcherValidationError | undefined;
+
+			const failAttempt = (
+				message: string,
+				status: number | undefined,
+				responseHeaders: HttpHeaders.Headers | undefined,
+			): Effect.Effect<never, FetcherError> =>
+				Effect.flatMap(resolveTraceId(responseHeaders), (traceId) =>
+					Effect.fail(
+						asFinal(new FetcherError(message, safeUrl, status, undefined, attempt, { traceId })),
+					),
+				);
 
 			const executeRequest: Effect.Effect<T, FetcherError | FetcherValidationError, never> =
 				Effect.gen(function* () {
@@ -1210,42 +1509,79 @@ export function fetcher<T = unknown>(
 						yield* Effect.annotateCurrentSpan({ "http.request.resend_count": attempt - 1 });
 					}
 
+					// A fresh client per attempt: the hop counter in `prepare` restarts.
+					const sender = clientForMode(
+						client,
+						redirectMode,
+						maxRedirects,
+						makePrepare(target, originEntries, options),
+					);
+
 					// The per-attempt timeout bounds headers AND body: a server that sends
 					// headers and then stalls the body must still fail the attempt.
-					let receivedStatus: number | undefined;
+					let received: ReceivedHead = { status: undefined, retryAfterMs: undefined };
 					let receivedHeaders: HttpHeaders.Headers | undefined;
 					const rawData: unknown = yield* pipe(
 						pipe(
-							client
+							sender
 								.execute(req)
 								.pipe(
+									withRedirectMode(redirectMode),
 									Effect.provideService(UrlParams.CurrentRedactedNames, redactedQueryNames),
 									Effect.provideService(HttpHeaders.CurrentRedactedNames, redactedHeaderNames),
 								),
-							Effect.catch((error): Effect.Effect<never, FetcherError> => {
-								if (error instanceof FetcherError) return Effect.fail(error);
+							Effect.catch(
+								(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherError> => {
+									if (error instanceof FetcherError) return Effect.fail(error);
+									// A 3xx that is not a redirect, carried past the follower.
+									const held = heldResponseOf(error);
+									if (held !== undefined) return Effect.succeed(held);
+									const refusal = redirectRefusalOf(error);
+									if (refusal !== undefined)
+										return failAttempt(refusal.message, undefined, undefined);
 
-								return Effect.flatMap(currentTraceId, (traceId) =>
-									Effect.fail(
-										new FetcherError(
-											scrub(error instanceof Error ? error.message : String(error)),
-											safeUrl,
-											undefined,
-											undefined,
-											attempt,
-											{ traceId },
+									return Effect.flatMap(currentTraceId, (traceId) =>
+										Effect.fail(
+											new FetcherError(
+												scrub(error instanceof Error ? error.message : String(error)),
+												safeUrl,
+												undefined,
+												undefined,
+												attempt,
+												{ traceId },
+											),
 										),
-									),
-								);
-							}),
-							Effect.flatMap((response) => {
-								receivedHeaders = response.headers;
-								if (response.status < 200 || response.status >= 300)
-									receivedStatus = response.status;
-								return parseResponse(response, safeUrl, attempt);
-							}),
+									);
+								},
+							),
+							Effect.flatMap((response) =>
+								Effect.gen(function* () {
+									const unfollowed = unfollowedRedirect(response, redirectMode, maxRedirects);
+									if (unfollowed !== undefined) {
+										// Its body is never read: release the connection now.
+										yield* releaseBody(response);
+										return yield* failAttempt(
+											unfollowed,
+											response.status === 0 ? undefined : response.status,
+											response.headers,
+										);
+									}
+									receivedHeaders = response.headers;
+									const retryAfterMs = yield* parseRetryAfterMs(response);
+									if (response.status < 200 || response.status >= 300) {
+										received = { status: response.status, retryAfterMs };
+									}
+									return yield* parseResponse(
+										response,
+										safeUrl,
+										attempt,
+										retryAfterMs,
+										maxErrorBodyChars,
+									);
+								}),
+							),
 						),
-						(eff) => withTimeout(eff, timeout, safeUrl, attempt, () => receivedStatus),
+						(eff) => withTimeout(eff, timeout, safeUrl, attempt, () => received),
 					);
 
 					const traceId = yield* resolveTraceId(receivedHeaders);
@@ -1356,7 +1692,7 @@ export function fetcher<T = unknown>(
 			}),
 		);
 	});
-}
+};
 
 export function get<T = unknown>(
 	url: string,

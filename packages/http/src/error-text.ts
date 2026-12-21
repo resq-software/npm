@@ -1,0 +1,56 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @fileoverview Bounds and cleans upstream response text before it goes into a
+ * fetcher error. A response body is untrusted and can be any size, so error
+ * messages and stored body text are capped, and messages get control and
+ * bidirectional-override characters replaced so a body cannot forge or reorder
+ * log lines.
+ *
+ * @module @resq-systems/http/error-text
+ */
+
+/** Default cap, in characters, for response text kept on a fetcher error. */
+export const DEFAULT_MAX_ERROR_BODY_CHARS = 2_000;
+
+/** Characters of a body included in the message of an unparseable-2xx error. */
+export const MESSAGE_SNIPPET_CHARS = 200;
+
+/**
+ * C0 and C1 control characters, the Unicode line and paragraph separators, and
+ * the bidirectional embedding, override and isolate controls.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point.
+const UNSAFE_IN_LOGS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Returns `text` cut to at most `max` characters, with `...` appended when
+ * anything was cut. `Infinity` keeps the whole text.
+ */
+export const capText = (text: string, max: number): string =>
+	text.length > max ? `${text.slice(0, max)}...` : text;
+
+/**
+ * Prepares upstream text for an error message: replaces each character that
+ * could break or disguise a log line with a space, then caps the result.
+ *
+ * @param text - Untrusted response text.
+ * @param max - Most characters to keep.
+ */
+export const messageExcerpt = (text: string, max: number): string =>
+	capText(text.replace(UNSAFE_IN_LOGS, " "), max);

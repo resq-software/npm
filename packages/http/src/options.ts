@@ -1,0 +1,83 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @fileoverview Validation of the fetcher's numeric options. A `NaN`, a negative
+ * number or an impossible `Infinity` would otherwise retry forever, hang on an
+ * infinite sleep or time out instantly, so the fetcher rejects them before any
+ * request is sent.
+ *
+ * @module @resq-systems/http/options
+ */
+
+/** What a numeric option accepts beyond "a number that is not `NaN` and not negative". */
+interface NumericRule {
+	/** Whole numbers only (besides `Infinity`, when allowed). */
+	readonly integer: boolean;
+	/** Whether `Infinity` is meaningful ("no limit" or "never stop"). */
+	readonly infinite: boolean;
+}
+
+/**
+ * Accepted values per option. `retryDelay` must be finite because an infinite
+ * backoff sleeps forever; `timeout`, `deadline` and `maxRetryAfter` accept
+ * `Infinity` as "no limit".
+ */
+const NUMERIC_RULES = {
+	retries: { integer: true, infinite: true },
+	retryDelay: { integer: false, infinite: false },
+	timeout: { integer: false, infinite: true },
+	deadline: { integer: false, infinite: true },
+	maxRetryAfter: { integer: false, infinite: true },
+	maxErrorBodyChars: { integer: true, infinite: true },
+	maxRedirects: { integer: true, infinite: false },
+} as const satisfies Record<string, NumericRule>;
+
+/** The numeric options the fetcher validates. */
+export type NumericOptionName = keyof typeof NUMERIC_RULES;
+
+const describeRule = (rule: NumericRule): string =>
+	`a non-negative ${rule.integer ? "integer" : "number"}${rule.infinite ? " or Infinity" : ""}`;
+
+const describeValue = (value: unknown): string =>
+	typeof value === "number" ? String(value) : typeof value;
+
+/**
+ * Finds the first numeric option whose value is not accepted.
+ *
+ * @param values - Option values as passed; `undefined` means "use the default".
+ * @returns A message naming the option, what it accepts and what it got, or
+ *   `undefined` when every value is valid.
+ */
+export const findInvalidNumericOption = (
+	values: Readonly<Partial<Record<NumericOptionName, unknown>>>,
+): string | undefined => {
+	for (const name of Object.keys(NUMERIC_RULES) as NumericOptionName[]) {
+		const value = values[name];
+		if (value === undefined) continue;
+		const rule: NumericRule = NUMERIC_RULES[name];
+		const valid =
+			typeof value === "number" &&
+			!Number.isNaN(value) &&
+			value >= 0 &&
+			(Number.isFinite(value) ? !rule.integer || Number.isInteger(value) : rule.infinite);
+		if (!valid) {
+			return `Invalid option "${name}": expected ${describeRule(rule)}, got ${describeValue(value)}`;
+		}
+	}
+	return undefined;
+};
