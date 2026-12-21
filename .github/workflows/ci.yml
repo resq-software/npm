@@ -30,6 +30,7 @@ jobs:
       # Same gap for the repo-local lint rules: a PR that edits only biome-plugins/
       # or their self-test changes no package, yet it changes how every file lints.
       lint_rules: ${{ steps.detect.outputs.lint_rules }}
+      release_scripts: ${{ steps.detect.outputs.release_scripts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,6 +146,16 @@ jobs:
             echo "lint_rules=false" >> "$GITHUB_OUTPUT"
           fi
 
+          # The release tooling's node:test suites, which no package job runs. Like
+          # `examples`, independent of $PACKAGES: a release-script-only PR changes no
+          # package, so a job gated only on `any` would skip them.
+          RELEASE_SCRIPT_CHANGES=$(git diff --name-only "$BASE" HEAD -- 'scripts/release/')
+          if [ "$RELEASE_SCRIPT_CHANGES" != "" ]; then
+            echo "release_scripts=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_scripts=false" >> "$GITHUB_OUTPUT"
+          fi
+
           if echo "$PACKAGES" | node -e "process.exit(JSON.parse(require('fs').readFileSync(0,'utf8')).includes('ui') ? 0 : 1)"; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
@@ -158,7 +169,7 @@ jobs:
   lint:
     name: Lint
     needs: detect
-    if: needs.detect.outputs.any == 'true' || needs.detect.outputs.lint_rules == 'true'
+    if: needs.detect.outputs.any == 'true' || needs.detect.outputs.lint_rules == 'true' || needs.detect.outputs.release_scripts == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,6 +195,11 @@ jobs:
       # ran this guard, so one such file reached master.
       - name: Changelog structure
         run: node scripts/check-changelog-comments.mjs
+      # Nothing else runs these. Two of the release scripts run only inside the
+      # Release workflow on master, where a bug surfaces as a failed publish, and the
+      # trusted-publisher script runs only on a maintainer's machine.
+      - name: Release script tests
+        run: node --test 'scripts/release/*.test.mjs'
 
   # ── Build all changed packages ────────────────────────────────────────
 

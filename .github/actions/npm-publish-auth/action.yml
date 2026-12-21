@@ -1,0 +1,130 @@
+name: npm publish auth
+description: >-
+  Prepares a job to publish to registry.npmjs.org. Publishing authenticates
+  with npm trusted publishing (OIDC). An npm token, when one is given, is kept
+  only as a fallback for packages that trusted publishing cannot cover. Run
+  this after dependencies are installed and after actions/setup-node has put
+  an npm that supports trusted publishing on PATH.
+
+inputs:
+  npm-token:
+    description: >-
+      Optional npm token. When non-empty it is written to ~/.npmrc as a
+      fallback. npm still attempts trusted publishing first for every package,
+      and a successful exchange takes precedence over this token. The token is
+      used only where the exchange fails: a package with no trusted publisher
+      configured, or a package being published for the very first time. Leave
+      it empty to publish through trusted publishing alone.
+    required: false
+    default: ""
+  trusted-workflow:
+    description: >-
+      The workflow filename the packages name as their npm trusted publisher.
+      When the running workflow is a different file, npm's OIDC exchange is
+      expected to fail, so the step says that the publish depends on the token.
+    required: false
+    default: release.yml
+
+outputs:
+  auth-mode:
+    description: >-
+      "trusted-publishing" when no token was given, or
+      "trusted-publishing-with-token-fallback" when one was.
+    value: ${{ steps.auth.outputs.mode }}
+
+runs:
+  using: composite
+  steps:
+    # Trusted publishing needs npm 11.5.1 or later (docs.npmjs.com/trusted-publishers).
+    # Older npm has no OIDC code at all, so it would silently publish with
+    # whatever token is configured, or fail with an unhelpful E404 when there
+    # is none. The ubuntu-latest image ships npm 10.x with its default Node,
+    # which is why the calling workflow pins Node 24 with actions/setup-node.
+    - name: Check npm supports trusted publishing
+      shell: bash
+      env:
+        MIN_NPM_VERSION: 11.5.1
+      run: |
+        set -euo pipefail
+        npm_version="$(npm --version)"
+        node_version="$(node --version)"
+        echo "Using Node ${node_version} with npm ${npm_version}"
+        # The script below is plain JS with nothing meant for the shell, so
+        # the single quotes are deliberate.
+        if ! node -e '
+          const [have, need] = process.argv.slice(1);
+          const parse = (v) => v.split("-")[0].split(".").map(Number);
+          const [a, b] = [parse(have), parse(need)];
+          for (let i = 0; i < 3; i++) {
+            if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1);
+          }
+          // Same core version: a pre-release comes before the release.
+          process.exit(have.includes("-") && !need.includes("-") ? 1 : 0);
+        ' "$npm_version" "$MIN_NPM_VERSION"; then
+          echo "::error::npm ${npm_version} cannot publish with trusted publishing; ${MIN_NPM_VERSION} or later is required. Add actions/setup-node with node-version 24 before this step."
+          exit 1
+        fi
+
+    - name: Configure npm authentication
+      id: auth
+      shell: bash
+      env:
+        NPM_TOKEN: ${{ inputs.npm-token }}
+        TRUSTED_WORKFLOW: ${{ inputs.trusted-workflow }}
+      run: |
+        set -euo pipefail
+        npmrc="$HOME/.npmrc"
+
+        # GitHub sets these two only when the job has `permissions: id-token: write`.
+        # Without them npm skips the OIDC exchange entirely.
+        has_oidc=false
+        if [ "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" != "" ] && [ "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" != "" ]; then
+          has_oidc=true
+        fi
+
+        # Never leave a stale registry.npmjs.org credential behind: npm falls
+        # back to it whenever the OIDC exchange fails, which turns a clear
+        # "not configured" into a confusing E404 from a dead credential.
+        if [ -f "$npmrc" ]; then
+          sed -i -E '\#^//registry\.npmjs\.org/:_(authToken|auth|password)=#d' "$npmrc"
+        fi
+
+        if [ "$NPM_TOKEN" != "" ]; then
+          umask 077
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" >> "$npmrc"
+          # umask only covers a file this step creates; tighten one that existed.
+          chmod 600 "$npmrc"
+          mode=trusted-publishing-with-token-fallback
+          summary="Trusted publishing first; the npm token is used only for packages where the OIDC exchange fails."
+        else
+          mode=trusted-publishing
+          summary="Trusted publishing only; no npm token is configured."
+        fi
+
+        if [ "$has_oidc" != "true" ]; then
+          if [ "$mode" = "trusted-publishing" ]; then
+            echo "::error::This job has no OIDC credentials (it needs 'permissions: id-token: write') and no npm token, so nothing can authenticate the publish."
+            exit 1
+          fi
+          echo "::warning::This job has no OIDC credentials (it needs 'permissions: id-token: write'), so every package will publish with the npm token."
+          summary="No OIDC credentials; every package publishes with the npm token."
+        fi
+
+        # npm validates the workflow file that started the run, which
+        # GITHUB_WORKFLOW_REF names: owner/repo/.github/workflows/<file>@<ref>.
+        workflow_ref="${GITHUB_WORKFLOW_REF:-}"
+        workflow_file="${workflow_ref%%@*}"
+        workflow_file="${workflow_file##*/}"
+        if [ "$workflow_file" != "" ] && [ "$workflow_file" != "$TRUSTED_WORKFLOW" ]; then
+          if [ "$NPM_TOKEN" != "" ]; then
+            echo "::notice::The packages trust ${TRUSTED_WORKFLOW}, not ${workflow_file}, so this run is expected to publish with the npm token."
+            summary="${summary} The packages trust ${TRUSTED_WORKFLOW}, not ${workflow_file}, so expect the token to be used."
+          else
+            echo "::warning::The packages trust ${TRUSTED_WORKFLOW}, not ${workflow_file}, and no npm token is set. The publish will fail unless the package also names ${workflow_file} as a trusted publisher. See .github/RELEASING.md."
+            summary="${summary} The packages trust ${TRUSTED_WORKFLOW}, not ${workflow_file}, and there is no token to fall back to."
+          fi
+        fi
+
+        echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+        echo "npm auth: ${summary}"
+        echo "**npm auth:** ${summary}" >> "$GITHUB_STEP_SUMMARY"

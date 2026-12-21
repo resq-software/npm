@@ -66,6 +66,7 @@ Bump types: `patch` (bug fix), `minor` (new feature), `major` (breaking change).
 
 - [Contributing Guide](.github/CONTRIBUTING.md)
 - [Development Guide](.github/DEVELOPMENT.md)
+- [Releasing](.github/RELEASING.md) — npm trusted publishing setup, the token fallback, recovering a failed publish
 - [Code Style](CODE_STYLE.md) — JSDoc, comments, `#region`, file headers
 - [Style Guide](design/STYLE_GUIDE.md) — visual design system
 - [Vehicle Telemetry Instruments](design/VEHICLE_TELEMETRY_INSTRUMENTS.md) — air/ground/sea instrument inventory, data-shape contracts, package placement
