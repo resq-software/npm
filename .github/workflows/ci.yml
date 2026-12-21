@@ -178,6 +178,12 @@ jobs:
         run: node scripts/check-biome-plugins.mjs
       - name: "No workspace: protocol in published deps"
         run: node scripts/check-no-workspace-protocol.mjs
+      # The local copyright hook prepends a licence comment to CHANGELOG.md files.
+      # Committed by mistake, that pushes "# Changelog" off the first line, where
+      # `changeset version` inserts release notes. Until now only `bun run lint`
+      # ran this guard, so one such file reached master.
+      - name: Changelog structure
+        run: node scripts/check-changelog-comments.mjs
 
   # ── Build all changed packages ────────────────────────────────────────
 
