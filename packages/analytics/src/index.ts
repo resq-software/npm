@@ -315,7 +315,14 @@ const primitivesOnly = (
 	const out: Record<string, string | number | boolean> = {};
 	for (const [k, v] of Object.entries(props)) {
 		if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-			out[k] = v;
+			// defineProperty, not `out[k] = v`: assigning `__proto__` hits the
+			// inherited setter and silently drops the param.
+			Object.defineProperty(out, k, {
+				value: v,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
 		}
 	}
 	return out;
