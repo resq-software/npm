@@ -247,9 +247,6 @@ const pushBounded = <T>(buffer: T[], item: T): void => {
  */
 type ProviderOutcome = "started" | "stood-down";
 
-const standDown = (result: PromiseSettledResult<ProviderOutcome>): boolean =>
-	result.status === "fulfilled" && result.value === "stood-down";
-
 const isBrowser = (): boolean => typeof window !== "undefined";
 
 /**
@@ -358,6 +355,14 @@ export class Analytics {
 	#ga4Started = false;
 	/** True while the `posthog-js` import / `posthog.init` of the live boot is in flight. */
 	#phPending = false;
+	/** The current PostHog start-up cycle of the running boot. */
+	#phTask: Promise<ProviderOutcome> | null = null;
+	/** The current GA4 start-up cycle of the running boot. */
+	#gaTask: Promise<ProviderOutcome> | null = null;
+	/** PostHog stood down while consent was withdrawn: a grant must restart it. */
+	#phParked = false;
+	/** GA4 stood down while consent was withdrawn: a grant must restart it. */
+	#gaParked = false;
 	/** True from boot until the live boot has queued GA4's consent/js/config commands. */
 	#gaPending = false;
 	/** PostHog operations received while PostHog was still loading, oldest first. */
@@ -448,6 +453,7 @@ export class Analytics {
 		if (!this.#config) return Promise.resolve();
 		if (this.#bootPromise) {
 			this.#resume();
+			this.#restartParked(this.#config, this.#epoch);
 			return this.#bootPromise;
 		}
 		return this.#boot();
@@ -545,43 +551,45 @@ export class Analytics {
 	 * State model: each provider start-up settles as `"started"`/`"failed"` (final
 	 * for this boot, its pending flag clears and its buffer drains or is dropped)
 	 * or `"stood-down"` (consent was withdrawn before it could act, so it did
-	 * nothing and stays pending). When the settlements arrive and consent is
-	 * granted again, only the stood-down providers are started again, so after
-	 * any deny / re-grant interleaving every configured provider is started
-	 * exactly once. A provider that failed is never retried by this boot.
+	 * nothing and stays pending). Each provider runs its own cycle
+	 * ({@link #driveProvider}): a stand-down while consent is granted again
+	 * restarts at once, and a stand-down while consent is still withdrawn parks
+	 * the provider until {@link grantConsent} restarts it ({@link #restartParked}),
+	 * without waiting for the other provider to settle. After any deny / re-grant
+	 * interleaving every configured provider is therefore started exactly once.
+	 * A provider that failed is never retried by this boot.
 	 */
 	async #bootstrap(config: AnalyticsConfig, epoch: number): Promise<void> {
 		if (config.disabled || !isBrowser()) return;
 		this.#phPending = Boolean(config.posthog);
 		this.#gaPending = Boolean(config.ga4);
+		this.#phParked = false;
+		this.#gaParked = false;
 		// The providers start independently: a slow or failing `posthog-js` import
 		// must neither delay GA4 nor leave it receiving events without js/config.
-		let [posthogResult, ga4Result] = await Promise.allSettled([
-			this.#initPostHog(config, epoch),
-			this.#startGa4(config, epoch),
-		]);
+		// Each one runs its own start / stand-down / restart cycle, so a provider
+		// that stood down is restarted by the next grant without waiting for the
+		// other provider's start-up to settle.
+		const initialPh: Promise<ProviderOutcome> = this.#driveProvider("posthog", config, epoch);
+		const initialGa: Promise<ProviderOutcome> = this.#driveProvider("ga4", config, epoch);
+		this.#phTask = initialPh;
+		this.#gaTask = initialGa;
+		this.#observe(initialPh);
+		this.#observe(initialGa);
+		let posthogResult: PromiseSettledResult<ProviderOutcome>;
+		let ga4Result: PromiseSettledResult<ProviderOutcome>;
 		for (;;) {
+			const phTask: Promise<ProviderOutcome> = this.#phTask ?? initialPh;
+			const gaTask: Promise<ProviderOutcome> = this.#gaTask ?? initialGa;
+			[posthogResult, ga4Result] = await Promise.allSettled([phTask, gaTask]);
 			// {@link reset} ran while a provider was loading: this boot belongs to a
 			// discarded configuration, so it must not touch the (now reset) instance.
 			if (epoch !== this.#epoch) return;
-			if (this.consent !== "granted") break;
-			const restartPostHog = standDown(posthogResult);
-			const restartGa4 = standDown(ga4Result);
-			if (!restartPostHog && !restartGa4) break;
-			// Consent was withdrawn while a provider was starting and has since been
-			// granted again: start the providers that stood down.
-			[posthogResult, ga4Result] = await Promise.allSettled([
-				restartPostHog
-					? this.#initPostHog(config, epoch)
-					: posthogResult.status === "fulfilled"
-						? posthogResult.value
-						: Promise.reject(posthogResult.reason),
-				restartGa4
-					? this.#startGa4(config, epoch)
-					: ga4Result.status === "fulfilled"
-						? ga4Result.value
-						: Promise.reject(ga4Result.reason),
-			]);
+			// A re-grant restarted a stood-down provider while the other was still
+			// settling: wait for the replacement too.
+			if (phTask !== this.#phTask || gaTask !== this.#gaTask) continue;
+			if (this.consent === "granted" && this.#restartParked(config, epoch)) continue;
+			break;
 		}
 		if (this.consent !== "granted") {
 			// Declined and not re-granted: forget this boot and let a later
@@ -594,6 +602,63 @@ export class Analytics {
 		}
 		if (posthogResult.status === "rejected") throw posthogResult.reason;
 		if (ga4Result.status === "rejected") throw ga4Result.reason;
+	}
+
+	/**
+	 * Run one provider's start-up for a boot until it started, failed, or stood
+	 * down with consent still withdrawn. A stand-down while consent is granted
+	 * again is restarted at once; a stand-down while consent is withdrawn parks
+	 * the provider until {@link grantConsent} restarts it.
+	 */
+	async #driveProvider(
+		name: "posthog" | "ga4",
+		config: AnalyticsConfig,
+		epoch: number,
+	): Promise<ProviderOutcome> {
+		for (;;) {
+			const outcome =
+				name === "posthog"
+					? await this.#initPostHog(config, epoch)
+					: await this.#startGa4(config, epoch);
+			if (outcome !== "stood-down" || epoch !== this.#epoch) return outcome;
+			if (this.consent !== "granted") {
+				if (name === "posthog") this.#phParked = true;
+				else this.#gaParked = true;
+				return outcome;
+			}
+		}
+	}
+
+	/**
+	 * Start again every provider parked by a withdrawal, now that consent is
+	 * granted. Each restarts on its own: neither waits for the other's start-up.
+	 *
+	 * @returns Whether any provider was restarted.
+	 */
+	#restartParked(config: AnalyticsConfig, epoch: number): boolean {
+		let restarted = false;
+		if (this.#phParked) {
+			this.#phParked = false;
+			this.#phTask = this.#driveProvider("posthog", config, epoch);
+			this.#observe(this.#phTask);
+			restarted = true;
+		}
+		if (this.#gaParked) {
+			this.#gaParked = false;
+			this.#gaTask = this.#driveProvider("ga4", config, epoch);
+			this.#observe(this.#gaTask);
+			restarted = true;
+		}
+		return restarted;
+	}
+
+	/**
+	 * Mark a provider task as observed so a rejection that settles before
+	 * {@link #bootstrap} next awaits it is not reported as unhandled. The outcome
+	 * is still read, and rethrown, from the task itself.
+	 */
+	#observe(task: Promise<ProviderOutcome>): void {
+		task.catch(() => undefined);
 	}
 
 	/** Start GA4 for a boot, independently of PostHog. */
@@ -829,6 +894,10 @@ export class Analytics {
 		this.#posthog = null;
 		this.#initPromise = null;
 		this.#bootPromise = null;
+		this.#phTask = null;
+		this.#gaTask = null;
+		this.#phParked = false;
+		this.#gaParked = false;
 		this.#ga4Started = false;
 		this.#phPending = false;
 		this.#gaPending = false;

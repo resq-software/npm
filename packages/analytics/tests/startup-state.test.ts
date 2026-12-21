@@ -173,6 +173,80 @@ describe("consent deny and re-grant while booting", () => {
 	});
 });
 
+describe("independent provider restart after a re-grant", () => {
+	it("restarts GA4 and flushes its buffered events while the PostHog import is still pending", async () => {
+		const seen: unknown[][] = [];
+		const { scripts } = installBrowser({ gtag: (...args: unknown[]) => void seen.push(args) });
+		const { Analytics, release } = await freshAnalytics(true);
+		const a = new Analytics({ consentStore: memoryStore() });
+		const booting = a.init(BOTH);
+		a.denyConsent();
+		await ticks(2); // GA4 observed the denial and stood down
+		const regrant = a.grantConsent();
+		a.track("after-regrant");
+		await ticks(6);
+		// The PostHog import has not settled, yet GA4 must already be running.
+		expect(posthogModule.client.init).not.toHaveBeenCalled();
+		expect(scripts).toHaveLength(1);
+		expect(seen.map((c) => c[0]).filter((v) => v !== "consent")).toEqual(["js", "config", "event"]);
+		expect(seen.find((c) => c[0] === "event")?.[1]).toBe("after-regrant");
+		release();
+		await Promise.all([booting, regrant]);
+		expect(posthogModule.client.init).toHaveBeenCalledTimes(1);
+		expect(scripts).toHaveLength(1);
+		expect(seen.filter((c) => c[0] === "config")).toHaveLength(1);
+	});
+
+	it("restarts both providers after a denial that settled both of them", async () => {
+		const seen: unknown[][] = [];
+		const { scripts } = installBrowser({ gtag: (...args: unknown[]) => void seen.push(args) });
+		const { Analytics, release } = await freshAnalytics(true);
+		const a = new Analytics({ consentStore: memoryStore() });
+		const booting = a.init(BOTH);
+		a.denyConsent();
+		await ticks(2);
+		release();
+		await ticks(6); // PostHog stood down as well
+		expect(posthogModule.client.init).not.toHaveBeenCalled();
+		const regrant = a.grantConsent();
+		a.track("late");
+		await Promise.all([booting, regrant]);
+		expect(posthogModule.client.init).toHaveBeenCalledTimes(1);
+		expect(posthogModule.client.capture).toHaveBeenCalledWith("late", undefined);
+		expect(scripts).toHaveLength(1);
+		expect(seen.filter((c) => c[0] === "config")).toHaveLength(1);
+	});
+
+	it("does not leave a restarted GA4 failure unhandled while the PostHog import is pending", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			installBrowser({
+				gtag: (...args: unknown[]) => {
+					if (args[0] === "config") throw new Error("gtag exploded");
+				},
+			});
+			const { Analytics, release } = await freshAnalytics(true);
+			const a = new Analytics({ consentStore: memoryStore() });
+			const booting = a.init(BOTH);
+			booting.catch(() => undefined);
+			a.denyConsent();
+			await ticks(2);
+			const regrant = a.grantConsent();
+			regrant.catch(() => undefined);
+			await ticks(6);
+			// Let the runtime flush any unhandled-rejection report.
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(unhandled).toEqual([]);
+			release();
+			await expect(regrant).rejects.toThrow("gtag exploded");
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+});
+
 describe("buffered replay", () => {
 	it("keeps replaying GA4 operations after one of them throws", async () => {
 		const seen: unknown[][] = [];
