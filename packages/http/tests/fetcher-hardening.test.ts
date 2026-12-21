@@ -78,6 +78,9 @@ const failure = (
 	layer: Layer.Layer<HttpClient.HttpClient>,
 ) => Effect.runPromise(Effect.flip(Effect.provide(effect, layer)));
 
+/** The request's exact origin, for routing in mock transports. */
+const originOf = (req: HttpClientRequest.HttpClientRequest) => new URL(req.url).origin;
+
 const header = (req: HttpClientRequest.HttpClientRequest | undefined, name: string) =>
 	req?.headers[name.toLowerCase()];
 
@@ -201,6 +204,14 @@ describe("fetcher – baseUrl", () => {
 		expect(onError).toHaveBeenCalledTimes(1);
 	});
 
+	it("trims trailing slashes in linear time, whatever the base looks like", async () => {
+		const { requests, layer } = recordingClient(okJson);
+		// A `/\/+$/` regex backtracks quadratically on a long slash run followed by more text.
+		const base = `https://api.test/${"/".repeat(200_000)}v1`;
+		await run(fetcher("/x", "GET", { baseUrl: `${base}///` }), layer);
+		expect(requests[0]?.url.endsWith("/v1/x")).toBe(true);
+	}, 2_000);
+
 	it("turns a throwing base function into a FetcherError with the cause attached", async () => {
 		const { layer } = recordingClient(okJson);
 		const boom = new Error("config missing");
@@ -298,7 +309,7 @@ describe("fetcher – originHeaders", () => {
 
 	it("scopes headers per origin across a redirect between two configured origins", async () => {
 		const { requests, layer } = recordingClient((req) =>
-			req.url.startsWith("https://a.test") ? redirectTo(req, "https://b.test/y") : okJson(req),
+			originOf(req) === "https://a.test" ? redirectTo(req, "https://b.test/y") : okJson(req),
 		);
 		await run(
 			fetcher("https://a.test/x", "GET", {
@@ -340,7 +351,7 @@ describe("fetcher – originHeaders", () => {
 describe("fetcher – host lists on redirects", () => {
 	it("refuses a hop to a host that is not allowed, before requesting it, and never retries", async () => {
 		const { requests, layer } = recordingClient((req) =>
-			req.url.startsWith("https://api.test")
+			originOf(req) === "https://api.test"
 				? redirectTo(req, "https://evil.test/steal")
 				: okJson(req),
 		);
@@ -364,7 +375,7 @@ describe("fetcher – host lists on redirects", () => {
 
 	it("refuses a hop to a blocked host", async () => {
 		const { requests, layer } = recordingClient((req) =>
-			req.url.startsWith("https://api.test")
+			originOf(req) === "https://api.test"
 				? redirectTo(req, "http://127.0.0.1/admin")
 				: okJson(req),
 		);
@@ -862,7 +873,7 @@ describe("fetcher – host lists judge the URL the client sends", () => {
 		const requests: string[] = [];
 		const base = HttpClient.make((req) => {
 			requests.push(req.url);
-			return req.url.startsWith("http://gw.test")
+			return originOf(req) === "http://gw.test"
 				? redirectTo(req, "http://localhost/admin")
 				: okJson(req);
 		});

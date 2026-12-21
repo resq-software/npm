@@ -108,6 +108,17 @@ const PLACEHOLDER_ORIGIN = "http://localhost";
 /** Fallback base URL on the server when neither env variable is set. */
 const DEFAULT_SERVER_BASE_URL = "http://localhost:5173";
 
+/**
+ * Removes every trailing `char` in linear time. A `/x+$/` regex backtracks
+ * quadratically on a long run of `x` followed by something else, and these
+ * strings come from callers.
+ */
+const trimTrailing = (value: string, char: string): string => {
+	let end = value.length;
+	while (end > 0 && value[end - 1] === char) end--;
+	return end === value.length ? value : value.slice(0, end);
+};
+
 /** Whether `input` names its own `http:`/`https:` scheme (case-insensitive, any slashes). */
 export const isAbsoluteHttpUrl = (input: string): boolean => /^https?:/i.test(input);
 
@@ -194,7 +205,7 @@ export const resolveBaseUrl = (
 	| { readonly ok: false; readonly reason: string } => {
 	const chosen =
 		typeof option === "function" ? (option() ?? defaultBaseUrl()) : (option ?? defaultBaseUrl());
-	const base = chosen.replace(/\/+$/, "");
+	const base = trimTrailing(chosen, "/");
 	if (base === "") return { ok: true, base };
 	if (!isAbsoluteHttpUrl(base) || !canParse(base)) {
 		return { ok: false, reason: "base URL must be an absolute http(s) URL" };
@@ -293,7 +304,7 @@ const normaliseHost = (hostname: string, mode: "allow" | "block"): string => {
 	// spelling such as "localhost.." can never slip past a block entry. Allow matching
 	// is strict: exactly one root-label dot is a valid FQDN spelling, so "example.com.."
 	// (not a DNS name) does not satisfy an allow entry.
-	return mode === "allow" ? bare.replace(/\.$/, "") : bare.replace(/\.+$/, "");
+	return mode === "allow" ? bare.replace(/\.$/, "") : trimTrailing(bare, ".");
 };
 
 /**
