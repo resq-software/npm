@@ -29,10 +29,13 @@ release. Statements about today's behaviour were checked against the code at
 Effect's `HttpClient` already sends requests, follows redirects, retries and traces.
 This package exists for what it adds on top: defaults that are safe to leave on,
 failures callers can handle without reading messages, bounded use of memory and
-time, and nothing private in logs or spans. Everything below serves one of those
-four aims. Features that Effect already provides and that compose with the fetcher
-(circuit breakers, rate limiters, semaphores, caches) stay in Effect; see
-[Not doing](#not-doing).
+time, and nothing private in logs or spans. Every safety or limits item below
+serves one of those four aims; 3.4 to 3.6 also add ergonomics (typed calls, shared
+defaults, test helpers) on the same internal path, so they inherit the same rules. Bounded applies across calls too: an opt-in retry budget and per-origin
+limit (3.4) keep many clients from flooding a service that is struggling, which
+matters for systems on intermittent connections. Features that Effect already
+provides and that compose with the fetcher from outside (circuit breakers, rate
+limiters, caches) stay in Effect; see [Not doing](#not-doing).
 
 ## Decisions taken
 
@@ -76,7 +79,7 @@ The `future` flags, all removed in 4.0:
 | `strictRetry` | §3, §4 |
 | `strictBody` | §6 |
 | `boundedDefaults` | §8 |
-| `terminalOnError` | §7 |
+| `terminalOnError` | §7, including the isolation of a throw from `onError` or `retryOn` |
 | `checkedRedirects` | §10 |
 | `strictUrls` | §11 |
 
@@ -108,18 +111,38 @@ These change no documented behaviour, so they ship as patches.
    For `FormData` the caller's header is dropped, so the runtime's boundary stays.
 7. **Body-encoding failures report attempt `0`**: the form-mismatch error and the
    serialisation failure. They report `1`, like every other pre-flight failure.
-8. **Documentation.**
+8. **A throwing `onError` or `retryOn` puts its exception in the span exit.**
+   `withSanitizedSpan` maps only typed failures, so a callback that throws an error
+   quoting the upstream body (`HTTP 500: {…}`) ends the package span with that
+   text. The span now ends with a fixed phrase for any cause other than an
+   interruption; the caller still receives the original cause.
+9. **Documentation.**
    - `head()`, `204` and empty `2xx` responses resolve to `null`. `head()`'s doc
      promises content-length probing, which the current API cannot do.
    - `null` and `undefined` both mean "no body".
+   - An async `onError` is not awaited, so a rejection from it goes unhandled; the
+     callback is typed `=> void`.
    - Each retry restarts the redirect chain, so the bound is attempts × hops.
    - A "Composing with Effect" section:
      - one layer owns retries, since an Effect retry around the fetcher multiplies
        attempts;
-     - a client built with `withCircuitBreaker` or `withRateLimiter` carries the
-       combinator's error in its type, so it does not satisfy the `HttpClient`
-       service without a cast (3.3 adds a typed helper), and until `strictRetry` or
-       4.0 its errors are retried unless `retryOn` refuses them;
+     - a client built with `withCircuitBreaker`, or with `withRateLimiter` without
+       `failsWith: "HttpClientError"`, carries the combinator's error in its type,
+       so it does not satisfy the `HttpClient` service without a cast (3.3 adds a
+       typed helper). With `failsWith: "HttpClientError"` the limiter's failures
+       arrive as a `TransportError` whose `cause` is the `RateLimiterError`. Until
+       `strictRetry` or 4.0 these errors are retried unless `retryOn` refuses
+       them;
+     - a client-level breaker sees only response headers, so a body that stalls
+       never counts against it. The breaker recipe wraps the whole call in
+       `breaker.execute` with a classifier over the fetcher's errors (failures:
+       transport, timeout, deadline, `5xx`, `408`, `429`; ignored: other `4xx`,
+       validation, aborted);
+     - `withRateLimiter` retries `429` itself, without limit unless `times` is set,
+       so the recipe sets `times: 0` and leaves `429` to the fetcher's `Retry-After`
+       rules; a limiter's wait counts against `timeout`;
+     - a client-level `mapRequest` that rewrites the URL is checked against host
+       lists only when host lists are set;
      - on a cross-origin redirect hop, `fetch` and Effect's redirect follower drop
        `Authorization`, but other headers, whether from `headers` or from a
        client-level `mapRequest` (an `x-api-key`, say), go to every hop, so
@@ -137,9 +160,28 @@ option or a `future` flag.
   is the 4.0 class name without `Fetcher` and `Error`, in kebab case: `status`,
   `timeout`, `deadline`, `transport`, `parse`, `too-large`, `aborted` or
   `rejected`, and `validation` on `FetcherValidationError`. The fields those
-  classes add (`reason`, `limit`, `received`, `source`, `contentType`) arrive on
+  classes add (`reason`, `limit`, `received`, `source`, `contentType`, `timeoutMs`,
+  `deadlineMs`, `abortReason`) arrive on
   `FetcherError` at the same time, set for the kinds that use them, so code written
   against `kind` moves to the classes without new logic.
+- **Structured validation issues.** `FetcherValidationError` gains `issues` and
+  `issuesTruncated`, built from Effect's `SchemaIssue` tree with fixed limits (64
+  issues, depth 32, 8,192 nodes). Depth counts issue-tree nodes, about two per
+  nesting level, and a cut at the depth limit can leave no issues, so the
+  traversal then emits one `truncated` issue. Each
+  issue is `{ path, code, expected?, summary }`. `code` is a closed set
+  (`invalid_type`, `invalid_value`, `check_failed`, `missing_key`,
+  `unexpected_key`, `forbidden`, `one_of`, `truncated`), and `summary` is fixed
+  text per code. Input values and custom filter messages never appear, and
+  property keys the schema does not declare (record and excess keys) show as
+  `[key]`. `problems` is unchanged: it carries no input values by default, but it
+  can include input-derived keys and custom message text, so `issues` is the field
+  to log. A `validation: { errors: "first" | "all" }` option (default `"first"`,
+  as today) collects every issue instead of the first. With `"first"` a huge
+  failing body costs bounded work. With `"all"`, Effect's decoder builds every
+  issue before the package's limits apply (50,000 for a 50,000-element array), so
+  the cost grows with the number of issues, and `problems`, which would otherwise
+  grow to megabytes, is capped at 8 KiB.
 - **`idempotencyKey`** and **`DEFAULT_RETRY_STATUSES`** (§3, §4).
 - **Cancellation.** `signal` is accepted today but documented as not wired:
   aborting it cancels nothing, whether headers are pending, the body is stalled or a
@@ -147,8 +189,8 @@ option or a `future` flag.
   - racing the whole run against the signal, inside the span, so it covers
     attempts, sleeps and body reads;
   - checking `signal.aborted` before the first attempt, so nothing is sent;
-  - failing with a typed, final `kind: "aborted"` carrying `signal.reason`, which is
-    distinct from a timeout;
+  - failing with a typed, final `kind: "aborted"` carrying `signal.reason` as
+    `abortReason`, which is distinct from a timeout;
   - removing the listener on completion, so long-lived signals do not leak;
   - saying so in the changelog: the option is documented as inert today, so a call
     whose signal is already aborted, or fires, now fails where it used to
@@ -167,6 +209,11 @@ option or a `future` flag.
   - A response with no body (`204`, `205`, `HEAD`, `Content-Length: 0`) is read as
     empty. Effect's body stream fails with `EmptyBodyError` when there is no body,
     so the reader must not treat that as a read failure.
+  - The counting reader becomes the only body reader. It reads the body once,
+    caches the bytes or the failure (a `too-large` failure included), and derives
+    text and JSON from those bytes. Effect's own readers are not used: they are
+    unbounded, and they cannot be mixed with the stream (reading `.stream` after
+    `.text` is a defect, not a typed failure).
   - Both are unbounded by default in 3.x; §8 sets 4.0 defaults.
 - **Backoff shaping.** Today the delay is `retryDelay × 2ⁿ`, raised to `Retry-After`,
   with no jitter and no cap; at large `n` it overflows to `Infinity`. New options:
@@ -177,9 +224,24 @@ option or a `future` flag.
   `Retry-After`, and `maxRetryAfter` keeps its meaning (a longer `Retry-After`
   ends the retries).
 - **Callbacks.** `onAttemptError(error, { attempt, retriesLeft, willRetry })` fires
-  once per failed attempt of any kind. `onRetry({ attempt, nextAttempt, delayMs,
-  error })` fires before each backoff sleep. Both run inside the sanitised span and
-  receive redacted errors.
+  once per failed attempt of any kind; `willRetry` is computed after the retry
+  decision, the deadline check and the retry budget (3.4), so it is never wrong. `onRetry({ attempt, nextAttempt, delayMs,
+  error })` fires before each backoff sleep. Rules for these and every later hook:
+  - hooks observe; they cannot change the request, URL, method, body or headers. A
+    rewrite after pre-flight could slip past the host lists, and a header added by
+    a hook would go to every hop, cross-origin ones included. Request shaping stays
+    with `headers`, `originHeaders`, `baseUrl` and a client-level `mapRequest`;
+  - a hook may return nothing or an `Effect<void>` that needs no services; services
+    are captured when the hook is created, so the call's requirement stays
+    `HttpClient`;
+  - hooks run inside the package span and count against `deadline`, not `timeout`;
+  - a failure, defect or exception in a new hook is caught, recorded on the span by
+    hook name only, and never changes the call's outcome; interruption always
+    propagates. `onError` and `retryOn` keep today's behaviour, where a throw
+    propagates, until 4.0 or `future.terminalOnError` (§7);
+  - errors handed to hooks have redacted URLs, but until 4.0, or until
+    `future.bodyFreeMessages` is set, their messages and `responseData` still
+    carry body text, as `onError`'s do today.
 - **Request body types.** `bodyType: "raw"` sends a string, `Uint8Array`,
   `ArrayBuffer` or `Blob` as it is: these can be sent again on a retry, unlike a
   stream. `bodyType: "urlencoded"` sends `URLSearchParams` or a plain record.
@@ -189,9 +251,11 @@ option or a `future` flag.
   span, honouring `TracerPropagationEnabled`; otherwise distributed traces would
   break at every call.
 - **A typed helper for combinator clients.** A client built with
-  `withCircuitBreaker` or `withRateLimiter` carries the combinator's error in its
-  type, so it cannot be provided as the `HttpClient` service without a cast. The
-  helper provides it and keeps the combinator's error recognisable (§4).
+  `withCircuitBreaker`, or with `withRateLimiter` without `failsWith`, carries the
+  combinator's error in its type, so it cannot be provided as the `HttpClient`
+  service without a cast. The helper provides it and keeps the combinator's error
+  recognisable (§4), including a `RateLimiterError` that arrives as the `cause` of
+  a `TransportError` under `failsWith: "HttpClientError"`.
 - **The `future` flags** in the table above.
 
 ## 3.4 — responses and clients
@@ -199,14 +263,16 @@ option or a `future` flag.
 Additive.
 
 - **Response metadata.** `getResponse`, `postResponse`, … and `headResponse` resolve
-  to a `FetcherResponse<T>`:
+  to a `FetcherResponse<T, S extends number = number>`; the verbs use the default
+  `S`, and 3.6 sets it to the declared status:
 
   | Field | Meaning |
   |---|---|
   | `data` | the decoded body |
-  | `status` | the final status |
+  | `status` | the final status, typed `S` |
   | `headers` | Effect's `Headers`: values stay readable, and Effect's `Redactable` masks the redacted names when the value is inspected |
   | `url` | the redacted request URL |
+  | `finalUrl`, `redirected` | the redacted URL of the last hop, and whether a redirect was followed: from the last hop's request when the package follows, from the Web response when the transport follows, and otherwise the request URL with `redirected: false`; the raw response URL is never exposed |
   | `durationMs` | the whole call, backoff included |
   | `attempts` | attempts made |
   | `traceId` | when one was resolved |
@@ -216,7 +282,8 @@ Additive.
 - **`responseType`**: `"json"` (default), `"text"`, `"bytes"` or `"void"`. Today a
   text or binary `2xx` body fails with a JSON parse error, so there is no way to
   fetch one. `"void"` skips reading and releases the connection. Every type honours
-  `maxResponseBytes`.
+  `maxResponseBytes`. `"text"` honours a valid `charset` label and falls back to
+  UTF-8; Effect's own reader decodes every body as UTF-8.
 - **Headers on status errors.** A status error carries an allow-list of response
   headers (`etag`, `last-modified`, `location`, `retry-after`, `link`,
   `cache-control`, `content-type`; matched exactly, ignoring case). `location` and
@@ -231,7 +298,41 @@ Additive.
   - when both set `allowedHosts`, a host must be on both lists;
   - `headers` merge with names compared ignoring case, and `originHeaders` merge
     per origin; the call wins on a clash;
-  - every other option, callbacks included, is replaced by the call's value.
+  - observer hooks compose: the default's runs first, then the call's. `onError`
+    joins them from the release in which it follows the hook rules (4.0, or
+    `future.terminalOnError`); until then it is replaced;
+  - resilience policies (below) stack, and a call cannot remove the default's;
+  - `future` merges per flag: a call can turn a flag on, not off;
+  - signals combine, so either one aborts the call;
+  - `idempotencyKey: true` makes a new key for every call; a key is never shared;
+  - every other option, `retryOn` included, is replaced by the call's value.
+- **Hooks.** `onAttempt({ attempt, method, url })` fires before each send, with the
+  redacted URL. `onSettled({ outcome, attempts, durationMs, status?, error? })`
+  fires exactly once per call, with `outcome` `"success"`, `"failure"` or
+  `"interrupted"`. Both follow the 3.3 hook rules.
+- **Retry budget.** `retryBudget({ ratio, initial, max })` builds a token bucket
+  shared by every call given it. Each successful call adds `ratio` tokens and each
+  retry takes one. An empty bucket vetoes the retry, and the call fails with its
+  last error, noted on the span. The check runs after the retry decision and
+  before the sleep, so a budget can only remove retries, never add one, and
+  `retryOn` cannot override it. A budget inside `retryOn` does not work: `retryOn`
+  runs before the `maxRetryAfter` and deadline checks and never sees a success. In
+  a test, 40 concurrent calls with `retries: 3` against a service that always
+  returned `503` sent 160 requests without a budget, 45 with `initial: 5, max: 10`,
+  and 50 with the proposed defaults. A call earns tokens only when its final status
+  is not one the package would retry, so a `503` returned as a 3.6 result after the
+  retries run out earns nothing.
+- **Per-origin limit.** `originLimit({ concurrency, maxQueue })` caps concurrent
+  attempts per origin with one `Semaphore` per origin. A permit covers one attempt,
+  redirect hops and the body read included, and is released before the backoff
+  sleep. It is keyed by the first request's origin; hops to other origins are not
+  limited. Waiting for a permit counts against `deadline`, not `timeout`.
+  `maxQueue` defaults to 1,000, so waiting is bounded even without a deadline; past
+  it the call fails as `kind: "rejected"`, `reason: "concurrency-limited"`.
+  A semaphore around the whole call would hold permits through backoff, and one on
+  the client releases when the headers arrive, before the body is read.
+- Both policies use only Effect's stable `Ref` and `Semaphore`, so they ship from
+  the root export. Their state lives in one process.
 - **`request({ method, url, body, params, ...options })`**: the options-object entry
   point, with the same result as the verbs. `del()` and `options()` keep their
   signatures and take a body as `options.body`. A `DELETE` or `OPTIONS` body given
@@ -240,19 +341,108 @@ Additive.
 - **`@resq-systems/http/testing`**: a mock-client `Layer`, response helpers and a
   loopback-server helper, for consumers' tests and the package's own.
 
-## 3.5 — streaming
+## 3.5 — streaming and lazy bodies
 
-Additive. `getStream` resolves to `Stream<Uint8Array>` and needs a `Scope`, so the
-caller owns the connection. Returning a stream from the current per-attempt scope
-fails once that scope closes, so the type has to make the caller hold it. Rules:
+Additive. `withResponse(url, options, (res) => effect)` runs the headers phase as
+the verbs do, retries included, then hands `res` to the callback and closes the
+connection when the callback ends, however it ends. `res` has `status`, `headers`,
+`url`, `finalUrl`, `redirected`, `header(name)`, and the readers `bytes()`,
+`text()`, `json()`, `valid(schema)` and `stream`. The readers share the 3.3
+counting reader, so the body is read once and `maxResponseBytes` applies once.
+`stream` cannot be mixed with the others: a read after it fails as
+`kind: "rejected"`, `reason: "body-consumed"`. Effect does not stop a handle from
+being used after its scope closes, so the handle holds a closed flag that the scope
+finalizer sets, and every reader checks it before touching the cache: a read after
+the callback has ended fails as `kind: "rejected"`, `reason: "response-closed"`.
+Both are final. A non-2xx status still fails in the headers phase, so the retry
+rules are unchanged. The callback's result is held outside the package span, as
+the 3.2.x fix does for the decoded body, so it never reaches a span exit.
 
-- `timeout` covers the response headers only;
-- the call is not retried once the first byte has arrived;
+`getStream` resolves to `Stream<Uint8Array>` and needs a `Scope`, so the caller owns
+the connection; it shares `withResponse`'s internal path. Returning a stream from
+today's per-attempt scope fails once that scope closes, which is why the caller has
+to hold it. Rules for both:
+
+- `timeout` covers the response headers only; `deadline` and the package span cover
+  the headers and the callback or stream;
+- the call is not retried once the body has been handed over;
+- `onError` fires only for failures the call itself surfaces, not for errors the
+  callback handles;
+- `onSettled` fires when the callback ends or the stream's scope closes, with the
+  outcome of that exit;
+- `withResponse` holds its `originLimit` permit until the callback ends.
+  `getStream` releases it when the headers arrive, so a long-lived stream does not
+  starve the origin; streamed bodies are outside the limit;
 - `maxResponseBytes` is enforced as the stream is read;
 - a read failure partway through fails the stream as a transport failure with
   `reason: "body-read"`;
 - nothing bounds the time between chunks, so callers bound a stalled stream with
   Effect's `Stream` timeout operators or by closing the scope.
+
+## 3.6 — typed endpoint contracts
+
+Additive, in a new `@resq-systems/http/endpoint` subpath. It uses Effect's `Schema`,
+already a peer dependency, so it adds no dependency.
+
+```ts
+const getIncident = endpoint({
+  method: "GET",
+  path: "/incidents/:id",
+  params: { id: Schema.String },
+  query: { includeAssets: Schema.optionalKey(Schema.Boolean) },
+  responses: { 200: json(Incident), 304: empty(), 404: json(NotFound) },
+});
+
+const result = yield* call(getIncident, { params: { id: "INC-123" } });
+switch (result.status) {
+  case 200: return result.data; // Incident
+  case 304: return cached;      // result.headers carries the etag
+  case 404: return undefined;   // result.data is NotFound
+}
+```
+
+`call(endpoint, input, options?)` resolves to a union with one member per declared
+status, each a `FetcherResponse<Data, Status>`, so the 3.4 metadata comes with it.
+TypeScript infers the path parameters from the template and narrows `data` by
+`status`; a prototype type-checks on TypeScript 7.0.2 and 5.6. `query` may be left
+out of the input when every query field is optional, as in the example. Undeclared
+statuses, transport failures and malformed bodies stay in the error channel.
+Rules:
+
+- **Declaring a status does not change retries.** §3 and §4, `retryOn`,
+  `Retry-After`, `maxRetryAfter`, the deadline and the idempotency key apply as for
+  the verbs. A declared status that is retryable is retried while retries remain,
+  its body discarded; on the last attempt, or when it is not retryable, it becomes
+  the result.
+- **A declared status is a result, not a failure**, so `onError` does not fire for
+  it, and `onSettled` reports `outcome: "success"` with the status. A declared body
+  that fails its schema fails as `kind: "validation"`, and one that is not JSON as
+  `kind: "parse"`. Declared bodies go through the bounded reader under
+  `maxResponseBytes`, not `maxErrorBodyBytes`, so a large declared `404` is read in
+  full or fails as `too-large`, never truncated into a parse failure.
+- **Path parameters are encoded, never spliced.** Each value is encoded by its
+  schema to a non-empty string, then with `encodeURIComponent`. `.`, `..`, and
+  values containing `/`, `\` or a control character are refused before sending
+  (`kind: "rejected"`, `reason: "invalid-url"`, without the value), so a path
+  cannot climb out of its template. Templates are checked when `endpoint()` runs:
+  they start with a single `/`, contain no `?`, `#` or `..` segment, and every
+  `:name` is a whole segment. The resulting URL then goes through normal
+  pre-flight: base URL, host lists, scheme rules.
+- **Query values are encoded by their schema**, then serialised by the same code
+  as the verbs. Booleans become `true` or `false`, arrays repeat the key, and
+  anything else (an object, an unencoded `Date`) is refused as `invalid-option`.
+- **Request bodies** are encoded by their schema to JSON and then follow §6 and the
+  `POST`/`PATCH` retry rule. A failure is `body-encoding`, without the value.
+- **The followed redirect statuses (`301`, `302`, `303`, `307`, `308`) cannot be
+  declared**; the redirect policy always applies. Other `3xx` statuses, such as
+  `304`, can. `empty()` resolves `data` to `null` in both the type and the
+  runtime, as an empty `2xx` does today, and a non-empty body on an `empty()`
+  status is a parse failure.
+- **Observability.** A parameter can be marked `redact: true`, which masks its
+  value wherever the URL appears. The package span gains an `http.route` attribute
+  holding the template, which has low cardinality where the URL does not.
+- **Not in the first release:** status classes such as `"2xx"`, optional or
+  wildcard path segments, and streaming, multipart or event-stream responses.
 
 ## 4.0 — the breaking changes
 
@@ -277,8 +467,10 @@ non-JSON bodies alike). `toJSON()` returns the same object as `toSafeJSON()`
 (3.3): kind, tag, message, status, redacted URL, attempt, trace ID and
 `retryAfterMs`, with no body fields. Today `JSON.stringify(error)` includes
 `responseData`. `FetcherValidationError`, which keeps the whole decoded body in an
-enumerable `responseData`, gets the same `toJSON()`; it omits `responseData` and
-`problems`, whose schema messages can quote values from the body.
+enumerable `responseData`, gets the same `toJSON()`, with `issues` (3.3) and without
+`responseData` or `problems`. `problems` carries no input values by default but can
+include input-derived keys and custom message text; it stays on the error,
+deprecated in favour of `issues`.
 
 ### 2. Tagged error classes
 
@@ -297,14 +489,14 @@ matches all of them.
 | Class and `_tag` | When | Fields beyond the common ones |
 |---|---|---|
 | `FetcherStatusError` | a non-2xx response | `status`, `responseData`, `bodyExcerpt`, `retryAfterMs`, `headers` (allow-listed) |
-| `FetcherTimeoutError` | an attempt's `timeout` elapsed | `status` and `retryAfterMs` when a non-2xx response's body stalled; none for a header timeout or a stalled `2xx` |
-| `FetcherDeadlineError` | the `deadline` elapsed | `status`, `responseData` and `retryAfterMs` of the last failure, as today; `lastFailure` (today's `cause`), absent when the deadline ends the first attempt |
+| `FetcherTimeoutError` | an attempt's `timeout` elapsed | `timeoutMs`; `status` and `retryAfterMs` when a non-2xx response's body stalled; none for a header timeout or a stalled `2xx` |
+| `FetcherDeadlineError` | the `deadline` elapsed | `deadlineMs`; `status`, `responseData` and `retryAfterMs` of the last failure, as today; `lastFailure` (today's `cause`), absent when the deadline ends the first attempt |
 | `FetcherTransportError` | the request or its body did not complete: a network failure, a reset or truncated body, a decompression failure | `reason`: `"network"` (Effect's `TransportError`, which does not say whether DNS, the connection or TLS failed) or `"body-read"`; a scrubbed description |
 | `FetcherParseError` | a `2xx` body arrived and is not valid JSON | `status`, `contentType`, `bodyExcerpt` |
-| `FetcherTooLargeError` | a `2xx` body went over `maxResponseBytes` (`maxErrorBodyBytes` only truncates; see 3.3) | `limit`, `received`, `source` (`"content-length"` or `"stream"`) |
-| `FetcherAbortedError` | the caller's `signal` fired | `reason` (the signal's reason) |
+| `FetcherTooLargeError` | a `2xx` body, or a 3.6 declared-status body, went over `maxResponseBytes` (`maxErrorBodyBytes` only truncates; see 3.3) | `limit`, `received`, `source` (`"content-length"` or `"stream"`) |
+| `FetcherAbortedError` | the caller's `signal` fired | `abortReason` (the signal's reason, of any type; `reason` stays a string union on every class) |
 | `FetcherRejectedError` | refused before a send, at a redirect hop, or by a client combinator | `reason` (below); for redirect reasons, `status` (the `3xx`, or `0` for an opaque redirect) |
-| `FetcherValidationError` | the schema rejected the body | as today; name and tag unchanged, and it now extends `FetcherError` |
+| `FetcherValidationError` | the schema rejected the body | as today, plus `issues` and `issuesTruncated` (3.3); name and tag unchanged, and it now extends `FetcherError` |
 
 `FetcherRejectedError.reason` is one of:
 
@@ -314,9 +506,14 @@ matches all of them.
 - **Redirects:** `redirect-refused` (a hop's scheme or host was rejected),
   `redirect-unfollowable` (an opaque redirect, or one that cannot be checked while
   origin-scoped headers are set), `redirect-invalid-location`, `redirect-limit`.
-- **Client combinators:** `circuit-open` (Effect's `CircuitBreakerError`) and
-  `rate-limited` (`RateLimiterError`), recognised by `_tag`, and `client-error` for
-  any other error that is not an `HttpClientError`; see §4.
+- **Client combinators:** `circuit-open` (a `CircuitBreakerError` whose
+  `reason._tag` is `CircuitOpen` or `CircuitHalfOpen`), `rate-limited` (a
+  `RateLimiterError` whose reason is `RateLimitExceeded`; `withRateLimiter` always
+  waits, so this comes only from a custom client or a limiter used directly with
+  `onExceeded: "fail"`), and `client-error` for anything else that is not an
+  `HttpClientError`, store failures of either included; see §4.
+- **Resilience policies (3.4):** `concurrency-limited`.
+- **Response handles (3.5):** `body-consumed`, `response-closed`.
 
 Effect's other `HttpClientError` reasons map onto these: `EncodeError` is
 `body-encoding`, `InvalidUrlError` is `invalid-url`, and `EmptyBodyError` means an
@@ -327,8 +524,8 @@ Rejected, too-large and aborted failures are final: they are never retried.
 Four rules come with the table:
 
 - **The `Fetcher` prefix is required.** Effect already uses `_tag: "TimeoutError"`
-  (`Cause.TimeoutError`, what `Effect.timeout` fails with) and `"TransportError"` (an
-  `HttpClientError` reason). Unprefixed tags would let
+  (`Cause.TimeoutError`, what `Effect.timeout` fails with), and `"TransportError"`
+  and `"DecodeError"` (`HttpClientError` reasons). Unprefixed tags would let
   `Effect.catchTag("TimeoutError")` catch an unrelated `Effect.timeout` in the same
   pipeline. The prefix also lets `FetcherValidationError` keep its name and tag.
 - **The base constructor must not pin the prototype.** Today's constructors end
@@ -487,7 +684,17 @@ failures never reach it.
 
 **4.0.** `onError` fires exactly once per failed call, for the terminal failure,
 pre-flight rejections included. Per-attempt visibility is `onAttemptError` and
-`onRetry` (3.3). The order is fixed: `onAttemptError`, then `onRetry` or `onError`.
+`onRetry` (3.3). The order is fixed: `onAttempt`, then `onAttemptError`, then
+`onRetry` or `onError`, then `onSettled`. Within one attempt the order is: the
+`originLimit` permit, `onAttempt`, the send, `onAttemptError`, the retry decision,
+the deadline and budget checks, `onRetry`, the sleep. A rejection before any send
+(pre-flight, `concurrency-limited`) fires only `onError` and `onSettled`, with the
+attempt that was about to start (`1` for pre-flight).
+
+A throw from `onError` no longer propagates; it is handled like any other hook
+failure (3.3). A throw from `retryOn` is isolated the same way: the attempt is not
+retried, the call fails with that attempt's own error, and the throw is recorded on
+the span by name only.
 
 ### 8. Bounded by default
 
@@ -558,18 +765,42 @@ onto the base (`<base>/file:///etc/passwd`).
 - **One redaction helper** for pre-flight, execution, transport scrubbing and span
   attributes (3.2.x item 2).
 - **One internal response path** that every verb maps over (3.4), so the metadata
-  APIs and the plain verbs cannot diverge.
+  APIs, `withResponse`, endpoints and the plain verbs cannot diverge.
+- **Retry decisions from `kind`.** Replace the `finalFailures` `WeakSet`, which marks
+  refused and unfollowable redirects, with an exhaustive switch over `kind`,
+  `reason`, status and method. An experiment over 80 cases found today's decision
+  is already a pure function of those. Status alone is not enough: a refused `302`
+  hop and a plain `302` status failure carry the same status but are decided
+  differently. It lands with the `executeFetch` split, checked case by case against
+  the old `decideRetry`.
+- **Effect stability.** All of `effect/http` is marked unstable in 4.2.1; the
+  package accepts that for `HttpClient` and `Headers`, which it already exposes. No
+  public signature names an `HttpApi*` type, and the root export uses no
+  experimental Effect API.
+- **Target layout.** Keep today's modules. Split `execute.ts` into orchestration,
+  `request-body.ts` and `attempt.ts`, and move the retry loop into `retry.ts`. Add
+  `body.ts` (the counting reader), `hooks.ts` (hook invocation and isolation),
+  `request.ts` (the internal response path), `client.ts` and `defaults.ts`
+  (`makeFetcher` and its merge rules, property-tested because they carry the
+  security policy), `resilience.ts`, and the `testing` and `endpoint` subpaths.
+  Not adopted: a separate `codec.ts`, and renaming `error-text.ts`.
 
 ## Testing
 
 - **Privacy conformance matrix.** For every failure kind and for success, with
   custom redaction names: no body text and no unredacted URL in `message`,
   `String(error)`, `Cause.pretty`, `toSafeJSON()`, `JSON.stringify(error)`,
-  `error.url`, the URL-valued `headers`, span attributes or any span's exit
-  (recorded with a custom tracer). The same suite checks that `traceparent` still
-  reaches the server with the client span off.
+  `error.url`, the URL-valued `headers`, span attributes or the package's span
+  exits (recorded with a custom tracer). The suite runs twice: with
+  `tracing: { clientSpan: false }` Effect's client span must not exist and
+  `traceparent` must still reach the server; with it on, the suite records that
+  Effect's span exit carries the raw response, as documented (3.2.x item 9).
 - **Retry decision table** as a property test, using `fast-check` as a dev
-  dependency: method × status × timeout with status × idempotency key × `retryOn`.
+  dependency: method × status × timeout with status × idempotency key × `retryOn`
+  × retry budget.
+- **`makeFetcher` merge rules** as a property test: for any defaults and call, no
+  host block, redaction name, resilience policy or `future` flag in the defaults is
+  lost.
 - **Cancellation** in every phase: before the first attempt, headers pending, body
   stalled, retry sleep, stream read.
 - **Real sockets.** Partial and reset bodies, a 50 MB body against the byte limits
@@ -587,22 +818,39 @@ onto the base (`<base>/file:///etc/passwd`).
   `responseType`.
 - **Composition**: `withCircuitBreaker` and `withRateLimiter` on a loopback client,
   provided through the 3.3 helper, with their errors recognised.
+- **Validation issues** on a 50,000-element failing array with
+  `errors: "first"`: 64 issues at most, `issuesTruncated`, bounded time, and no
+  input value or undeclared key in the output; with `"all"`, `problems` stays under
+  its cap. A nesting test sets the depth limit, which has not been prototyped at
+  32.
+- **Hooks**: the firing order; a throwing or failing hook never changes the outcome
+  and never reaches a span exit.
+- **Resilience**: the retry budget and the origin limit under concurrent load
+  against a loopback server, including permits released during backoff.
+- **Endpoints**: type tests for status narrowing and parameter inference, the
+  path-traversal table, and declared statuses against a real socket server (a
+  declared `503` with and without retries left, `404`, a `304` with an `etag`, a
+  malformed declared body).
 - Benchmarks wait until there is a performance claim to test.
 
 ## Not doing
 
-Effect 4.2.1 already provides these. They compose with the fetcher, because it takes
-`HttpClient` from the context, so the README gets recipes instead of new code:
+These stay out of the package. Where Effect 4.2.1 provides the feature, it composes
+with the fetcher, because the fetcher takes `HttpClient` from the context, so the
+README gets a recipe instead of new code:
 
 | Proposal | Instead |
 |---|---|
-| Circuit breakers | `HttpClient.withCircuitBreaker`; its errors become final failures (§4) |
-| Per-origin concurrency limits | `Semaphore` or `PartitionedSemaphore` around the whole call, which also covers the body read |
+| Circuit breakers | a call-level `breaker.execute` with a classifier over the fetcher's errors (3.2.x documentation). Effect's `CircuitBreaker` is experimental in 4.2.1, so the package does not ship one |
+| Rate limiters | `HttpClient.withRateLimiter` with `times: 0` |
 | Deduplicating identical reads | `Cache` keyed on the full request, auth headers included |
-| Retry budgets | a `Ref`-based budget in `retryOn`; a shared budget is application state |
-| Conditional-request caching | a cache layer using the `304` status error and its headers (3.4) |
+| Conditional-request caching | a cache layer using the `304` result or error and its `etag` and `last-modified` headers (3.4) |
 | Request prioritisation | not needed by any current caller |
-| `/resilience` and `/streaming` subpaths | recipes; streaming is `getStream` (3.5) |
+| Offline queues, store-and-forward | application state: a persisted queue in the application, with `idempotencyKey` so a replay is safe |
+| Hooks that change the request | the 3.3 hook rules explain why hooks only observe |
+| `HttpApiEndpoint` input, `HttpApiClient` for sending | `HttpApiClient` sends requests itself, past every check in this package, reads bodies without a bound, and is unstable; an adapter can be revisited once it is stable |
+| OpenAPI generation | out of scope |
+| A `/streaming` subpath | `getStream` and `withResponse` (3.5) |
 | Integration with `@resq-systems/rate-limiting` or `@resq-systems/dsa` | `HttpClient.withRateLimiter`; no new dependencies (ground rule 4) |
 
 Also unchanged in 4.0:
@@ -615,11 +863,15 @@ Also unchanged in 4.0:
 
 | Release | Contents |
 |---|---|
-| 3.2.x | the fixes above, with their regression tests, and the characterisation tests |
-| 3.3 | safety additions, the `future` flags, the `executeFetch` split |
-| 3.4 | `FetcherResponse`, `responseType`, headers on status errors, `makeFetcher`, `/testing`, the `request()` entry point |
-| 3.5 | `getStream` |
+| 3.2.x | characterisation tests first, then the fixes above in place, each with its regression test; no code moves |
+| 3.3 | first the behaviour-preserving `executeFetch` split and the `kind`-based retry decision, guarded by those tests; then the safety additions and the `future` flags |
+| 3.4 | `FetcherResponse`, `responseType`, headers on status errors, `makeFetcher`, `request()`, `onAttempt` and `onSettled`, the retry budget and origin limit, `/testing` |
+| 3.5 | `withResponse` and `getStream` |
+| 3.6 | `/endpoint` |
 | 4.0 | flip every default above, replace the single tag with the classes in §2, remove `future`, publish the migration guide |
+
+Every new public subpath gets an entry in the package's exports map and a smoke test
+that imports it from the packed tarball.
 
 ## What the migration guide must cover
 
@@ -638,7 +890,8 @@ Also unchanged in 4.0:
   `JSON.stringify(error)` no longer includes body fields.
 - **Field changes.** The deadline error's `cause` becomes `lastFailure`. A parse
   error's `responseData` (`{ originalError, responseText }` today) is replaced by
-  `bodyExcerpt`.
+  `bodyExcerpt`. `FetcherValidationError.problems` is deprecated in favour of
+  `issues`.
 - **Retries.**
   - `POST` and `PATCH` calls that rely on `retries` need an idempotency key, or a
     `retryOn` that accepts them.
@@ -650,6 +903,7 @@ Also unchanged in 4.0:
   - Computed backoff is jittered and capped at 30 seconds; `Retry-After` is still
     honoured up to `maxRetryAfter`. `retries: Infinity` needs a finite
     `deadline`.
+  - An `Idempotency-Key` set in `headers` is no longer sent to other origins.
 - **URLs.**
   - Browser and worker callers with relative paths on pages below the root, with
     protocol-relative URLs, or with a custom client that completes relative URLs
@@ -660,7 +914,9 @@ Also unchanged in 4.0:
   - `GET` and `HEAD` bodies are refused; `OPTIONS` and `DELETE` bodies are sent.
   - Non-plain object bodies need a `bodyType`.
 - **Callbacks.** `onError` fires once; per-attempt handling moves to
-  `onAttemptError`.
+  `onAttemptError`. A throw in `onError` no longer fails the call, and a throw in
+  `retryOn` stops the retries instead of failing the call with the thrown error.
+  In `makeFetcher`, a default `onError` and a call's `onError` both run.
 - **Limits.** `2xx` bodies over 10 MiB fail unless `maxResponseBytes` is raised.
   Error bodies over 64 KiB are truncated, so a large JSON error body has no
   `responseData`.
@@ -668,7 +924,9 @@ Also unchanged in 4.0:
 - **Redirects.** On servers the package follows every redirect. `maxRedirects`
   applies to every call; clients that never followed now do, and `maxRedirects: 0`
   keeps redirects for handling by hand; cross-origin hops drop `Cookie`,
-  `Proxy-Authorization` and `baggage` as well as `Authorization`.
+  `Proxy-Authorization` and `baggage` as well as `Authorization`. A redirect loop
+  fails at once as `redirect-limit` and is not retried, and Effect opens one client
+  span per hop.
 
 ## Values to confirm at review
 
@@ -677,3 +935,7 @@ The plan proposes these; each is a single constant.
 - `maxResponseBytes` 10 MiB, `maxErrorBodyBytes` 64 KiB.
 - `maxRetryDelay` 30 seconds, with full jitter.
 - The allow-list of headers kept on status errors (3.4).
+- Validation-issue limits: 64 issues, depth 32 (to prototype), 8,192 nodes, and
+  the 8 KiB cap on `problems` with `errors: "all"` (3.3).
+- Retry budget defaults: `ratio` 0.1, `initial` 10, `max` 100 (3.4).
+- `originLimit` `maxQueue` default 1,000 (3.4).
