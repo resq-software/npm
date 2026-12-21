@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 3.0.2
+
+### Patch Changes
+
+- [#414](https://github.com/resq-software/npm/pull/414) [`1403596`](https://github.com/resq-software/npm/commit/140359669f1d9fbfc776c65ab307919281a85c3a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix validateOrderKey accepting keys with characters outside the base-62 digit set
+
 ## 3.0.1
 
 ### Patch Changes

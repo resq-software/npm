@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 3.0.4
+
+### Patch Changes
+
+- [#414](https://github.com/resq-software/npm/pull/414) [`1403596`](https://github.com/resq-software/npm/commit/140359669f1d9fbfc776c65ab307919281a85c3a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix lns splitting surrogate pairs and emitting malformed UTF-16 for astral characters
+
 ## 3.0.3
 
 ### Patch Changes
