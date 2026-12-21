@@ -16,6 +16,30 @@
   limitations under the License.
 -->
 
+## 3.2.0
+
+### Minor Changes
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add `baseUrl`, `originHeaders`, `retryOn`, `maxRedirects` and `maxErrorBodyChars` options to the fetcher, so callers can set the base URL per call or per run, send headers to one exact origin only, and replace the retry rule
+
+### Patch Changes
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `retries: NaN` retrying forever and `retryDelay: Infinity` hanging; `NaN`, negative, fractional-where-whole and unusable infinite numeric options now fail with a `FetcherError` before anything is sent
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `fetcher()` reading the environment when the effect is built, which threw where `process` is undefined and fixed the base URL at build time; it is now read each time the effect runs, keeps bundler `process.env.NAME` substitution working, and leaves relative paths to `location` in web workers as in browsers
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix query parameters being appended with a second `?` to a URL that already has a query, and being lost inside a `#fragment`
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `Authorization` and other headers from a provided `FetchHttpClient.RequestInit` being sent to a cross-origin redirect target when the fetcher follows redirects itself
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix host allow/block lists being bypassed by relative paths that resolve to another host in a browser (`//host`, `/\host`, leading whitespace), by `file:` and `data:` URLs, by custom clients that rewrite the URL, and, outside browsers, by redirects: requests with host lists or origin headers now follow `301`/`302`/`303`/`307`/`308` themselves, check every hop and release unfollowed redirect bodies
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Reject a `baseUrl` with a query or fragment and an `originHeaders` key whose path the URL parser would collapse, release every response of an attempt when it ends on any HttpClient backend, and stop error-body caps from splitting surrogate pairs
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix quadratic-time trimming of trailing dots in hostnames checked against `blockedHosts`, which let a URL with a long run of dots block the event loop
+
+- [#421](https://github.com/resq-software/npm/pull/421) [`58cb5a1`](https://github.com/resq-software/npm/commit/58cb5a1be106993ab0e7166b564648bf8c6db5cf) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Cap upstream body text kept on fetcher errors at 2,000 characters, replace control characters in error messages, and keep `Retry-After` on a timeout error when a 429 or 503 body stalls
+
 ## 3.1.0
 
 ### Minor Changes
