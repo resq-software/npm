@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 0.43.0
+
+### Minor Changes
+
+- [#407](https://github.com/resq-software/npm/pull/407) [`a65863a`](https://github.com/resq-software/npm/commit/a65863ad96a2c3eb07ab5ebd1012725490c6c2e9) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add DataTable with sortable headers, column visibility, density toggle, expandable rows, row selection and keyboard navigation, plus a CopyButton
+
 ## 0.42.3
 
 ### Patch Changes
