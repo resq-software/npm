@@ -26,13 +26,28 @@
  */
 
 import { assertNever } from "@resq-systems/types";
-import { Cause, Duration, Effect, Exit, pipe, Schedule, Schema } from "effect";
 import {
+	Cause,
+	Clock,
+	Duration,
+	Effect,
+	Exit,
+	Option,
+	pipe,
+	Result,
+	Schedule,
+	Schema,
+} from "effect";
+import {
+	Headers as HttpHeaders,
 	HttpClient,
 	type HttpClientError,
 	HttpClientRequest,
 	type HttpClientResponse,
+	HttpTraceContext,
+	UrlParams,
 } from "effect/http";
+import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrl } from "./observability.js";
 
 //#region Types
 
@@ -107,6 +122,33 @@ export interface FetcherOptions<T = unknown> {
 	 * arrived with a non-2xx status, which is kept so a stalled non-429 `4xx` body is not retried.
 	 */
 	timeout?: number;
+	/**
+	 * Optional end-to-end request deadline in **milliseconds** spanning the initial
+	 * attempt plus all retries and backoff waits. Unlike {@link timeout} (which
+	 * bounds a single attempt), elapsing `deadline` immediately aborts any in-flight
+	 * attempt or retry sleep and fails with a {@link FetcherError}.
+	 */
+	deadline?: number;
+	/**
+	 * When `true` (default), retries on `429` and `503` responses wait at least the
+	 * duration requested by the server's `Retry-After` header (delta-seconds or HTTP
+	 * date), capped by {@link maxRetryAfter}. Set to `false` to ignore `Retry-After`
+	 * and use pure exponential backoff.
+	 */
+	respectRetryAfter?: boolean;
+	/**
+	 * Maximum delay in **milliseconds** honoured from a `Retry-After` header when
+	 * {@link respectRetryAfter} is enabled. Prevents a misconfigured or malicious
+	 * upstream from stalling a caller indefinitely. Defaults to `60000` (60 s).
+	 */
+	maxRetryAfter?: number;
+	/**
+	 * Additional query-parameter names or regular expressions whose values should be
+	 * redacted in error messages, {@link FetcherError.url}, and trace span attributes
+	 * (in addition to {@link DEFAULT_REDACTED_QUERY_PARAMS} and the active fiber's
+	 * `UrlParams.CurrentRedactedNames`). The unredacted URL is still sent on the wire.
+	 */
+	redactedQueryParams?: readonly (string | RegExp)[];
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */
 	headers?: Record<string, string>;
 	/**
@@ -192,11 +234,30 @@ export type RequestBody = JsonValue | FormData;
  */
 export type Headers = Schema.Schema.Type<typeof Headers>;
 
+/**
+ * Optional diagnostic metadata attached to a {@link FetcherError}.
+ */
+export interface FetcherErrorMetadata {
+	/** Active Effect span trace ID, or upstream `traceparent` trace ID when present. */
+	readonly traceId?: string | undefined;
+	/** Server-requested wait duration in milliseconds parsed from a `Retry-After` header. */
+	readonly retryAfterMs?: number | undefined;
+}
+
+/**
+ * Optional diagnostic metadata attached to a {@link FetcherValidationError}.
+ */
+export interface FetcherValidationErrorMetadata {
+	/** Active Effect span trace ID, or upstream `traceparent` trace ID when present. */
+	readonly traceId?: string | undefined;
+}
+
 //#endregion
 
 //#region Constants & Helpers
 
 const EMPTY = "";
+const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 
 const safeStringify = (error: unknown): string => {
 	if (error instanceof Error) {
@@ -261,27 +322,34 @@ const Headers = Schema.Record(Schema.String, Schema.String);
  *   failures from persistent ones.
  */
 export class FetcherValidationError extends Error {
+	readonly _tag = "FetcherValidationError" as const;
+	readonly [Symbol.toStringTag] = "FetcherValidationError";
+	public readonly traceId?: string;
+
 	constructor(
 		message: string,
 		public readonly url: string,
 		public readonly problems: string,
 		public readonly responseData: unknown,
 		public readonly attempt?: number,
+		metadata?: FetcherValidationErrorMetadata,
 	) {
 		super(message);
 		this.name = "FetcherValidationError";
+		if (metadata?.traceId !== undefined) {
+			this.traceId = metadata.traceId;
+		}
 		Object.setPrototypeOf(this, FetcherValidationError.prototype);
 	}
 
-	[Symbol.toStringTag] = "FetcherValidationError";
-
 	/**
 	 * Render a single-line diagnostic including the URL and, when known, the retry
-	 * attempt — suited for log lines where a full stack trace is noise.
+	 * attempt and trace ID — suited for log lines where a full stack trace is noise.
 	 */
 	override toString(): string {
 		const attemptStr = this.attempt ? `, Attempt: ${this.attempt}` : "";
-		return `FetcherValidationError: ${this.message} (URL: ${this.url}${attemptStr})`;
+		const traceStr = this.traceId ? `, Trace: ${this.traceId}` : "";
+		return `FetcherValidationError: ${this.message} (URL: ${this.url}${attemptStr}${traceStr})`;
 	}
 
 	/**
@@ -296,45 +364,60 @@ export class FetcherValidationError extends Error {
 }
 
 /**
- * Thrown for transport-level fetcher failures: timeouts, network
+ * Thrown for transport-level fetcher failures: timeouts, deadlines, network
  * errors, non-2xx responses, JSON-parse failures, and request-body
  * serialisation errors.
  *
  * Distinct from {@link FetcherValidationError}, which is reserved
  * for schema decode failures on otherwise-valid responses.
  *
- * @property url - The request URL.
+ * Tagged with `_tag = "FetcherError"` for `Effect.catchTag` / `Effect.catchTags`.
+ *
+ * @property url - The (redacted) request URL.
  * @property status - HTTP status code, when one was received.
  *   Absent for timeouts and pre-flight errors.
  * @property responseData - Best-effort capture of the response body
  *   (parsed when possible, otherwise the raw text).
  * @property attempt - Retry attempt number (1-indexed) at which the
  *   failure occurred.
+ * @property traceId - Active trace ID or upstream `traceparent` trace ID when available.
+ * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds on `429`/`503` responses.
  */
 export class FetcherError extends Error {
+	readonly _tag = "FetcherError" as const;
+	readonly [Symbol.toStringTag] = "FetcherError";
+	public readonly traceId?: string;
+	public readonly retryAfterMs?: number;
+
 	constructor(
 		message: string,
 		public readonly url: string,
 		public readonly status?: number,
 		public readonly responseData?: unknown,
 		public readonly attempt?: number,
+		metadata?: FetcherErrorMetadata,
 	) {
 		super(message);
 		this.name = "FetcherError";
+		if (metadata?.traceId !== undefined) {
+			this.traceId = metadata.traceId;
+		}
+		if (metadata?.retryAfterMs !== undefined) {
+			this.retryAfterMs = metadata.retryAfterMs;
+		}
 		Object.setPrototypeOf(this, FetcherError.prototype);
 	}
 
-	[Symbol.toStringTag] = "FetcherError";
-
 	/**
 	 * Render a single-line diagnostic including the URL and, when known, the HTTP
-	 * status and retry attempt — suited for log lines where a full stack trace is
-	 * noise.
+	 * status, retry attempt, and trace ID — suited for log lines where a full stack
+	 * trace is noise.
 	 */
 	override toString(): string {
 		const statusStr = this.status ? `, Status: ${this.status}` : "";
 		const attemptStr = this.attempt ? `, Attempt: ${this.attempt}` : "";
-		return `FetcherError: ${this.message} (URL: ${this.url}${statusStr}${attemptStr})`;
+		const traceStr = this.traceId ? `, Trace: ${this.traceId}` : "";
+		return `FetcherError: ${this.message} (URL: ${this.url}${statusStr}${attemptStr}${traceStr})`;
 	}
 }
 
@@ -390,18 +473,58 @@ const buildRequest = (method: HttpMethod, url: string): HttpClientRequest.HttpCl
 	}
 };
 
+const currentTraceId: Effect.Effect<string | undefined> = Effect.currentParentSpan.pipe(
+	Effect.map((span) => span.traceId),
+	Effect.orElseSucceed(() => undefined),
+);
+
+const resolveTraceId = (responseHeaders?: HttpHeaders.Headers): Effect.Effect<string | undefined> =>
+	Effect.map(currentTraceId, (spanTraceId) => {
+		if (responseHeaders) {
+			const remoteSpan = HttpTraceContext.fromHeaders(responseHeaders);
+			if (Option.isSome(remoteSpan)) {
+				return remoteSpan.value.traceId;
+			}
+		}
+		return spanTraceId;
+	});
+
+/**
+ * Extracts a server-requested retry delay in milliseconds from a `Retry-After`
+ * header on `429` or `503` responses (supports both delta-seconds and HTTP dates).
+ */
+const parseRetryAfterMs = (
+	response: HttpClientResponse.HttpClientResponse,
+): Effect.Effect<number | undefined> => {
+	if (response.status !== 429 && response.status !== 503) {
+		return Effect.succeed(undefined);
+	}
+	const raw = HttpHeaders.get(response.headers, "retry-after");
+	if (Option.isNone(raw)) {
+		return Effect.succeed(undefined);
+	}
+	const parsed = HttpHeaders.parseRetryAfter(raw.value);
+	if (Result.isFailure(parsed)) {
+		return Effect.succeed(undefined);
+	}
+	return Effect.map(Clock.currentTimeMillis, (now) =>
+		Duration.toMillis(HttpHeaders.retryAfterDelay(parsed.success, now)),
+	);
+};
+
 /**
  * Validates response data using the provided Effect schema.
  */
-const validateResponse = <T>(
+const validateResponse = Effect.fnUntraced(function* <T>(
 	data: unknown,
 	attempt: number,
 	url: string,
 	schema?: SyncSchema<T>,
 	onError?: (error: unknown) => void,
-): Effect.Effect<T, FetcherValidationError, never> => {
+	traceId?: string,
+): Effect.fn.Return<T, FetcherValidationError> {
 	if (!schema) {
-		return Effect.succeed(data as T);
+		return data as T;
 	}
 
 	const result = Schema.decodeUnknownExit(schema)(data);
@@ -409,20 +532,22 @@ const validateResponse = <T>(
 	if (Exit.isFailure(result)) {
 		const schemaError = Cause.squash(result.cause);
 		const problems = schemaError instanceof Error ? schemaError.message : String(schemaError);
+		yield* Effect.annotateCurrentSpan({ "http.validation_failed": true });
 		const validationError = new FetcherValidationError(
 			"Response validation failed",
 			url,
 			problems,
 			data,
 			attempt,
+			{ traceId },
 		);
 
 		if (onError) onError(validationError);
-		return Effect.fail(validationError);
+		return yield* Effect.fail(validationError);
 	}
 
-	return Effect.succeed(result.value as T);
-};
+	return result.value as T;
+});
 
 /**
  * Canonical form of a hostname for allow/block matching: lowercased, IPv6
@@ -440,7 +565,7 @@ const normaliseHost = (hostname: string, mode: "allow" | "block" = "block"): str
 };
 
 /**
- * Wraps an Effect with a timeout, converting timeout errors to FetcherError.
+ * Wraps an Effect with a per-attempt timeout, converting timeout errors to FetcherError.
  */
 const withTimeout = <A, E, R>(
 	eff: Effect.Effect<A, E, R>,
@@ -455,7 +580,15 @@ const withTimeout = <A, E, R>(
 		// retry predicate still treats a stalled non-429 4xx body as non-retryable.
 		// Header timeouts (no status) and 2xx stalls stay status-less and retryable.
 		orElse: () =>
-			Effect.fail(new FetcherError("Request timed out", url, receivedStatus(), undefined, attempt)),
+			Effect.gen(function* () {
+				const traceId = yield* currentTraceId;
+				yield* Effect.annotateCurrentSpan({ "http.timeout": true });
+				return yield* Effect.fail(
+					new FetcherError("Request timed out", url, receivedStatus(), undefined, attempt, {
+						traceId,
+					}),
+				);
+			}),
 	});
 
 /**
@@ -490,9 +623,15 @@ const isFetcherValidationError = (error: unknown): error is FetcherValidationErr
 	error instanceof FetcherValidationError;
 
 /**
- * Creates a retry schedule with exponential backoff and error filtering.
+ * Creates a retry schedule with exponential backoff, error filtering, and
+ * optional `Retry-After` floor delay.
  */
-const createRetrySchedule = (retries: number, retryDelay: number) =>
+const createRetrySchedule = (
+	retries: number,
+	retryDelay: number,
+	respectRetryAfter: boolean,
+	maxRetryAfter: number,
+) =>
 	pipe(
 		Schedule.exponential(Duration.millis(retryDelay)),
 		// `Schedule.upTo` replaces the `Schedule.both(Schedule.recurs(n))` removed in
@@ -511,72 +650,95 @@ const createRetrySchedule = (retries: number, retryDelay: number) =>
 			}
 			return Effect.succeed(true);
 		}),
+		Schedule.modifyDelay(({ input, duration }) => {
+			if (
+				!respectRetryAfter ||
+				!isFetcherError(input) ||
+				input.retryAfterMs === undefined ||
+				input.retryAfterMs <= 0
+			) {
+				return Effect.succeed(duration);
+			}
+			const boundedRetryAfterMs = Math.min(input.retryAfterMs, maxRetryAfter);
+			return Effect.succeed(Duration.max(duration, Duration.millis(boundedRetryAfterMs)));
+		}),
 	);
 
 /**
- * Parses the response, handling HTTP errors and JSON parsing.
+ * Parses the response, handling HTTP errors, `Retry-After` extraction, and JSON parsing.
  */
-const parseResponse = (
+const parseResponse = Effect.fnUntraced(function* (
 	response: HttpClientResponse.HttpClientResponse,
 	url: string,
 	attempt: number,
-): Effect.Effect<unknown, FetcherError, never> => {
+): Effect.fn.Return<unknown, FetcherError> {
+	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
+	const traceId = yield* resolveTraceId(response.headers);
+
 	// Check for HTTP errors (non-2xx status codes)
 	if (response.status < 200 || response.status >= 300) {
-		return pipe(
-			response.json,
+		const retryAfterMs = yield* parseRetryAfterMs(response);
+		if (retryAfterMs !== undefined) {
+			yield* Effect.annotateCurrentSpan({ "http.retry_after_ms": retryAfterMs });
+		}
+		const errorData = yield* response.json.pipe(
 			Effect.catch(() => Effect.succeed(undefined as unknown)),
-			Effect.flatMap((errorData) =>
-				pipe(
-					response.text,
-					Effect.catch(() => Effect.succeed("Request failed")),
-					Effect.flatMap((errorText) => {
-						const errorMessage =
-							response.status === 429
-								? `Rate limit exceeded (429). Please slow down requests to ${url}`
-								: `HTTP ${response.status}: ${errorText}`;
-						return Effect.fail(
-							new FetcherError(errorMessage, url, response.status, errorData, attempt),
-						);
-					}),
-				),
-			),
+		);
+		const errorText = yield* response.text.pipe(
+			Effect.catch(() => Effect.succeed("Request failed")),
+		);
+		const errorMessage =
+			response.status === 429
+				? `Rate limit exceeded (429). Please slow down requests to ${url}`
+				: `HTTP ${response.status}: ${errorText}`;
+		return yield* Effect.fail(
+			new FetcherError(errorMessage, url, response.status, errorData, attempt, {
+				traceId,
+				retryAfterMs,
+			}),
 		);
 	}
 
 	// Parse response data as JSON, with fallback to text and detailed error reporting
-	return pipe(
-		response.json,
+	return yield* response.json.pipe(
 		Effect.catch((error: HttpClientError.HttpClientError) =>
-			pipe(
-				response.text,
-				Effect.flatMap((text: string) => {
-					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${response.headers["Content-Type"] || "unknown"}, Body: ${text.slice(0, 200)}${text.length > 200 ? "..." : ""}`;
-					return Effect.fail(
+			Effect.gen(function* () {
+				const textOption = yield* response.text.pipe(
+					Effect.map(Option.some),
+					Effect.catch(() => Effect.succeed(Option.none<string>())),
+				);
+				if (Option.isSome(textOption)) {
+					const text = textOption.value;
+					const contentType = Option.getOrElse(
+						HttpHeaders.get(response.headers, "content-type"),
+						() => "unknown",
+					);
+					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${contentType}, Body: ${text.slice(0, 200)}${text.length > 200 ? "..." : ""}`;
+					return yield* Effect.fail(
 						new FetcherError(
 							errorMessage,
 							url,
 							response.status,
 							{ originalError: error, responseText: text },
 							attempt,
+							{ traceId },
 						),
 					);
-				}),
-				Effect.catch(() =>
-					Effect.fail(
-						new FetcherError(
-							`Failed to parse response: ${error.message}`,
-							url,
-							response.status,
-							undefined,
-							attempt,
-						),
+				}
+				return yield* Effect.fail(
+					new FetcherError(
+						`Failed to parse response: ${error.message}`,
+						url,
+						response.status,
+						undefined,
+						attempt,
+						{ traceId },
 					),
-				),
-			),
+				);
+			}),
 		),
 	);
-};
+});
 
 //#endregion
 
@@ -694,6 +856,10 @@ export function fetcher<T = unknown>(
 		retryDelay = 1_000,
 		onError,
 		timeout = 10_000,
+		deadline,
+		respectRetryAfter = true,
+		maxRetryAfter = DEFAULT_MAX_RETRY_AFTER_MS,
+		redactedQueryParams,
 		headers = {},
 		schema,
 		bodyType = "json",
@@ -728,6 +894,8 @@ export function fetcher<T = unknown>(
 		url = queryString ? `${fullPath}?${queryString}` : fullPath;
 	}
 
+	const preflightSafeUrl = redactUrl(url, redactedQueryParams);
+
 	let parsedUrl: URL;
 	try {
 		if (url.startsWith("http:") || url.startsWith("https:")) {
@@ -739,7 +907,13 @@ export function fetcher<T = unknown>(
 		}
 	} catch {
 		return failPreflight(
-			new FetcherError(`Invalid URL: ${url}`, url, undefined, undefined, 1),
+			new FetcherError(
+				`Invalid URL: ${preflightSafeUrl}`,
+				preflightSafeUrl,
+				undefined,
+				undefined,
+				1,
+			),
 			onError,
 		);
 	}
@@ -780,7 +954,7 @@ export function fetcher<T = unknown>(
 			return failPreflight(
 				new FetcherError(
 					`Host '${parsedUrl.hostname}' is not allowed`,
-					url,
+					preflightSafeUrl,
 					undefined,
 					undefined,
 					1,
@@ -794,117 +968,198 @@ export function fetcher<T = unknown>(
 		const isBlocked = blockedHosts.some((blocked) => matchHost(hostFor("block"), blocked, "block"));
 		if (isBlocked) {
 			return failPreflight(
-				new FetcherError(`Host '${parsedUrl.hostname}' is blocked`, url, undefined, undefined, 1),
+				new FetcherError(
+					`Host '${parsedUrl.hostname}' is blocked`,
+					preflightSafeUrl,
+					undefined,
+					undefined,
+					1,
+				),
 				onError,
 			);
 		}
 	}
 
 	return Effect.gen(function* () {
-		const client = yield* HttpClient.HttpClient;
-		let attempt = 0;
+		const fiberRedactedNames = yield* UrlParams.CurrentRedactedNames;
+		const safeUrl = UrlParams.redactUrl(url, [
+			...fiberRedactedNames,
+			...DEFAULT_REDACTED_QUERY_PARAMS,
+			...(redactedQueryParams ?? []),
+		]);
 
-		let req = buildRequest(method, url);
+		return yield* Effect.gen(function* () {
+			const client = yield* HttpClient.HttpClient;
+			let attempt = 0;
 
-		if (body != null && (method === "POST" || method === "PUT" || method === "PATCH")) {
-			if (body instanceof FormData) {
-				// Real FormData: safe to encode as multipart, regardless of bodyType.
-				req = HttpClientRequest.bodyFormData(body)(req);
-			} else {
-				// `body` is now narrowed to JsonValue. The remaining discriminant is
-				// `bodyType`; an exhaustive switch makes adding a future body type a
-				// compile error (via assertNever) rather than a silent JSON fallback.
-				switch (bodyType) {
-					case "form":
-						// bodyType 'form' was requested but the body is not FormData — the old
-						// `as FormData` cast lied here. Fail fast rather than send a malformed body.
-						return yield* failPreflight(
-							new FetcherError(
-								"bodyType 'form' requires a FormData body",
-								url,
-								undefined,
-								undefined,
-								attempt,
-							),
-							onError,
-						);
-					case "text": {
-						const textBody = typeof body === "object" ? JSON.stringify(body) : String(body);
-						req = HttpClientRequest.bodyText(textBody)(req);
-						break;
-					}
-					case "json":
-						req = yield* pipe(
-							HttpClientRequest.bodyJson(body)(req),
-							Effect.catch((error: unknown) =>
-								failPreflight(
-									new FetcherError(
-										`Failed to serialize request body: ${safeStringify(error)}`,
-										url,
-										undefined,
-										undefined,
-										attempt,
-									),
-									onError,
+			let req = buildRequest(method, url);
+
+			if (body != null && (method === "POST" || method === "PUT" || method === "PATCH")) {
+				if (body instanceof FormData) {
+					// Real FormData: safe to encode as multipart, regardless of bodyType.
+					req = HttpClientRequest.bodyFormData(body)(req);
+				} else {
+					// `body` is now narrowed to JsonValue. The remaining discriminant is
+					// `bodyType`; an exhaustive switch makes adding a future body type a
+					// compile error (via assertNever) rather than a silent JSON fallback.
+					switch (bodyType) {
+						case "form": {
+							// bodyType 'form' was requested but the body is not FormData — the old
+							// `as FormData` cast lied here. Fail fast rather than send a malformed body.
+							const traceId = yield* currentTraceId;
+							return yield* failPreflight(
+								new FetcherError(
+									"bodyType 'form' requires a FormData body",
+									safeUrl,
+									undefined,
+									undefined,
+									attempt,
+									{ traceId },
 								),
-							),
-						);
-						break;
-					default:
-						return assertNever(bodyType);
+								onError,
+							);
+						}
+						case "text": {
+							const textBody = typeof body === "object" ? JSON.stringify(body) : String(body);
+							req = HttpClientRequest.bodyText(textBody)(req);
+							break;
+						}
+						case "json":
+							req = yield* pipe(
+								HttpClientRequest.bodyJson(body)(req),
+								Effect.catch((error: unknown) =>
+									Effect.flatMap(currentTraceId, (traceId) =>
+										failPreflight(
+											new FetcherError(
+												`Failed to serialize request body: ${safeStringify(error)}`,
+												safeUrl,
+												undefined,
+												undefined,
+												attempt,
+												{ traceId },
+											),
+											onError,
+										),
+									),
+								),
+							);
+							break;
+						default:
+							return assertNever(bodyType);
+					}
 				}
 			}
-		}
 
-		req = HttpClientRequest.setHeaders(headers)(req);
+			req = HttpClientRequest.setHeaders(headers)(req);
 
-		const retrySchedule = createRetrySchedule(retries, retryDelay);
+			const retrySchedule = createRetrySchedule(
+				retries,
+				retryDelay,
+				respectRetryAfter,
+				maxRetryAfter,
+			);
 
-		const executeRequest: Effect.Effect<T, FetcherError | FetcherValidationError, never> =
-			Effect.gen(function* () {
-				attempt++;
+			const executeRequest: Effect.Effect<T, FetcherError | FetcherValidationError, never> =
+				Effect.gen(function* () {
+					attempt++;
+					yield* Effect.annotateCurrentSpan({ "http.retry.attempt": attempt });
 
-				// The per-attempt timeout bounds headers AND body: a server that sends
-				// headers and then stalls the body must still fail the attempt.
-				let receivedStatus: number | undefined;
-				const rawData: unknown = yield* pipe(
-					pipe(
-						client.execute(req),
-						Effect.mapError((error): FetcherError => {
-							if (error instanceof FetcherError) return error;
+					// The per-attempt timeout bounds headers AND body: a server that sends
+					// headers and then stalls the body must still fail the attempt.
+					let receivedStatus: number | undefined;
+					let receivedHeaders: HttpHeaders.Headers | undefined;
+					const rawData: unknown = yield* pipe(
+						pipe(
+							client.execute(req),
+							Effect.catch((error): Effect.Effect<never, FetcherError> => {
+								if (error instanceof FetcherError) return Effect.fail(error);
 
-							return new FetcherError(
-								error instanceof Error ? error.message : String(error),
-								url,
-								undefined,
-								undefined,
-								attempt,
-							);
-						}),
-						Effect.flatMap((response) => {
-							if (response.status < 200 || response.status >= 300) receivedStatus = response.status;
-							return parseResponse(response, url, attempt);
-						}),
-					),
-					(eff) => withTimeout(eff, timeout, url, attempt, () => receivedStatus),
-				);
+								return Effect.flatMap(currentTraceId, (traceId) =>
+									Effect.fail(
+										new FetcherError(
+											error instanceof Error ? error.message : String(error),
+											safeUrl,
+											undefined,
+											undefined,
+											attempt,
+											{ traceId },
+										),
+									),
+								);
+							}),
+							Effect.flatMap((response) => {
+								receivedHeaders = response.headers;
+								if (response.status < 200 || response.status >= 300)
+									receivedStatus = response.status;
+								return parseResponse(response, safeUrl, attempt);
+							}),
+						),
+						(eff) => withTimeout(eff, timeout, safeUrl, attempt, () => receivedStatus),
+					);
 
-				const validatedData: T = yield* validateResponse(rawData, attempt, url, schema, onError);
+					const traceId = yield* resolveTraceId(receivedHeaders);
 
-				return validatedData;
-			});
+					const validatedData: T = yield* validateResponse(
+						rawData,
+						attempt,
+						safeUrl,
+						schema,
+						onError,
+						traceId,
+					);
 
-		return yield* pipe(
-			executeRequest,
-			Effect.retry(retrySchedule),
-			Effect.catch(
-				(
-					error: FetcherError | FetcherValidationError,
-				): Effect.Effect<never, FetcherError | FetcherValidationError> => {
-					if (onError) onError(error);
-					return Effect.fail(error);
+					return validatedData;
+				});
+
+			const retried = Effect.retry(executeRequest, retrySchedule);
+
+			const bounded =
+				deadline === undefined
+					? retried
+					: retried.pipe(
+							Effect.timeoutOption(Duration.millis(deadline)),
+							Effect.flatMap(
+								Option.match({
+									onNone: () =>
+										Effect.gen(function* () {
+											const traceId = yield* currentTraceId;
+											yield* Effect.annotateCurrentSpan({
+												"http.deadline_exceeded": true,
+												"http.deadline_ms": deadline,
+											});
+											return yield* Effect.fail(
+												new FetcherError(
+													"Request exceeded deadline",
+													safeUrl,
+													undefined,
+													undefined,
+													attempt,
+													{ traceId },
+												),
+											);
+										}),
+									onSome: Effect.succeed,
+								}),
+							),
+						);
+
+			return yield* bounded.pipe(
+				Effect.catch(
+					(
+						error: FetcherError | FetcherValidationError,
+					): Effect.Effect<never, FetcherError | FetcherValidationError> => {
+						if (onError) onError(error);
+						return Effect.fail(error);
+					},
+				),
+			);
+		}).pipe(
+			Effect.withSpan("http.fetcher", {
+				attributes: {
+					"http.request.method": method,
+					"url.full": safeUrl,
 				},
-			),
+			}),
 		);
 	});
 }

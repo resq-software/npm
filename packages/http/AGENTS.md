@@ -12,8 +12,9 @@ bun --filter @resq-systems/http test
 
 ## What's here
 
-- `fetcher.ts` — the Effect-based HTTP client (retry, timeout, schema validation).
-- `security.ts` — security helpers (entry `./security`).
+- `fetcher.ts` — the Effect-based HTTP client (retry, `Retry-After`, timeout, deadline, tracing, schema validation).
+- `observability.ts` — header & URL redaction layers and URL scrubbing helpers (entry `./observability`).
+- `security.ts` — framework-agnostic security helpers (entry `./security`).
 - Core barrel (entry `.`).
 
 ## Dependencies

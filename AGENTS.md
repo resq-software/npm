@@ -26,7 +26,7 @@ Each package has its own `AGENTS.md` (and synced `CLAUDE.md`) with package-speci
 | `@resq-systems/http` | Effect-based HTTP client with retry, timeout, schema validation | @resq-systems/types; effect, @effect/platform-bun (peers) |
 | `@resq-systems/logger` | Structured logging with levels and decorators (Node + Bun) | **zero deps** |
 | `@resq-systems/decorators` | TypeScript method/class decorators (memoize, throttle, bind, etc.) | **zero deps** |
-| `@resq-systems/security` | Encryption, input validation, PII sanitization | @resq-systems/types, dompurify; effect, jsdom (peers) |
+| `@resq-systems/security` | Encryption, context-aware threat detection, UTS #39 identifier security, CWE-22 path containment, PII sanitization | @resq-systems/types, dompurify; effect, jsdom (peers) |
 | `@resq-systems/rate-limiting` | Token bucket, leaky bucket, sliding window, throttle/debounce | @resq-systems/dsa, @resq-systems/types; effect, @upstash/* (peers) |
 | `@resq-systems/constants` | Design tokens (oklch + email-safe hex), brand identity, cross-app values | **zero deps** |
 | `@resq-systems/email-templates` | Type-safe transactional emails (Effect Schema + React Email + optional Resend) | @resq-systems/constants, @react-email/*; effect, react, resend (peers) |

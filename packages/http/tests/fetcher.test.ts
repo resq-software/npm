@@ -16,21 +16,22 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Duration, Effect, Layer, Schema } from "effect";
+import { Duration, Effect, Fiber, Layer, Schema, Tracer } from "effect";
 import {
 	HttpClient,
 	HttpClientError,
 	type HttpClientRequest,
 	HttpClientResponse,
 } from "effect/http";
+import { TestClock } from "effect/testing";
 import {
 	createApiResponseSchema,
 	createPaginatedSchema,
 	del,
-	fetcher,
 	FetcherError,
 	type FetcherOptions,
 	FetcherValidationError,
+	fetcher,
 	get,
 	type HostPattern,
 	head,
@@ -39,6 +40,7 @@ import {
 	post,
 	put,
 } from "../src/fetcher.js";
+import { redactingEveryUrlParam } from "../src/observability.js";
 
 /**
  * Creates a test HttpClient layer using the Effect 4 beta API.
@@ -1146,5 +1148,508 @@ describe("fetcher – host filters normalise the FQDN spelling once", () => {
 		expect((await run("http://example.com./x", { blockedHosts: ["localhost"] }))._tag).toBe(
 			"Right",
 		);
+	});
+});
+
+// ------------------------------------------------------------------
+// Tagged errors & Effect.catchTag / Effect.catchTags
+// ------------------------------------------------------------------
+
+describe("fetcher – tagged errors", () => {
+	it("exposes literal _tag discriminants and supports Effect.catchTag", async () => {
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(HttpClientResponse.fromWeb(req, new Response("Not Found", { status: 404 }))),
+		);
+
+		const recovered = await Effect.runPromise(
+			fetcher("/api/missing").pipe(
+				Effect.catchTag("FetcherError", (err) =>
+					Effect.succeed({ caught: err._tag, status: err.status }),
+				),
+				Effect.provide(clientLayer),
+			),
+		);
+
+		expect(recovered).toEqual({ caught: "FetcherError", status: 404 });
+	});
+
+	it("supports exhaustive Effect.catchTags across FetcherError and FetcherValidationError", async () => {
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(JSON.stringify({ id: "wrong-type" }), { status: 200 }),
+				),
+			),
+		);
+
+		const recovered = await Effect.runPromise(
+			get("/api/user", { schema: UserSchema }).pipe(
+				Effect.catchTags({
+					FetcherError: (err) => Effect.succeed(`http:${err.status ?? "net"}`),
+					FetcherValidationError: (err) => Effect.succeed(`validation:${err._tag}`),
+				}),
+				Effect.provide(clientLayer),
+			),
+		);
+
+		expect(recovered).toBe("validation:FetcherValidationError");
+	});
+
+	it("includes traceId in toString when metadata.traceId is set", () => {
+		const err = new FetcherError("boom", "/api/x", 500, undefined, 1, {
+			traceId: "trace-xyz",
+			retryAfterMs: 2_000,
+		});
+		const valErr = new FetcherValidationError("bad", "/api/x", "mismatch", {}, 1, {
+			traceId: "trace-xyz",
+		});
+
+		expect(err._tag).toBe("FetcherError");
+		expect(err.traceId).toBe("trace-xyz");
+		expect(err.retryAfterMs).toBe(2_000);
+		expect(err.toString()).toContain("Trace: trace-xyz");
+
+		expect(valErr._tag).toBe("FetcherValidationError");
+		expect(valErr.traceId).toBe("trace-xyz");
+		expect(valErr.toString()).toContain("Trace: trace-xyz");
+	});
+});
+
+// ------------------------------------------------------------------
+// Lowercase Content-Type reporting on JSON parse errors
+// ------------------------------------------------------------------
+
+describe("fetcher – JSON parse error diagnostics", () => {
+	it("reports the response content-type header when JSON parsing fails", async () => {
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response("<html>bad gateway</html>", {
+						status: 200,
+						headers: { "Content-Type": "text/html; charset=utf-8" },
+					}),
+				),
+			),
+		);
+
+		const error = await Effect.runPromise(
+			Effect.flip(Effect.provide(fetcher("/api/json"), clientLayer)),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.message).toContain("Content-Type: text/html; charset=utf-8");
+		expect(error.message).not.toContain("Content-Type: unknown");
+	});
+});
+
+// ------------------------------------------------------------------
+// Retry-After handling (429 & 503)
+// ------------------------------------------------------------------
+
+describe("fetcher – Retry-After", () => {
+	it("parses delta-seconds Retry-After into FetcherError.retryAfterMs even when retries is 0", async () => {
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response("Slow down", { status: 429, headers: { "Retry-After": "3" } }),
+				),
+			),
+		);
+
+		const error = await Effect.runPromise(
+			Effect.flip(Effect.provide(fetcher("/api/rate"), clientLayer)),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect((error as FetcherError).retryAfterMs).toBe(3_000);
+	});
+
+	it("parses HTTP-date Retry-After against the Effect Clock", async () => {
+		const baseTimeMs = Date.UTC(2026, 11, 9, 5, 0, 0);
+		const retryAtHeader = "Wed, 09 Dec 2026 05:00:07 GMT";
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response("Unavailable", { status: 503, headers: { "Retry-After": retryAtHeader } }),
+				),
+			),
+		);
+
+		const program = Effect.gen(function* () {
+			yield* TestClock.setTime(baseTimeMs);
+			return yield* Effect.flip(fetcher("/api/maint"));
+		});
+
+		const error = await Effect.runPromise(
+			program.pipe(Effect.provide(Layer.merge(clientLayer, TestClock.layer()))),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect((error as FetcherError).retryAfterMs).toBe(7_000);
+	});
+
+	it("ignores malformed Retry-After headers gracefully", async () => {
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response("Rate limited", { status: 429, headers: { "Retry-After": "not-a-delay" } }),
+				),
+			),
+		);
+
+		const error = await Effect.runPromise(
+			Effect.flip(Effect.provide(fetcher("/api/rate"), clientLayer)),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect((error as FetcherError).retryAfterMs).toBeUndefined();
+	});
+
+	it("waits at least Retry-After before retrying a 429 response", async () => {
+		let attempts = 0;
+		const clientLayer = makeClient((req) => {
+			attempts++;
+			if (attempts === 1) {
+				return Effect.succeed(
+					HttpClientResponse.fromWeb(
+						req,
+						new Response("Rate limited", { status: 429, headers: { "Retry-After": "5" } }),
+					),
+				);
+			}
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(JSON.stringify({ ok: true }), { status: 200 }),
+				),
+			);
+		});
+
+		const program = Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(
+				fetcher("/api/rate-wait", "GET", { retries: 1, retryDelay: 100 }),
+			);
+			// After 4s, the retry must still be waiting on the 5s Retry-After floor.
+			yield* TestClock.adjust(Duration.seconds(4));
+			expect(attempts).toBe(1);
+			// Advancing past 5s allows the second attempt to run and succeed.
+			yield* TestClock.adjust(Duration.seconds(1));
+			return yield* Fiber.join(fiber);
+		});
+
+		const result = await Effect.runPromise(
+			program.pipe(Effect.provide(Layer.merge(clientLayer, TestClock.layer()))),
+		);
+
+		expect(result).toEqual({ ok: true });
+		expect(attempts).toBe(2);
+	});
+
+	it("caps Retry-After wait at maxRetryAfter", async () => {
+		let attempts = 0;
+		const clientLayer = makeClient((req) => {
+			attempts++;
+			if (attempts === 1) {
+				return Effect.succeed(
+					HttpClientResponse.fromWeb(
+						req,
+						new Response("Rate limited", { status: 429, headers: { "Retry-After": "3600" } }),
+					),
+				);
+			}
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(JSON.stringify({ ok: true }), { status: 200 }),
+				),
+			);
+		});
+
+		const program = Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(
+				fetcher("/api/capped", "GET", { retries: 1, retryDelay: 50, maxRetryAfter: 1_500 }),
+			);
+			yield* TestClock.adjust(Duration.millis(1_000));
+			expect(attempts).toBe(1);
+			yield* TestClock.adjust(Duration.millis(500));
+			return yield* Fiber.join(fiber);
+		});
+
+		const result = await Effect.runPromise(
+			program.pipe(Effect.provide(Layer.merge(clientLayer, TestClock.layer()))),
+		);
+
+		expect(result).toEqual({ ok: true });
+		expect(attempts).toBe(2);
+	});
+
+	it("ignores Retry-After when respectRetryAfter is false", async () => {
+		let attempts = 0;
+		const clientLayer = makeClient((req) => {
+			attempts++;
+			if (attempts === 1) {
+				return Effect.succeed(
+					HttpClientResponse.fromWeb(
+						req,
+						new Response("Rate limited", { status: 429, headers: { "Retry-After": "60" } }),
+					),
+				);
+			}
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(JSON.stringify({ ok: true }), { status: 200 }),
+				),
+			);
+		});
+
+		const program = Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(
+				fetcher("/api/ignore-ra", "GET", {
+					retries: 1,
+					retryDelay: 200,
+					respectRetryAfter: false,
+				}),
+			);
+			yield* TestClock.adjust(Duration.millis(200));
+			return yield* Fiber.join(fiber);
+		});
+
+		const result = await Effect.runPromise(
+			program.pipe(Effect.provide(Layer.merge(clientLayer, TestClock.layer()))),
+		);
+
+		expect(result).toEqual({ ok: true });
+		expect(attempts).toBe(2);
+	});
+});
+
+// ------------------------------------------------------------------
+// End-to-end deadline
+// ------------------------------------------------------------------
+
+describe("fetcher – deadline", () => {
+	it("aborts cumulative retries when deadline expires and invokes onError", async () => {
+		const seenErrors: unknown[] = [];
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response("Unavailable", { status: 503, headers: { "Retry-After": "10" } }),
+				),
+			),
+		);
+
+		const program = Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(
+				Effect.flip(
+					fetcher("/api/deadline", "GET", {
+						retries: 3,
+						retryDelay: 1_000,
+						deadline: 500,
+						onError: (err) => seenErrors.push(err),
+					}),
+				),
+			);
+			yield* TestClock.adjust(Duration.millis(500));
+			return yield* Fiber.join(fiber);
+		});
+
+		const error = await Effect.runPromise(
+			program.pipe(Effect.provide(Layer.merge(clientLayer, TestClock.layer()))),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.message).toBe("Request exceeded deadline");
+		expect(seenErrors.length).toBe(1);
+		expect(seenErrors[0]).toBe(error);
+	});
+});
+
+// ------------------------------------------------------------------
+// Tracing, span attributes & URL redaction
+// ------------------------------------------------------------------
+
+interface CapturedSpan {
+	readonly name: string;
+	readonly traceId: string;
+	readonly attributes: Record<string, unknown>;
+}
+
+const makeTestTracer = (traceId: string) => {
+	const spans: CapturedSpan[] = [];
+	const tracer = Tracer.make({
+		span(options) {
+			const attributes = new Map<string, unknown>();
+			const span: Tracer.Span = {
+				_tag: "Span",
+				name: options.name,
+				spanId: "span-1",
+				traceId,
+				sampled: true,
+				parent: options.parent,
+				annotations: options.annotations,
+				status: { _tag: "Started", startTime: options.startTime },
+				attributes,
+				links: [...options.links],
+				kind: options.kind,
+				end() {
+					spans.push({
+						name: this.name,
+						traceId: this.traceId,
+						attributes: Object.fromEntries(this.attributes),
+					});
+				},
+				attribute(key, value) {
+					attributes.set(key, value);
+				},
+				event() {},
+				addLinks() {},
+			};
+			return span;
+		},
+	});
+	return { spans, layer: Layer.succeed(Tracer.Tracer, tracer) };
+};
+
+describe("fetcher – tracing & secret redaction", () => {
+	it("creates an http.fetcher span with method, redacted URL, status, and attempt", async () => {
+		const { spans, layer: tracerLayer } = makeTestTracer("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4");
+		let wireUrl = "";
+		const clientLayer = makeClient((req) => {
+			wireUrl = req.url;
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response(JSON.stringify({ ok: true }), { status: 200 }),
+				),
+			);
+		});
+
+		await Effect.runPromise(
+			fetcher(
+				"https://api.example.com/items",
+				"GET",
+				{},
+				{ api_key: "sk_secret_123", page: 2 },
+			).pipe(Effect.provide(Layer.merge(clientLayer, tracerLayer))),
+		);
+
+		// The wire request still carries the real parameter value.
+		expect(wireUrl).toBe("https://api.example.com/items?api_key=sk_secret_123&page=2");
+		// The span redacts the secret query parameter.
+		const fetcherSpan = spans.find((s) => s.name === "http.fetcher");
+		expect(fetcherSpan).toBeDefined();
+		expect(fetcherSpan?.attributes["http.request.method"]).toBe("GET");
+		expect(fetcherSpan?.attributes["url.full"]).toBe(
+			"https://api.example.com/items?api_key=REDACTED&page=2",
+		);
+		expect(fetcherSpan?.attributes["http.response.status_code"]).toBe(200);
+		expect(fetcherSpan?.attributes["http.retry.attempt"]).toBe(1);
+	});
+
+	it("attaches active span traceId and redacts secret query params on FetcherError", async () => {
+		const { layer: tracerLayer } = makeTestTracer("11111111111111111111111111111111");
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(req, new Response("Rate limited", { status: 429 })),
+			),
+		);
+
+		const error = await Effect.runPromise(
+			Effect.flip(
+				fetcher(
+					"https://api.example.com/v1/search",
+					"GET",
+					{ redactedQueryParams: ["customSecret"] },
+					{ token: "tok_secret", customSecret: "shh", q: "hello" },
+				),
+			).pipe(Effect.provide(Layer.merge(clientLayer, tracerLayer))),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.traceId).toBe("11111111111111111111111111111111");
+		expect(error.url).toBe(
+			"https://api.example.com/v1/search?token=REDACTED&customSecret=REDACTED&q=hello",
+		);
+		expect(error.message).not.toContain("tok_secret");
+		expect(error.message).not.toContain("shh");
+	});
+
+	it("prefers upstream traceparent traceId on response errors when present", async () => {
+		const upstreamTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(
+				HttpClientResponse.fromWeb(
+					req,
+					new Response("Internal Error", {
+						status: 500,
+						headers: { traceparent: `00-${upstreamTraceId}-00f067aa0ba902b7-01` },
+					}),
+				),
+			),
+		);
+
+		const error = await Effect.runPromise(
+			Effect.flip(Effect.provide(fetcher("/api/upstream"), clientLayer)),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.traceId).toBe(upstreamTraceId);
+	});
+
+	it("honours redactingEveryUrlParam for error URLs and spans while keeping wire URL intact", async () => {
+		const { spans, layer: tracerLayer } = makeTestTracer("22222222222222222222222222222222");
+		let wireUrl = "";
+		const clientLayer = makeClient((req) => {
+			wireUrl = req.url;
+			return Effect.succeed(
+				HttpClientResponse.fromWeb(req, new Response("Forbidden", { status: 403 })),
+			);
+		});
+
+		const error = await Effect.runPromise(
+			redactingEveryUrlParam(
+				Effect.flip(
+					fetcher("https://hooks.example.com/cb", "GET", {}, { opaque: "supersecret", id: 7 }),
+				),
+			).pipe(Effect.provide(Layer.merge(clientLayer, tracerLayer))),
+		);
+
+		expect(wireUrl).toBe("https://hooks.example.com/cb?opaque=supersecret&id=7");
+		expect(error.url).toBe("https://hooks.example.com/cb?opaque=REDACTED&id=REDACTED");
+		const fetcherSpan = spans.find((s) => s.name === "http.fetcher");
+		expect(fetcherSpan?.attributes["url.full"]).toBe(
+			"https://hooks.example.com/cb?opaque=REDACTED&id=REDACTED",
+		);
+	});
+
+	it("redacts sensitive query parameters on SSRF pre-flight rejections", async () => {
+		const clientLayer = makeClient((req) =>
+			Effect.succeed(HttpClientResponse.fromWeb(req, new Response("{}", { status: 200 }))),
+		);
+
+		const error = await Effect.runPromise(
+			Effect.flip(
+				Effect.provide(
+					fetcher(
+						"https://evil.example.com/steal",
+						"GET",
+						{ blockedHosts: ["evil.example.com"] },
+						{ api_key: "top_secret" },
+					),
+					clientLayer,
+				),
+			),
+		);
+
+		expect(error).toBeInstanceOf(FetcherError);
+		expect(error.url).toBe("https://evil.example.com/steal?api_key=REDACTED");
+		expect(error.url).not.toContain("top_secret");
 	});
 });
