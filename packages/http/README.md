@@ -62,36 +62,73 @@ Core HTTP function. All convenience methods delegate to this.
 
 Returns `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`.
 
-URL resolution: absolute URLs are used as-is; relative paths are prefixed with `VITE_SITE_URL`, `SITE_URL`, or `http://localhost:5173`.
+URL resolution: absolute URLs are used as-is; relative paths are joined to `options.baseUrl` or, by default, to `VITE_SITE_URL`, `SITE_URL`, or `http://localhost:5173` (no prefix in a browser or web worker, where the transport resolves relative paths against `location`). `params` are appended to the query string: before any `#fragment`, and joined with `&` when the URL already has a query (`/items?sort=asc` + `{ page: 2 }` → `/items?sort=asc&page=2`).
+
+Nothing is read when the effect is built. The base URL, the environment and any `baseUrl` function are resolved each time the effect runs, so the effect is safe to build at module load and in runtimes without `process` (edge, workers, browsers).
 
 ### FetcherOptions
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `retries` | `number` | `0` | Retry count on failure |
-| `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff) |
-| `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers and body |
+| `retries` | `number` | `0` | Retry count on failure (integer, or `Infinity` bounded by `deadline` / `retryOn`) |
+| `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff); must be finite |
+| `retryOn` | `(context: RetryContext) => boolean` | -- | Replaces the built-in retry rule; receives its verdict as `retryableByDefault` (see [Retry Behavior](#retry-behavior)) |
+| `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers, body and redirects; `Infinity` for none |
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
 | `respectRetryAfter` | `boolean` | `true` | Honours `Retry-After` headers (seconds or HTTP-date) on `429`/`503` responses |
 | `maxRetryAfter` | `number` | `60000` | Longest `Retry-After` (ms) that is waited out; a longer one fails fast instead of sleeping |
+| `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in a non-2xx error message and in `responseData.responseText` of an unparseable 2xx body (`Infinity` keeps all) |
 | `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
+| `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
+| `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
+| `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
-| `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid URL, host filter rejection, body encoding) |
+| `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding) |
 | `signal` | `AbortSignal` | -- | Abort signal |
 | `bodyType` | `"json" \| "text" \| "form"` | `"json"` | Request body encoding. `"form"` requires a `FormData` body (fails fast otherwise) |
-| `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, absolute-URL requests to any other host fail with `FetcherError` |
-| `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Absolute-URL requests to a matching host fail with `FetcherError` |
+| `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
+| `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
-The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply only to **absolute** URLs — relative paths join to the trusted base URL, so `fetcher("/api/...")` is never blocked. This is basic hostname filtering, not full SSRF defence against DNS rebinding or alternate IP encodings.
+Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent.
+
+The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply to absolute URLs and to relative paths that resolve to another origin than the base (in a browser, `//evil.com/x`, `/\evil.com/x` or `" https://evil.com"` all do). A plain relative path on the base origin is not checked, so `fetcher("/api/...")` is never blocked. The check is repeated on the URL the client actually sends, so a custom client that rewrites requests (`prependUrl`, a gateway) cannot move one past the lists. Outside browsers, every redirect hop is checked too (see [Redirects](#redirects)).
+
+A URL that leaves the base origin must use `http:` or `https:` outside browsers, and everywhere once host lists or origin headers are set: `file:` and `data:` targets fail before anything is sent (Bun's `fetch` reads `file:` URLs, and an empty `file:` hostname would pass a block-list). This is basic hostname filtering, not full SSRF defence against DNS rebinding or alternate IP encodings.
+
+### Origin-scoped headers
+
+`originHeaders` attaches headers only when the request's origin matches a key exactly, for values such as a deployment protection bypass token that must never reach another host:
+
+```ts
+get("/api/data", {
+  originHeaders: { "https://preview.example.com": { "x-bypass-token": token } },
+});
+```
+
+Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spelling and default ports are normalised, so `"HTTPS://Preview.Example.com:443/"` is the same key. A different scheme, port or subdomain, or a trailing-dot host, never matches. A key with a path, query, fragment or credentials fails the call before anything is sent; the key is checked as written, so a path that the URL parser would collapse (`/admin/..`, `/%2e/`, a backslash) is rejected too. Origin headers are applied after `headers` and win on a clash, and their values never appear in error messages.
+
+### Redirects
+
+`fetch` follows redirects on its own and forwards custom headers to wherever they lead (only `Authorization` is dropped across origins). So when a request carries `originHeaders`, `allowedHosts` or `blockedHosts`, the fetcher takes redirects over, outside browsers:
+
+- The transport is told not to follow (`redirect: "manual"`), and the fetcher follows each hop itself, up to `maxRedirects` (default `20`, as in `fetch`). Only `301`, `302`, `303`, `307` and `308` are followed, as in `fetch`; another `3xx` (`300`, `304`, ...) is an ordinary response even with a `Location`.
+- Every hop is checked against the host lists before it is requested. A hop to the trusted origin (the base URL's, or the page's) of an unchecked relative request remains exempt, as that request was. With `baseUrl: ""` on a server there is no trusted origin, so every request is checked, the first one included.
+- Origin headers are added only to hops on a matching origin. `Authorization`, `Proxy-Authorization` and `Cookie` are dropped once a hop leaves the origin, and `303` (or `301`/`302` after a `POST`) switches to `GET` without the body, as `fetch` does. Headers in a provided `FetchHttpClient.RequestInit` are moved onto the first request (its own headers win on a clash), because the transport would otherwise add them to every hop; they are then dropped across origins like the rest.
+- A hop to a scheme other than `http`/`https` is refused, as `fetch` refuses it.
+- A refused hop, or one past `maxRedirects`, fails the call with a `FetcherError` that is never retried. The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
+
+Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists leaves redirects to the browser. Requests without these options are unchanged everywhere.
 
 ### Retry Behavior
 
 - Uses exponential backoff starting from `retryDelay`.
 - Honours server `Retry-After` headers (delta-seconds or HTTP-date) on `429` and `503` responses by default: the wait before a retry is `max(backoff, Retry-After)`.
 - **Long `Retry-After` fails fast.** When the server asks for longer than `maxRetryAfter` (default 60 s), the fetcher does not sleep and does not truncate the wait: it stops retrying immediately and fails with the real HTTP error (`status`, `responseData` and `retryAfterMs` intact). Opt out of `Retry-After` entirely with `respectRetryAfter: false` (pure exponential backoff).
-- **Always retries**: 429 (rate limit), 5xx, network errors, timeouts.
-- **Never retries**: validation errors, 4xx (except 429).
+- **Retries by default**: 429 (rate limit), 5xx, network errors, timeouts, unparseable 2xx bodies.
+- **Never retries by default**: validation errors, 4xx (except 429).
+- **`retryOn` replaces that rule.** It receives `{ error, status, method, attempt, retryableByDefault, isBrowser }` and returns whether to retry, so it can narrow the default (`(c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)` stops retrying `429` in the browser) or widen it. It runs only while retries remain and cannot override `deadline`, `maxRetryAfter` or failures that are final by nature (a refused redirect).
+- A timeout that fires while a `429`/`503` body is still arriving keeps the response's `status` and `Retry-After`, so the next wait still honours it.
 - Set `deadline` to bound total wall-clock time across all attempts and retry waits. When the next wait (backoff or `Retry-After`) would end at or after the deadline, the fetcher fails right away rather than sleeping until it. The resulting `FetcherError` has the message `Request exceeded deadline`, carries the **last real failure's** `status`, `responseData` and `retryAfterMs`, and exposes that failure as `error.cause`. A first attempt that hangs is cut off at the deadline (`status` is then absent).
 
 ### Convenience Methods
@@ -150,10 +187,10 @@ Thrown on network errors, timeouts, deadlines, and non-2xx responses.
 | Property | Type | Description |
 |----------|------|-------------|
 | `_tag` | `"FetcherError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
-| `message` | `string` | Error description |
+| `message` | `string` | Error description. A non-2xx message embeds at most `maxErrorBodyChars` of the upstream body (never splitting a surrogate pair), with control and bidirectional-override characters replaced by spaces |
 | `url` | `string` | The **redacted** request URL: userinfo, sensitive query values and sensitive fragment values are replaced with `REDACTED`. The real URL is only ever sent on the wire |
 | `status` | `number?` | HTTP status code (on a deadline error: the last failed attempt's status) |
-| `responseData` | `unknown?` | Response body if available. **May contain sensitive upstream data and is not redacted** |
+| `responseData` | `unknown?` | Response body if available: parsed JSON, or `{ originalError, responseText }` for an unparseable 2xx body (`responseText` capped at `maxErrorBodyChars`). **May contain sensitive upstream data and is not redacted** |
 | `cause` | `unknown?` | On a deadline error, the last attempt's failure |
 | `attempt` | `number?` | Retry attempt number |
 | `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |

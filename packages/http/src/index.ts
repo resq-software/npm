@@ -43,6 +43,7 @@
  */
 
 export type {
+	BaseUrl,
 	FetcherErrorMetadata,
 	FetcherOptions,
 	FetcherValidationErrorMetadata,
@@ -50,8 +51,10 @@ export type {
 	HostPattern,
 	HttpMethod,
 	JsonValue,
+	OriginHeaders,
 	QueryParams,
 	RequestBody,
+	RetryContext,
 } from "./fetcher.js";
 export {
 	createApiResponseSchema,
