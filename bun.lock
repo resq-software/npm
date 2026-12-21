@@ -108,7 +108,7 @@
         "@types/react-dom": "^19.3.0",
         "@vitejs/plugin-react-swc": "^4.3.3",
         "typescript": "7.0.2",
-        "vite": "^8.3.1",
+        "vite": "^8.4.4",
       },
     },
     "packages/analytics": {
@@ -163,7 +163,7 @@
     },
     "packages/dsa": {
       "name": "@resq-systems/dsa",
-      "version": "3.0.1",
+      "version": "3.0.2",
       "devDependencies": {
         "@jsheaven/perf": "^1.1.1",
         "@total-typescript/ts-reset": "^0.6.1",
@@ -241,7 +241,7 @@
     },
     "packages/http": {
       "name": "@resq-systems/http",
-      "version": "3.0.1",
+      "version": "3.1.0",
       "dependencies": {
         "@resq-systems/types": "^0.2.1",
       },
@@ -354,7 +354,7 @@
     },
     "packages/security": {
       "name": "@resq-systems/security",
-      "version": "3.0.3",
+      "version": "3.0.4",
       "dependencies": {
         "@resq-systems/types": "^0.2.1",
         "dompurify": "^3.5.0",
@@ -408,7 +408,7 @@
     },
     "packages/ui": {
       "name": "@resq-systems/ui",
-      "version": "0.42.2",
+      "version": "0.42.3",
       "dependencies": {
         "@base-ui/react": "^1.8.0",
         "@phosphor-icons/react": "^2.1.10",
@@ -461,7 +461,7 @@
         "tinyglobby": "^0.2.17",
         "tsdown": "0.23.0",
         "typescript": "7.0.2",
-        "vite": "^8.3.8",
+        "vite": "^8.4.4",
         "vitest": "5.0.5",
         "wrangler": "4.143.1",
       },
@@ -495,7 +495,7 @@
     "next": "^16.5.3",
     "postcss": ">=8.5.18",
     "sharp": "^0.35.5",
-    "shell-quote": "^1.11.0",
+    "shell-quote": "^1.12.0",
     "smol-toml": "^1.8.1",
     "socket.io-parser": "^4.2.7",
     "source-map-js": "^1.2.4",
@@ -504,7 +504,7 @@
     "typescript": "7.0.2",
     "undici": "^7.30.5",
     "uuid": ">=14.0.0",
-    "vite": "^8.3.8",
+    "vite": "^8.4.4",
     "ws": "^8.23.4",
   },
   "packages": {
