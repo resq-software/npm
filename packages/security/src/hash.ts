@@ -91,17 +91,21 @@ export function getHashForBuffer(buffer: ArrayBuffer): string {
  * `d < 5 ? d + 5 : d > 5 ? d - 5 : d`. Provides obscurity, not security — do not
  * use it to protect secrets.
  *
+ * The input is split by code point, so astral characters (emoji, CJK extension
+ * characters) stay intact and the output of a well-formed string is well-formed.
+ * For BMP-only input the result is identical to a per-code-unit split.
+ *
  * Despite "scramble", the transform is **not a true inverse**: the digit map sends
  * both `0` and `5` to `5`, so any input containing those digits cannot be
  * recovered unambiguously. Non-digit characters (including whitespace) are only
  * reordered, never substituted. Deterministic and free of side effects.
  *
  * @param str - The string to transform.
- * @returns The transformed string, same length as `str`.
+ * @returns The transformed string, with the same code points as `str` (digits
+ *   aside) and therefore the same UTF-16 length.
  */
 export function lns(str: string): string {
-	// biome-ignore lint/plugin/no-char-splits: lns is defined over UTF-16 code units; switching to code points would change its output for existing callers.
-	const result = str.split("");
+	const result = Array.from(str);
 	result.push(...result.splice(0, Math.round(result.length / 5)));
 	result.push(...result.splice(0, Math.round(result.length / 4)));
 	result.push(...result.splice(0, Math.round(result.length / 3)));

@@ -38,12 +38,19 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
 
-      - uses: $/.github/actions/prepare
+      # npm trusted publishing (OIDC) needs npm 11.5.1 or later, and the runner
+      # image's default Node ships npm 10.x. Node 24 bundles a new enough npm.
+      # Installed before `prepare` so dependencies install and the packages
+      # build under the same Node that publishes them.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          # No registry-url: setup-node would write its own .npmrc and point
+          # NPM_CONFIG_USERCONFIG at it. The npm-publish-auth step owns auth.
+          package-manager-cache: false
 
-      - name: Set up npm auth
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > ~/.npmrc
+      - uses: $/.github/actions/prepare
 
       # The set of versions each public package already has on the registry.
       # Diffed against the manifests afterwards to work out what this run actually
@@ -77,7 +84,9 @@ jobs:
               # Anything else — auth, network, a registry 5xx — must NOT be silently
               # read as "unpublished", or a transient blip would mark an untouched
               # package as newly released and send a stale tarball to attestation.
-              if printf '%s' "$out" | grep -q 'E404'; then
+              # A here-string, not a pipe: under pipefail, `printf | grep -q` can
+              # fail with SIGPIPE when grep exits early, misreading E404 (SC2337).
+              if grep -q 'E404' <<< "$out"; then
                 versions="[]"
                 break
               fi
@@ -93,6 +102,20 @@ jobs:
           done
           cat "$RUNNER_TEMP/pre-publish.tsv"
 
+      # Publishing authenticates with npm trusted publishing: each `npm publish`
+      # that `changeset publish` runs exchanges this job's OIDC token (hence
+      # `id-token: write` above) for a short-lived publish token. NPM_TOKEN is
+      # optional. While it is set it serves only as a fallback for packages with
+      # no trusted publisher, such as a package's very first publish. See
+      # .github/RELEASING.md. Placed after the registry lookups, which need no
+      # credentials, so a token is on disk only for the publish itself.
+      - name: Set up npm publishing
+        uses: $/.github/actions/npm-publish-auth
+        with:
+          npm-token: ${{ secrets.NPM_TOKEN }}
+
+      # changesets/action v2 neither reads NPM_TOKEN nor writes .npmrc; auth is
+      # entirely the previous step's.
       - name: Run Changesets
         id: changesets
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
@@ -102,7 +125,28 @@ jobs:
           publish-script: bun run release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      # npm reports a publish it could not authenticate as `404 Not Found - PUT`,
+      # which reads like a missing package. That is how the token expiry that
+      # prompted trusted publishing first showed up, so say what it usually means.
+      - name: Explain a failed release
+        if: failure() && steps.changesets.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          doc="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/.github/RELEASING.md"
+          # The backticks below are Markdown code spans for the job summary, meant
+          # to stay literal inside single quotes, so SC2016 is a false positive.
+          # shellcheck disable=SC2016
+          {
+            printf '%s\n' '### The release step failed' ''
+            printf '%s\n' 'If the log shows `404 Not Found - PUT`, `E401` or `ENEEDAUTH` for a package, npm did not accept the credentials of this job for it. The usual causes:' ''
+            printf '%s\n' '- the package has no trusted publisher for `release.yml`, or it allows only staging;'
+            printf '%s\n' '- its trusted publisher was created more than 2 days before this publish;'
+            printf '%s\n' '- the package has never been published, which trusted publishing cannot do;'
+            printf '%s\n' '- and there is no working `NPM_TOKEN` to fall back to.' ''
+            printf 'Fix it as [RELEASING.md](%s) describes, then re-run this workflow run. Packages that already published are skipped on the re-run.\n' "$doc"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Release failed::If npm reported 404 Not Found - PUT, E401 or ENEEDAUTH, publishing was not authenticated. See ${doc}"
 
       # What actually got published, computed rather than parsed.
       #

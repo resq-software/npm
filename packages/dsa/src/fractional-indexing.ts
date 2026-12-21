@@ -70,9 +70,16 @@ function digitIndex(char: string): number {
 }
 
 /**
- * Throws if `key` is not a canonical order key.
+ * Throws if `key` is not a canonical order key: every character must be one of
+ * the base-62 digits `0-9A-Za-z`, the integer part must be well-formed, and a
+ * fractional part must not end in a zero.
  */
 export function validateOrderKey(key: string): void {
+	for (let i = 0; i < key.length; i++) {
+		if (!DIGITS.includes(key[i])) {
+			throw new Error(`invalid order key: ${key}`);
+		}
+	}
 	if (key === SMALLEST_INTEGER) {
 		throw new Error(`invalid order key: ${key}`);
 	}
