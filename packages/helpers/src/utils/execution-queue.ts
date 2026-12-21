@@ -22,6 +22,7 @@
  * @module @resq-systems/helpers/utils/execution-queue
  */
 
+import { Fifo } from "./_fifo.js";
 import { sleep } from "./control";
 
 /**
@@ -55,7 +56,7 @@ import { sleep } from "./control";
  * @internal
  */
 export class ExecutionQueue {
-	private queue: (() => Promise<unknown>)[] = [];
+	private readonly queue = new Fifo<() => Promise<unknown>>();
 	private running = false;
 
 	/**
@@ -95,15 +96,14 @@ export class ExecutionQueue {
 	 * ```
 	 */
 	isEmpty() {
-		return this.queue.length === 0 && !this.running;
+		return this.queue.size === 0 && !this.running;
 	}
 
 	private async run() {
 		if (this.running) return;
 		try {
 			this.running = true;
-			while (this.queue.length) {
-				const task = this.queue.shift()!;
+			for (let task = this.queue.take(); task !== undefined; task = this.queue.take()) {
 				await task();
 				if (this.timeout) {
 					await sleep(this.timeout);
@@ -189,6 +189,6 @@ export class ExecutionQueue {
 	 * ```
 	 */
 	close() {
-		this.queue = [];
+		this.queue.clear();
 	}
 }
