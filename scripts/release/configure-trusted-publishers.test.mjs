@@ -37,7 +37,9 @@ import {
 	repositorySlug,
 	selectPackages,
 	sharedRepository,
+	printableCommand,
 	trustCommandArgs,
+	windowsCommandLine,
 } from "./configure-trusted-publishers.mjs";
 
 const TARGET = { repository: "acme/widgets", workflow: "release.yml" };
@@ -380,6 +382,38 @@ describe("npm arguments", () => {
 		);
 		const args = trustCommandArgs("@acme/dsa", "acme/widgets", "release.yml", "npm");
 		assert.equal(args[args.indexOf("--environment") + 1], "npm");
+	});
+
+	it("quotes each argument that cmd.exe could split or interpret on Windows", () => {
+		const line = windowsCommandLine(
+			trustCommandArgs("@acme/dsa", "acme/widgets", "release.yml", "npm release"),
+		);
+		assert.ok(line.startsWith("npm.cmd trust github @acme/dsa --file release.yml "));
+		assert.ok(line.includes('--environment "npm release"'));
+		assert.ok(line.endsWith(`--registry ${REGISTRY}`));
+		assert.equal(
+			windowsCommandLine(["view", "a&b", "x|y", "(z)"]),
+			'npm.cmd view "a&b" "x|y" "(z)"',
+		);
+		assert.equal(
+			windowsCommandLine(registryArgs("@acme/dsa")),
+			`npm.cmd --registry ${REGISTRY} "--@acme:registry=${REGISTRY}"`,
+		);
+	});
+
+	it("refuses an argument cmd.exe would change even inside quotes", () => {
+		for (const arg of ['say "hi"', "100%", "%PATH%", "line\nbreak", "ends\\"]) {
+			assert.throws(() => windowsCommandLine(["trust", arg]), /through cmd\.exe unchanged/, arg);
+		}
+	});
+
+	it("prints commands quoted for the maintainer's shell", () => {
+		const args = trustCommandArgs("@acme/dsa", "acme/widgets", "release.yml", "npm release");
+		const posix = printableCommand(args, "linux");
+		assert.ok(posix.startsWith("npm trust github @acme/dsa --file release.yml "));
+		assert.ok(posix.includes("--environment 'npm release'"));
+		assert.equal(printableCommand(["trust", "it's"], "darwin"), `npm trust 'it'\\''s'`);
+		assert.equal(printableCommand(args, "win32"), windowsCommandLine(args));
 	});
 
 	it("gives npm trust no scoped registry flag, which it rejects with EUSAGE", () => {

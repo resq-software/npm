@@ -36,7 +36,7 @@ The `NPM_TOKEN` repository secret is optional. When it is set, [`npm-publish-aut
 You need to be a maintainer of the packages on npm, with 2FA on your account, and npm 11.15.0 or later locally (`npm install --global npm@latest`). Then, from the repository root:
 
 ```sh
-npm login
+npm login --registry https://registry.npmjs.org/
 node scripts/release/configure-trusted-publishers.mjs --dry-run   # look first
 node scripts/release/configure-trusted-publishers.mjs
 ```
@@ -69,7 +69,7 @@ Trusted publishing cannot create a package. Its first version has to be publishe
 Once every package has published through its trusted publisher:
 
 1. Delete the `NPM_TOKEN` repository secret, and revoke the token on npmjs.com. New packages and [`release-package.yml`](#publishing-one-package-by-hand) need a token again when they come up.
-2. For each package, set **Settings → Publishing access** on npmjs.com to **Require two-factor authentication and disallow tokens**. Trusted publishing keeps working.
+2. For each package, set **Settings → Publishing access** on npmjs.com to **Require two-factor authentication and disallow tokens**. Trusted publishing keeps working, but no token can publish that package any more, including a restored `NPM_TOKEN`. See [Publishing one package by hand](#publishing-one-package-by-hand) for what that means for `release-package.yml`.
 3. Optionally, limit publishing to `master`. A trusted publisher checks the workflow's filename, not the branch it ran from. Anyone who can push a branch can edit `release.yml` on it to run on that branch, and that run could publish. To prevent that:
    - create a GitHub environment restricted to `master`;
    - add `environment: <name>` to the release job;
@@ -83,13 +83,17 @@ Once every package has published through its trusted publisher:
 
 npm's trusted-publishing page says a package can have up to 10. If the registry accepts a second publisher, `--workflow release-package.yml` adds one, subject to the same 2-day rule.
 
+A package whose publishing access disallows tokens (step 2 of [Hardening](#hardening)) accepts only its trusted publishers, so `NPM_TOKEN` cannot publish it from here. To publish it with this workflow, either add `release-package.yml` as a second trusted publisher as above, or switch its publishing access to a setting that allows tokens for that one publish and switch it back afterwards.
+
+The workflow skips a version that is already on npm, so re-running it after a later step failed finishes the GitHub Packages copy and the attestation without publishing again.
+
 To retry a failed release, prefer re-running the failed `release.yml` run. `changeset publish` skips versions that are already on npm, so a re-run publishes only what is missing.
 
 ## When a publish fails
 
 npm reports a publish it could not authenticate as `404 Not Found - PUT`, `E401` or `ENEEDAUTH`. For each package that failed, check:
 
-- **Its trusted publisher:** `npm trust list @resq-systems/<name>` should show `resq-software/npm`, `release.yml` and `permissions: publish` (`createPackage` with `--json`). `stage publish` alone cannot publish. If the publisher is wrong, or was created more than 2 days before the publish, revoke it with `npm trust revoke @resq-systems/<name> --id <id>`, then run the script again.
+- **Its trusted publisher:** `npm trust list @resq-systems/<name> --registry https://registry.npmjs.org/` should show `resq-software/npm`, `release.yml` and `permissions: publish` (`createPackage` with `--json`). `stage publish` alone cannot publish. If the publisher is wrong, or was created more than 2 days before the publish, revoke it with `npm trust revoke @resq-systems/<name> --id <id> --registry https://registry.npmjs.org/`, then run the script again.
 - **The npm version:** the **Check npm supports trusted publishing** step logs it, and it must be 11.5.1 or later.
 - **The package's `repository.url`:** it must point at `https://github.com/resq-software/npm`.
 - **The fallback token:** if one is expected, check the job summary's **npm auth** line.

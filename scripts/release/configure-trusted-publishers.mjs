@@ -70,13 +70,17 @@ export const PUBLISH_PERMISSION = "createPackage";
 /** npm's docs recommend pausing 2 seconds between trust calls to avoid rate limits. */
 const CALL_SPACING_MS = 2000;
 
-const NPM_BIN = process.platform === "win32" ? "npm.cmd" : "npm";
+/**
+ * Characters that cmd.exe and POSIX shells both pass through untouched, so an
+ * argument made only of them needs no quotes.
+ */
+const PLAIN_ARG = /^[A-Za-z0-9@/:._-]+$/;
 
 const USAGE = `Usage: node scripts/release/configure-trusted-publishers.mjs [options]
 
 Registers this repository's release workflow as the npm trusted publisher of
 each package, with \`npm trust github\`. Run it from a terminal after
-\`npm login\`; npm asks for 2FA on the first call.
+\`npm login --registry ${REGISTRY}\`; npm asks for 2FA on the first call.
 
 Options:
   --dry-run          Show what would change and create nothing.
@@ -478,6 +482,46 @@ export function registryArgs(name) {
 export const TRUST_REGISTRY_ARGS = Object.freeze(["--registry", REGISTRY]);
 
 /**
+ * Builds the cmd.exe command line that runs npm on Windows.
+ *
+ * npm is a batch file there (`npm.cmd`), so it has to run through cmd.exe, and
+ * Node does not quote the arguments it hands to a shell: `--environment "npm
+ * release"` would reach npm as two words. Each argument that is not plain gets
+ * double quotes. Inside quotes cmd.exe still expands `%VAR%`, and a `"`, a line
+ * break or a trailing backslash would end the quoting early, so those are
+ * refused rather than passed on altered.
+ *
+ * @param {readonly string[]} args - npm's arguments, without the leading `npm`.
+ * @returns {string} The whole command line.
+ * @throws {Error} When an argument cannot pass through cmd.exe unchanged.
+ */
+export function windowsCommandLine(args) {
+	const quoted = args.map((arg) => {
+		if (/["%\r\n]/.test(arg) || arg.endsWith("\\")) {
+			throw new Error(`cannot pass ${JSON.stringify(arg)} to npm through cmd.exe unchanged`);
+		}
+		return PLAIN_ARG.test(arg) ? arg : `"${arg}"`;
+	});
+	return ["npm.cmd", ...quoted].join(" ");
+}
+
+/**
+ * Formats an npm command for a maintainer to read or paste into their shell,
+ * quoted so an argument with a space stays one argument.
+ *
+ * @param {readonly string[]} args - npm's arguments, without the leading `npm`.
+ * @param {string} [platform] - The platform to quote for; defaults to this one.
+ * @returns {string} The command, starting with `npm` (`npm.cmd` on Windows).
+ */
+export function printableCommand(args, platform = process.platform) {
+	if (platform === "win32") return windowsCommandLine(args);
+	const quoted = args.map((arg) =>
+		PLAIN_ARG.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`,
+	);
+	return ["npm", ...quoted].join(" ");
+}
+
+/**
  * Builds the `npm trust github` arguments that make `workflow` in `repository`
  * a trusted publisher of `name`, allowed to run `npm publish`.
  *
@@ -535,12 +579,15 @@ function lastLine(text) {
  * it can.
  */
 function runNpm(args, { interactive = false } = {}) {
-	const result = spawnSync(NPM_BIN, args, {
+	const options = {
 		cwd: REPO_ROOT,
 		encoding: "utf8",
 		stdio: interactive ? "inherit" : ["ignore", "pipe", "pipe"],
-		shell: process.platform === "win32",
-	});
+	};
+	const result =
+		process.platform === "win32"
+			? spawnSync(windowsCommandLine(args), { ...options, shell: true })
+			: spawnSync("npm", args, options);
 	if (result.error) throw result.error;
 	return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
@@ -605,14 +652,17 @@ async function configurePackage(pkg, { repository, workflow, environment, dryRun
 		console.log(`  ✖ trusts ${workflow}, but ${trust.problems.join("; and ")}.`);
 		console.log("    Replace it: revoke it, then run this script again.");
 		for (const config of trust.matches) {
-			if (config.id) console.log(`      npm trust revoke ${pkg.name} --id ${config.id}`);
+			if (config.id) {
+				const revoke = ["trust", "revoke", pkg.name, "--id", config.id, ...TRUST_REGISTRY_ARGS];
+				console.log(`      ${printableCommand(revoke)}`);
+			}
 		}
 		return "attention";
 	}
 
 	const args = trustCommandArgs(pkg.name, repository, workflow, environment);
 	if (dryRun) {
-		console.log(`  would run: npm ${args.join(" ")}`);
+		console.log(`  would run: ${printableCommand(args)}`);
 		return "would-create";
 	}
 
@@ -627,7 +677,7 @@ async function configurePackage(pkg, { repository, workflow, environment, dryRun
 	if (trust?.status === "other" || trust === undefined) {
 		console.log(
 			"    If npm says a trusted publisher already exists, the registry allows only one per package.\n" +
-				`    Look at it with \`npm trust list ${pkg.name}\`; to replace it, revoke it by id and run this script again.`,
+				`    Look at it with \`${printableCommand(["trust", "list", pkg.name, ...TRUST_REGISTRY_ARGS])}\`; to replace it, revoke it by id and run this script again.`,
 		);
 	}
 	return "failed";
@@ -659,12 +709,18 @@ async function main(argv) {
 
 	const packages = selectPackages(readPublicPackages(PACKAGES_DIR), options.packages);
 	const repository = sharedRepository(packages);
+	if (process.platform === "win32" && packages.length > 0) {
+		// Fail here, before the plan and the prompt, rather than at the first package.
+		windowsCommandLine(
+			trustCommandArgs(packages[0].name, repository, options.workflow, options.environment),
+		);
+	}
 
 	const whoami = runNpm(["whoami", ...registryArgs()]);
 	const loggedIn = whoami.status === 0;
 	if (!loggedIn && !options.dryRun) {
 		throw new Error(
-			"Not logged in to registry.npmjs.org. Run `npm login` first: trust commands need a maintainer session with 2FA, not an automation token.",
+			`Not logged in to registry.npmjs.org. Run \`npm login --registry ${REGISTRY}\` first: trust commands need a maintainer session with 2FA, not an automation token.`,
 		);
 	}
 
