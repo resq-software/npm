@@ -97,6 +97,7 @@ Recursively redacts sensitive fields from an object for safe logging.
 
 - **sensitiveFields** (`string[]`, default: `["password", "passwordHash", "token", "secret", "twoFactorSecret", "apiKey"]`)
 - Email fields are automatically masked.
+- Own keys named `__proto__` are kept as own keys of the result. Content nested deeper than 256 levels is replaced by `"[Truncated]"` instead of recursed into, and a circular reference throws `RangeError`.
 
 ```ts
 sanitizeForLogging({ password: "secret", email: "john@example.com", name: "John" });
@@ -303,19 +304,19 @@ if (!csrf.valid) return forbid();
 
 | Function | Prevents |
 |----------|----------|
-| `isAllowedOrigin(origin, allowlist, opts?)` | CORS misconfiguration. Exact match only — no prefix, suffix, or substring path exists through it. `null` and `*` refused; subdomain matching is opt-in and label-boundary anchored |
-| `normalizeOrigin(origin)` | Returns the canonical origin, or `null` when the value carries a path, query, or userinfo |
+| `isAllowedOrigin(origin, allowlist, opts?)` | CORS misconfiguration. Exact match only — no prefix, suffix, or substring path exists through it. `null` and `*` refused; subdomain matching is opt-in, label-boundary anchored, and refuses empty labels (`x..a.com`) |
+| `normalizeOrigin(origin)` | Returns the canonical origin, or `null` when the value carries a path, query, fragment, or userinfo (an empty `?` or `#` included) |
 | `checkCorsResponsePolicy(policy)` | The credentialed-wildcard mistake (`ACAO: *` with `ACAC: true`) |
 | `createCsrfToken(secret, opts?)` / `verifyCsrfToken(token, secret, opts?)` | CSRF. Signed double-submit: HMAC-SHA256 over length-prefixed fields, constant-time length-blind comparison, signed expiry, optional session binding |
-| `assertUploadType(candidate)` | Unrestricted upload. Requires the declared `Content-Type`, the filename extension, and the magic bytes to agree on one allowlisted type |
-| `detectFileSignature(headBytes)` | Identifies a file from its leading bytes |
+| `assertUploadType(candidate)` | Unrestricted upload. Requires the declared `Content-Type`, the filename extension, and the magic bytes to agree on one allowlisted type. Signatures are pinned past the bare magic number: the full `GIF87a`/`GIF89a`, `%PDF-1.`/`%PDF-2.`, a known BMP DIB header size, and a plausible mp4 `ftyp` box size and brand |
+| `detectFileSignature(headBytes)` | Identifies a file from its leading bytes. Pass at least 256: the text/SVG sniff skips a prolog (`<?xml?>`, comments, DOCTYPE, a prefixed root) and returns `null` when a longer file's prolog runs past that window |
 | `validateJsonpCallback(name)` | XSSI. A JSONP callback name is concatenated into executable JavaScript, so an allowlist is the only safe validation |
-| `analyzeQueryComplexity(query, limits?)` | Query-depth denial of service. Computed depth/alias/field bound, string- and comment-aware |
+| `analyzeQueryComplexity(query, limits?)` | Query-depth denial of service. Computed depth/alias/field bound, string- and comment-aware (comments end at LF or CR; block strings honour escaped triple quotes) |
 | `analyzeGraphQLRequest(body, limits?)` | Batched-request denial of service (API4). `analyzeQueryComplexity` measures one document; on an array batch the documented `req.body.query` call reads `undefined` and passes 250 operations. Counts top-level operations across the batch |
 | `resolveRedirectTarget(target, opts?)` | Open redirect (CWE-601). Allowlist: a same-site path, or an absolute URL whose host you named. Tests for control characters *before* testing for an authority, because tab/LF/CR escape the origin and the authority test cannot see them |
-| `classifyAddress(host)` / `isPubliclyRoutableAddress(host)` | Classifies an IP literal against the IANA special-purpose registries, unwrapping IPv4-mapped IPv6. Returns `null` for a name — *unknown*, not safe |
-| `assertOutboundUrl(url, policy?)` | SSRF. Default-deny: with no allowlist and `allowPublicHosts` off, even a hostname is refused, because nothing here can know what DNS will answer. A pre-connection check — redirects need re-validation per hop and egress control remains the durable fix |
-| `checkJsonPayloadLimits(text, limits?)` | Unrestricted resource consumption (API4). One linear pass over the JSON *text* — depth, container sizes, string lengths — before `JSON.parse` allocates the graph. Reports rather than enforces |
+| `classifyAddress(host)` / `isPubliclyRoutableAddress(host)` | Classifies an IP literal against the IANA special-purpose registries, unwrapping IPv4-mapped IPv6. Only `2000::/3` outside the special-purpose blocks counts as public IPv6; the rest is `reserved`. Returns `null` for a name — *unknown*, not safe |
+| `assertOutboundUrl(url, policy?)` | SSRF. Default-deny: with no allowlist and `allowPublicHosts` off, even a hostname is refused, because nothing here can know what DNS will answer. A pre-connection check — redirects need re-validation per hop and egress control remains the durable fix. Under a non-special scheme the host stays opaque, so a numeric-looking host (`foo://0x7f.1/`) is refused even when allowlisted |
+| `checkJsonPayloadLimits(text, limits?)` | Unrestricted resource consumption (API4). One linear pass over the JSON *text* — depth, container sizes, string lengths — before `JSON.parse` allocates the graph. Reports rather than enforces. `maxDepth` is clamped to 512, and string lengths count escapes at their written width |
 
 `sanitizeHtml` also registers a DOMPurify hook adding `rel="noopener noreferrer"` to
 links with a non-self `target`, preventing reverse tabnabbing. It is a no-op under
