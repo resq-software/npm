@@ -108,7 +108,7 @@
   - changed-files:
     - any-glob-to-any-file:
       - packages/dsa/src/schemas.ts
-      - packages/http/src/fetcher.ts
+      - packages/http/src/**/*
       - packages/rate-limiting/src/**/*
       - packages/security/src/**/*
       - packages/email-templates/src/schemas.ts

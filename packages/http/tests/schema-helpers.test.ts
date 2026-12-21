@@ -16,7 +16,7 @@
 
 import { Schema } from "effect";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { createApiResponseSchema, createPaginatedSchema } from "../src/fetcher";
+import { createApiResponseSchema, createPaginatedSchema } from "../src/index.js";
 
 const Item = Schema.Struct({ id: Schema.Number });
 // A value typed only as Schema.Schema<T>, as accepted on master.

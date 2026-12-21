@@ -12,10 +12,16 @@ bun --filter @resq-systems/http test
 
 ## What's here
 
-- `fetcher.ts` — the Effect-based HTTP client (retry, `Retry-After`, timeout, deadline, tracing, schema validation).
+- `fetcher.ts` — the entry points: `fetcher()` and the verb helpers. Each builds a cold Effect that runs `preflight.ts`, then `execute.ts`.
+- `execute.ts` — sends a pre-flighted request: body encoding, the per-attempt pipeline (redirects, timeout, parsing, validation), the retry loop, the deadline and the sanitised span.
+- `preflight.ts` — checks made before any I/O: numeric options, origin-header keys, base URL, request target, host lists and URL scheme.
+- `retry.ts` — `decideRetry`, `Retry-After` parsing and the never-retried failures. `response.ts` — non-2xx errors, JSON parsing and schema validation.
+- `redirect-policy.ts` — which redirect mode a request uses, the per-hop check and origin-scoped headers, and why a redirect went unfollowed.
+- `types.ts` — `FetcherOptions` and the other public types. `errors.ts` — `FetcherError`, `FetcherValidationError` and their guards. `schemas.ts` — the envelope schema builders.
+- `tracing.ts` — trace IDs and the body-free client span. `runtime.ts` — browser/worker detection.
 - `url.ts` — base-URL resolution, query appending, request-target resolution (parsed exactly as the HttpClient will), host allow/block matching and origin-scoped header matching.
 - `redirect.ts` — checked redirects: `redirect: "manual"` plus `HttpClient.followRedirects` over a client whose send step checks and decorates every hop.
-- `options.ts` — numeric option validation. `error-text.ts` — caps and cleans upstream text kept on errors.
+- `options.ts` — numeric option validation. `error-text.ts` — caps and cleans upstream text kept on errors, and redacts URLs in error messages.
 - `observability.ts` — header & URL redaction layers and URL scrubbing helpers; query and fragment redaction defaults are case-insensitive patterns (entry `./observability`).
 - `security.ts` — framework-agnostic security helpers (entry `./security`).
 - Core barrel (entry `.`).
