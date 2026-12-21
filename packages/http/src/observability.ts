@@ -61,25 +61,41 @@ export const DEFAULT_REDACTED_HEADER_NAMES: ReadonlyArray<string | RegExp> = Obj
 ]);
 
 /**
- * Default query-parameter names and patterns redacted in error URLs, spans, and
- * {@link httpRedactionLayer}. Covers OAuth parameters, API keys, and signed URL
- * tokens (AWS, GCP, generic).
+ * Default query-parameter (and URL-fragment parameter) redaction rules, applied in
+ * error URLs, span attributes, and {@link httpRedactionLayer}.
+ *
+ * Matching is case-insensitive and substring-based, so it covers the many
+ * spellings credentials take in the wild (`password`, `client_secret`,
+ * `x-api-key`, `Authorization`, `oauth_verifier`, `sessionId`, `jwt`, ...)
+ * rather than a closed list of names. Short, collision-prone names (`key`,
+ * `sig`, `code`, `sid`, `otp`, `state`, `challenge`) match exactly. Any name
+ * ending in `key` (`apiKey`, `licenseKey`, `signing_key`) is redacted.
+ *
+ * Only parameter names are matched. A secret nested inside another value (a
+ * callback URL in `?next=`), a path parameter (`;jsessionid=`) or a pair with no
+ * name (`?=value`) is not redacted; pass a pattern of your own for those.
+ *
+ * Redaction only affects what is logged, traced, or placed in errors; the request
+ * on the wire is never altered, so these rules deliberately err on the side of
+ * over-redacting.
  */
 export const DEFAULT_REDACTED_QUERY_PARAMS: ReadonlyArray<string | RegExp> = Object.freeze([
-	"token",
-	"access_token",
-	"refresh_token",
-	"id_token",
-	"api_key",
-	"apikey",
-	"key",
-	"secret",
-	"signature",
-	"sig",
-	"code",
-	"state",
-	"challenge",
-	"dpop",
+	/token/i,
+	/secret/i,
+	/passw/i,
+	/pwd/i,
+	/api[_-]?key/i,
+	/access[_-]?key/i,
+	/key$/i,
+	/auth/i,
+	/credential/i,
+	/session/i,
+	/jwt/i,
+	/bearer/i,
+	/signature/i,
+	/private/i,
+	/^(?:key|sig|code|sid|otp|state|challenge|dpop)$/i,
+	// Effect's OpenTelemetry `url.full` defaults, kept explicit for readers.
 	"X-Amz-Signature",
 	"X-Amz-Credential",
 	"X-Amz-Security-Token",
@@ -89,6 +105,62 @@ export const DEFAULT_REDACTED_QUERY_PARAMS: ReadonlyArray<string | RegExp> = Obj
 ]);
 
 const EVERY_PARAM_PATTERN: ReadonlyArray<RegExp> = Object.freeze([/^/]);
+
+//#endregion
+
+//#region Internals
+
+const decodeParamName = (name: string): string => {
+	if (!name.includes("%") && !name.includes("+")) return name;
+	try {
+		return decodeURIComponent(name.replace(/\+/g, " "));
+	} catch {
+		return name;
+	}
+};
+
+/** Redacts `key=value` pairs in a `&`-separated string; parts without `=` are kept. */
+const redactPairs = (pairs: string, patterns: ReadonlyArray<string | RegExp>): string =>
+	pairs
+		.split("&")
+		.map((part) => {
+			const eq = part.indexOf("=");
+			return eq !== -1 && UrlParams.isRedactedName(decodeParamName(part.slice(0, eq)), patterns)
+				? `${part.slice(0, eq + 1)}REDACTED`
+				: part;
+		})
+		.join("&");
+
+/**
+ * Redacts a URL fragment. A fragment that carries `key=value` pairs (OAuth
+ * implicit-flow responses, hash-routed `#/path?token=...`) is redacted like a
+ * query string; a plain anchor such as `section` is returned unchanged.
+ */
+const redactFragment = (fragment: string, patterns: ReadonlyArray<string | RegExp>): string => {
+	const routeQuery = fragment.indexOf("?");
+	if (routeQuery !== -1) {
+		return `${fragment.slice(0, routeQuery + 1)}${redactPairs(fragment.slice(routeQuery + 1), patterns)}`;
+	}
+	return redactPairs(fragment, patterns);
+};
+
+/**
+ * Redacts userinfo, query values, and fragment values of `url` whose names match
+ * `patterns` (strings: exact, case-insensitive; RegExps: tested against the
+ * decoded name). Shared by every redaction path so the query and the fragment
+ * always follow the same rules.
+ *
+ * @internal
+ */
+export function redactUrlWithPatterns(
+	url: string,
+	patterns: ReadonlyArray<string | RegExp>,
+): string {
+	const hash = url.indexOf("#");
+	if (hash === -1) return UrlParams.redactUrl(url, patterns);
+	const base = UrlParams.redactUrl(url.slice(0, hash), patterns);
+	return `${base}#${redactFragment(url.slice(hash + 1), patterns)}`;
+}
 
 //#endregion
 
@@ -117,7 +189,7 @@ export function redactUrl(url: string, extraPatterns?: ReadonlyArray<string | Re
 		extraPatterns && extraPatterns.length > 0
 			? [...DEFAULT_REDACTED_QUERY_PARAMS, ...extraPatterns]
 			: DEFAULT_REDACTED_QUERY_PARAMS;
-	return UrlParams.redactUrl(url, patterns);
+	return redactUrlWithPatterns(url, patterns);
 }
 
 /**
@@ -136,7 +208,7 @@ export function redactUrl(url: string, extraPatterns?: ReadonlyArray<string | Re
  * ```
  */
 export function redactAllUrlParams(url: string): string {
-	return UrlParams.redactUrl(url, EVERY_PARAM_PATTERN);
+	return redactUrlWithPatterns(url, EVERY_PARAM_PATTERN);
 }
 
 /**

@@ -141,4 +141,21 @@ describe("sendEmail", () => {
 			expect(result.error.message).toContain("SMTP 500");
 		}
 	});
+
+	it('accepts both a bare address and a "Name <address>" string as from', async () => {
+		const send = vi.fn(async () => ({ ok: true, id: "msg_ok" }) as const);
+		const payload = {
+			name: "otp",
+			to: "user@example.com",
+			data: { code: "123456", firstName: "Ada" },
+		};
+		const dynamicFrom: string = ["ops", "@example.com"].join("");
+
+		await sendEmail({ send }, payload, { from: "ops@example.com" });
+		await sendEmail({ send }, payload, { from: "ResQ Systems <ops@example.com>" });
+		await sendEmail({ send }, payload, { from: dynamicFrom });
+
+		const froms = (send.mock.calls as unknown as [{ from: string }][]).map(([arg]) => arg.from);
+		expect(froms).toEqual(["ops@example.com", "ResQ Systems <ops@example.com>", "ops@example.com"]);
+	});
 });

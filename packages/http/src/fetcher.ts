@@ -35,8 +35,8 @@ import {
 	Option,
 	pipe,
 	Result,
-	Schedule,
 	Schema,
+	type Tracer,
 } from "effect";
 import {
 	Headers as HttpHeaders,
@@ -47,7 +47,12 @@ import {
 	HttpTraceContext,
 	UrlParams,
 } from "effect/http";
-import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrl } from "./observability.js";
+import {
+	DEFAULT_REDACTED_HEADER_NAMES,
+	DEFAULT_REDACTED_QUERY_PARAMS,
+	redactUrl,
+	redactUrlWithPatterns,
+} from "./observability.js";
 
 //#region Types
 
@@ -88,17 +93,16 @@ export type HostPattern = Lowercase<string> | `*.${string}`;
  */
 export interface FetcherOptions<T = unknown> {
 	/**
-	 * Number of **additional** attempts after the first, per Effect's
-	 * `Schedule.recurs`; total attempts are `retries + 1`. Non-negative; defaults
+	 * Number of **additional** attempts after the first; total attempts are
+	 * `retries + 1`. Non-negative; defaults
 	 * to `0` (no retry). Retries are filtered: a `429` is always retried, other
 	 * `4xx` responses and {@link FetcherValidationError} are never retried
 	 * regardless of this value.
 	 */
 	retries?: number;
 	/**
-	 * Base delay in **milliseconds** for the exponential backoff schedule
-	 * (`Schedule.exponential`) — the wait grows geometrically per attempt, not a
-	 * fixed gap. Defaults to `1000`. Ignored when {@link retries} is `0`.
+	 * Base delay in **milliseconds** for the exponential backoff — the wait
+	 * doubles per retry (`retryDelay`, `2 × retryDelay`, ...), not a fixed gap. Defaults to `1000`. Ignored when {@link retries} is `0`.
 	 */
 	retryDelay?: number;
 	/**
@@ -126,27 +130,38 @@ export interface FetcherOptions<T = unknown> {
 	 * Optional end-to-end request deadline in **milliseconds** spanning the initial
 	 * attempt plus all retries and backoff waits. Unlike {@link timeout} (which
 	 * bounds a single attempt), elapsing `deadline` immediately aborts any in-flight
-	 * attempt or retry sleep and fails with a {@link FetcherError}.
+	 * attempt or retry sleep and fails with a {@link FetcherError}
+	 * (`"Request exceeded deadline"`). A retry wait that would end at or after the
+	 * deadline is not slept: the call fails right away. The deadline error keeps the
+	 * last real failure: its `status`, `responseData` and `retryAfterMs` are copied
+	 * from it and the failure itself is the error's `cause`.
 	 */
 	deadline?: number;
 	/**
 	 * When `true` (default), retries on `429` and `503` responses wait at least the
 	 * duration requested by the server's `Retry-After` header (delta-seconds or HTTP
-	 * date), capped by {@link maxRetryAfter}. Set to `false` to ignore `Retry-After`
-	 * and use pure exponential backoff.
+	 * date), i.e. `max(backoff, Retry-After)`. A `Retry-After` longer than
+	 * {@link maxRetryAfter} is **not** waited out or truncated: retrying stops
+	 * immediately and the call fails with the real HTTP error (status,
+	 * `responseData` and `retryAfterMs` intact). Set to `false` to ignore
+	 * `Retry-After` and use pure exponential backoff.
 	 */
 	respectRetryAfter?: boolean;
 	/**
-	 * Maximum delay in **milliseconds** honoured from a `Retry-After` header when
-	 * {@link respectRetryAfter} is enabled. Prevents a misconfigured or malicious
-	 * upstream from stalling a caller indefinitely. Defaults to `60000` (60 s).
+	 * Longest `Retry-After` in **milliseconds** the fetcher will wait out when
+	 * {@link respectRetryAfter} is enabled; anything longer fails fast instead of
+	 * sleeping. Prevents a misconfigured or malicious upstream from stalling a caller
+	 * indefinitely. Defaults to `60000` (60 s).
 	 */
 	maxRetryAfter?: number;
 	/**
 	 * Additional query-parameter names or regular expressions whose values should be
 	 * redacted in error messages, {@link FetcherError.url}, and trace span attributes
 	 * (in addition to {@link DEFAULT_REDACTED_QUERY_PARAMS} and the active fiber's
-	 * `UrlParams.CurrentRedactedNames`). The unredacted URL is still sent on the wire.
+	 * `UrlParams.CurrentRedactedNames`). Strings match a parameter name exactly and
+	 * case-insensitively; a `RegExp` is tested against the decoded name. The same
+	 * rules apply to `key=value` pairs in the URL fragment. The unredacted URL is
+	 * still sent on the wire.
 	 */
 	redactedQueryParams?: readonly (string | RegExp)[];
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */
@@ -242,6 +257,8 @@ export interface FetcherErrorMetadata {
 	readonly traceId?: string | undefined;
 	/** Server-requested wait duration in milliseconds parsed from a `Retry-After` header. */
 	readonly retryAfterMs?: number | undefined;
+	/** The failure that led to this one, exposed as the standard `Error.cause`. */
+	readonly cause?: unknown;
 }
 
 /**
@@ -373,11 +390,16 @@ export class FetcherValidationError extends Error {
  *
  * Tagged with `_tag = "FetcherError"` for `Effect.catchTag` / `Effect.catchTags`.
  *
- * @property url - The (redacted) request URL.
+ * @property url - The (redacted) request URL: userinfo, sensitive query values and
+ *   sensitive fragment values are replaced with `REDACTED`.
  * @property status - HTTP status code, when one was received.
- *   Absent for timeouts and pre-flight errors.
+ *   Absent for timeouts and pre-flight errors; a deadline error carries the
+ *   status of the last failed attempt.
  * @property responseData - Best-effort capture of the response body
- *   (parsed when possible, otherwise the raw text).
+ *   (parsed when possible, otherwise the raw text). **May contain sensitive
+ *   upstream data**: it is not redacted, so do not log or forward it blindly. For
+ *   non-2xx responses the `message` also embeds the upstream body text.
+ * @property cause - On a deadline error, the last attempt's failure.
  * @property attempt - Retry attempt number (1-indexed) at which the
  *   failure occurred.
  * @property traceId - Active trace ID or upstream `traceparent` trace ID when available.
@@ -397,7 +419,7 @@ export class FetcherError extends Error {
 		public readonly attempt?: number,
 		metadata?: FetcherErrorMetadata,
 	) {
-		super(message);
+		super(message, metadata?.cause === undefined ? undefined : { cause: metadata.cause });
 		this.name = "FetcherError";
 		if (metadata?.traceId !== undefined) {
 			this.traceId = metadata.traceId;
@@ -532,7 +554,7 @@ const validateResponse = Effect.fnUntraced(function* <T>(
 	if (Exit.isFailure(result)) {
 		const schemaError = Cause.squash(result.cause);
 		const problems = schemaError instanceof Error ? schemaError.message : String(schemaError);
-		yield* Effect.annotateCurrentSpan({ "http.validation_failed": true });
+		yield* Effect.annotateCurrentSpan({ "resq.http.validation_failed": true });
 		const validationError = new FetcherValidationError(
 			"Response validation failed",
 			url,
@@ -565,6 +587,66 @@ const normaliseHost = (hostname: string, mode: "allow" | "block" = "block"): str
 };
 
 /**
+ * Replaces the raw request URL in `message` with its redacted form and redacts any
+ * other absolute URL it embeds (transport errors format the request URL into their
+ * message, redacted only by Effect's own, narrower defaults).
+ */
+const scrubUrls = (
+	message: string,
+	rawUrl: string,
+	safeUrl: string,
+	names: ReadonlyArray<string | RegExp>,
+): string =>
+	(rawUrl === "" ? message : message.split(rawUrl).join(safeUrl)).replace(
+		/https?:\/\/[^\s"'<>)\]]+/gi,
+		(candidate) => redactUrlWithPatterns(candidate, names),
+	);
+
+/**
+ * Failure recorded on the tracing span in place of the real {@link FetcherError} /
+ * {@link FetcherValidationError}. Those carry the upstream response body in their
+ * message and `responseData`; a span (or the exporter reading its exit) must
+ * never see it, so the span gets only the status code and a fixed phrase. The
+ * caller still receives the real error.
+ */
+class SpanFailure extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "FetcherSpanFailure";
+	}
+}
+
+const describeSpanFailure = (error: FetcherError | FetcherValidationError): string =>
+	isFetcherError(error)
+		? error.status !== undefined
+			? `HTTP ${error.status}`
+			: "request failed"
+		: "response validation failed";
+
+/**
+ * Runs `eff` in a span named `name`, ending the span with a body-free failure
+ * ({@link SpanFailure}) while the returned effect still fails with the real error.
+ */
+const withSanitizedSpan =
+	(name: string, options: Tracer.SpanOptionsNoTrace) =>
+	<A, E extends FetcherError | FetcherValidationError, R>(
+		eff: Effect.Effect<A, E, R>,
+	): Effect.Effect<A, E, Exclude<R, Tracer.ParentSpan>> =>
+		Effect.suspend(() => {
+			let original: E | undefined;
+			return eff.pipe(
+				Effect.mapError((error) => {
+					original = error;
+					return new SpanFailure(describeSpanFailure(error));
+				}),
+				Effect.withSpan(name, options),
+				Effect.catch((spanFailure) =>
+					original === undefined ? Effect.die(spanFailure) : Effect.fail(original),
+				),
+			);
+		});
+
+/**
  * Wraps an Effect with a per-attempt timeout, converting timeout errors to FetcherError.
  */
 const withTimeout = <A, E, R>(
@@ -582,7 +664,7 @@ const withTimeout = <A, E, R>(
 		orElse: () =>
 			Effect.gen(function* () {
 				const traceId = yield* currentTraceId;
-				yield* Effect.annotateCurrentSpan({ "http.timeout": true });
+				yield* Effect.annotateCurrentSpan({ "resq.http.timeout": true });
 				return yield* Effect.fail(
 					new FetcherError("Request timed out", url, receivedStatus(), undefined, attempt, {
 						traceId,
@@ -622,47 +704,69 @@ const isFetcherError = (error: unknown): error is FetcherError => error instance
 const isFetcherValidationError = (error: unknown): error is FetcherValidationError =>
 	error instanceof FetcherValidationError;
 
+/** Retry policy resolved from {@link FetcherOptions}. */
+interface RetryPolicy {
+	readonly retries: number;
+	readonly retryDelay: number;
+	readonly respectRetryAfter: boolean;
+	readonly maxRetryAfter: number;
+}
+
 /**
- * Creates a retry schedule with exponential backoff, error filtering, and
- * optional `Retry-After` floor delay.
+ * What to do after a failed attempt.
+ *
+ * - `Stop`: give up and fail with the attempt's own error (no retries left, a
+ *   non-retryable status, or a `Retry-After` beyond `maxRetryAfter`).
+ * - `Wait`: sleep `delayMs`, then try again.
+ * - `DeadlineExceeded`: the next wait would end at or after the deadline, so fail
+ *   now instead of sleeping until it.
  */
-const createRetrySchedule = (
-	retries: number,
-	retryDelay: number,
-	respectRetryAfter: boolean,
-	maxRetryAfter: number,
-) =>
-	pipe(
-		Schedule.exponential(Duration.millis(retryDelay)),
-		// `Schedule.upTo` replaces the `Schedule.both(Schedule.recurs(n))` removed in
-		// effect rc.117. It caps the schedule at `retries` outputs while preserving the
-		// exponential delays, giving `retries` retries (retries + 1 total attempts).
-		// Do NOT swap in `Schedule.min`: it is union semantics, so it drops the cap
-		// entirely and zeroes the first delays.
-		Schedule.upTo({ times: retries }),
-		Schedule.while((metadata) => {
-			const error: unknown = metadata.input;
-			// Don't retry validation errors or client errors (except 429)
-			if (isFetcherValidationError(error)) return Effect.succeed(false);
-			if (isFetcherError(error) && error.status) {
-				if (error.status === 429) return Effect.succeed(true); // Always retry 429 rate limits
-				if (error.status >= 400 && error.status < 500) return Effect.succeed(false); // Don't retry other 4xx
-			}
-			return Effect.succeed(true);
-		}),
-		Schedule.modifyDelay(({ input, duration }) => {
-			if (
-				!respectRetryAfter ||
-				!isFetcherError(input) ||
-				input.retryAfterMs === undefined ||
-				input.retryAfterMs <= 0
-			) {
-				return Effect.succeed(duration);
-			}
-			const boundedRetryAfterMs = Math.min(input.retryAfterMs, maxRetryAfter);
-			return Effect.succeed(Duration.max(duration, Duration.millis(boundedRetryAfterMs)));
-		}),
-	);
+type RetryDecision =
+	| { readonly _tag: "Stop" }
+	| { readonly _tag: "Wait"; readonly delayMs: number }
+	| { readonly _tag: "DeadlineExceeded" };
+
+const STOP: RetryDecision = { _tag: "Stop" };
+
+/**
+ * Decides whether to retry after a failure. Exponential backoff doubles from
+ * `retryDelay` per retry; a server `Retry-After` raises the wait to at least that
+ * long. Following the `got` model, a `Retry-After` above `maxRetryAfter` is not
+ * waited out: retrying stops and the real HTTP error is surfaced.
+ *
+ * @param error - The failure of the attempt that just ended.
+ * @param retriesDone - Retries already performed (0 after the first attempt).
+ * @param now - Current clock time in milliseconds.
+ * @param deadlineAt - Absolute deadline in clock milliseconds, when one is set.
+ */
+const decideRetry = (
+	error: unknown,
+	retriesDone: number,
+	policy: RetryPolicy,
+	now: number,
+	deadlineAt: number | undefined,
+): RetryDecision => {
+	if (retriesDone >= policy.retries) return STOP;
+	// Don't retry validation errors or client errors (except 429).
+	if (isFetcherValidationError(error)) return STOP;
+	if (isFetcherError(error) && error.status) {
+		if (error.status !== 429 && error.status >= 400 && error.status < 500) return STOP;
+	}
+	const backoffMs = policy.retryDelay * 2 ** retriesDone;
+	const retryAfterMs =
+		policy.respectRetryAfter &&
+		isFetcherError(error) &&
+		error.retryAfterMs !== undefined &&
+		error.retryAfterMs > 0
+			? error.retryAfterMs
+			: 0;
+	if (retryAfterMs > policy.maxRetryAfter) return STOP;
+	const delayMs = Math.max(backoffMs, retryAfterMs);
+	if (deadlineAt !== undefined && now + delayMs >= deadlineAt) {
+		return { _tag: "DeadlineExceeded" };
+	}
+	return { _tag: "Wait", delayMs };
+};
 
 /**
  * Parses the response, handling HTTP errors, `Retry-After` extraction, and JSON parsing.
@@ -679,7 +783,7 @@ const parseResponse = Effect.fnUntraced(function* (
 	if (response.status < 200 || response.status >= 300) {
 		const retryAfterMs = yield* parseRetryAfterMs(response);
 		if (retryAfterMs !== undefined) {
-			yield* Effect.annotateCurrentSpan({ "http.retry_after_ms": retryAfterMs });
+			yield* Effect.annotateCurrentSpan({ "resq.http.retry_after_ms": retryAfterMs });
 		}
 		const errorData = yield* response.json.pipe(
 			Effect.catch(() => Effect.succeed(undefined as unknown)),
@@ -800,7 +904,7 @@ export function fetcher<T = unknown>(
  * prefix in the browser). Encodes `params` into a query string,
  * picks the body encoding (`json` / `text` / `form`) per
  * `options.bodyType`, and runs the request through `HttpClient` with
- * `Schedule.exponential` retry on failure.
+ * exponential-backoff retry on failure.
  *
  * On 4xx/5xx, timeout, transport, or body-parse failure: fails with
  * {@link FetcherError}. When `options.schema` is supplied and the
@@ -980,19 +1084,47 @@ export function fetcher<T = unknown>(
 		}
 	}
 
+	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
+	// relative URL was resolved against a placeholder origin that says nothing true.
+	const serverAttributes: Record<string, string | number> = /^https?:/i.test(url)
+		? {
+				"url.scheme": parsedUrl.protocol.replace(/:$/, ""),
+				"server.address": parsedUrl.hostname.replace(/^\[|\]$/g, ""),
+				"server.port": parsedUrl.port
+					? Number(parsedUrl.port)
+					: parsedUrl.protocol === "https:"
+						? 443
+						: 80,
+			}
+		: {};
+
 	return Effect.gen(function* () {
 		const fiberRedactedNames = yield* UrlParams.CurrentRedactedNames;
-		const safeUrl = UrlParams.redactUrl(url, [
+		// Everything below that records or reports the URL (errors, our span, and the
+		// HttpClient's own client span) goes through these names. The wire URL is
+		// never altered.
+		const redactedQueryNames: ReadonlyArray<string | RegExp> = [
 			...fiberRedactedNames,
 			...DEFAULT_REDACTED_QUERY_PARAMS,
 			...(redactedQueryParams ?? []),
-		]);
+		];
+		const redactedHeaderNames: ReadonlyArray<string | RegExp> = [
+			...(yield* HttpHeaders.CurrentRedactedNames),
+			...DEFAULT_REDACTED_HEADER_NAMES,
+		];
+		const safeUrl = redactUrlWithPatterns(url, redactedQueryNames);
+		const scrub = (message: string): string => scrubUrls(message, url, safeUrl, redactedQueryNames);
 
 		return yield* Effect.gen(function* () {
 			const client = yield* HttpClient.HttpClient;
 			let attempt = 0;
 
-			let req = buildRequest(method, url);
+			// A fragment is never sent on the wire (the request target excludes it and
+			// fetch drops it), so leave it out of the request. That also keeps it out
+			// of the HttpClient's own span and error messages, whose redaction covers
+			// only the query string.
+			const hashIndex = url.indexOf("#");
+			let req = buildRequest(method, hashIndex === -1 ? url : url.slice(0, hashIndex));
 
 			if (body != null && (method === "POST" || method === "PUT" || method === "PATCH")) {
 				if (body instanceof FormData) {
@@ -1052,17 +1184,17 @@ export function fetcher<T = unknown>(
 
 			req = HttpClientRequest.setHeaders(headers)(req);
 
-			const retrySchedule = createRetrySchedule(
-				retries,
-				retryDelay,
-				respectRetryAfter,
-				maxRetryAfter,
-			);
+			const retryPolicy: RetryPolicy = { retries, retryDelay, respectRetryAfter, maxRetryAfter };
+			// The most recent attempt failure, kept so a deadline error can report what
+			// the server actually said instead of discarding it.
+			let lastFailure: FetcherError | FetcherValidationError | undefined;
 
 			const executeRequest: Effect.Effect<T, FetcherError | FetcherValidationError, never> =
 				Effect.gen(function* () {
 					attempt++;
-					yield* Effect.annotateCurrentSpan({ "http.retry.attempt": attempt });
+					if (attempt > 1) {
+						yield* Effect.annotateCurrentSpan({ "http.request.resend_count": attempt - 1 });
+					}
 
 					// The per-attempt timeout bounds headers AND body: a server that sends
 					// headers and then stalls the body must still fail the attempt.
@@ -1070,14 +1202,19 @@ export function fetcher<T = unknown>(
 					let receivedHeaders: HttpHeaders.Headers | undefined;
 					const rawData: unknown = yield* pipe(
 						pipe(
-							client.execute(req),
+							client
+								.execute(req)
+								.pipe(
+									Effect.provideService(UrlParams.CurrentRedactedNames, redactedQueryNames),
+									Effect.provideService(HttpHeaders.CurrentRedactedNames, redactedHeaderNames),
+								),
 							Effect.catch((error): Effect.Effect<never, FetcherError> => {
 								if (error instanceof FetcherError) return Effect.fail(error);
 
 								return Effect.flatMap(currentTraceId, (traceId) =>
 									Effect.fail(
 										new FetcherError(
-											error instanceof Error ? error.message : String(error),
+											scrub(error instanceof Error ? error.message : String(error)),
 											safeUrl,
 											undefined,
 											undefined,
@@ -1111,7 +1248,57 @@ export function fetcher<T = unknown>(
 					return validatedData;
 				});
 
-			const retried = Effect.retry(executeRequest, retrySchedule);
+			const deadlineFailure = Effect.gen(function* () {
+				const traceId = yield* currentTraceId;
+				yield* Effect.annotateCurrentSpan({
+					"resq.http.deadline_exceeded": true,
+					"resq.http.deadline_ms": deadline,
+				});
+				const last =
+					lastFailure !== undefined && isFetcherError(lastFailure) ? lastFailure : undefined;
+				return yield* Effect.fail(
+					new FetcherError(
+						"Request exceeded deadline",
+						safeUrl,
+						last?.status,
+						last?.responseData,
+						attempt,
+						{ traceId, retryAfterMs: last?.retryAfterMs, cause: lastFailure },
+					),
+				);
+			});
+
+			// Manual retry loop rather than `Effect.retry`: the decision to wait needs the
+			// failed attempt's `Retry-After`, the remaining deadline and the final delay
+			// together, so a wait that cannot fit fails immediately instead of sleeping.
+			const attemptWithRetries = (
+				retriesDone: number,
+				deadlineAt: number | undefined,
+			): Effect.Effect<T, FetcherError | FetcherValidationError> =>
+				executeRequest.pipe(
+					Effect.catch((error) => {
+						lastFailure = error;
+						return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+							const decision = decideRetry(error, retriesDone, retryPolicy, now, deadlineAt);
+							switch (decision._tag) {
+								case "Stop":
+									return Effect.fail(error);
+								case "DeadlineExceeded":
+									return deadlineFailure;
+								case "Wait":
+									return Effect.sleep(Duration.millis(decision.delayMs)).pipe(
+										Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
+									);
+								default:
+									return assertNever(decision);
+							}
+						});
+					}),
+				);
+
+			const retried = Effect.flatMap(Clock.currentTimeMillis, (startedAt) =>
+				attemptWithRetries(0, deadline === undefined ? undefined : startedAt + deadline),
+			);
 
 			const bounded =
 				deadline === undefined
@@ -1120,24 +1307,7 @@ export function fetcher<T = unknown>(
 							Effect.timeoutOption(Duration.millis(deadline)),
 							Effect.flatMap(
 								Option.match({
-									onNone: () =>
-										Effect.gen(function* () {
-											const traceId = yield* currentTraceId;
-											yield* Effect.annotateCurrentSpan({
-												"http.deadline_exceeded": true,
-												"http.deadline_ms": deadline,
-											});
-											return yield* Effect.fail(
-												new FetcherError(
-													"Request exceeded deadline",
-													safeUrl,
-													undefined,
-													undefined,
-													attempt,
-													{ traceId },
-												),
-											);
-										}),
+									onNone: () => deadlineFailure,
 									onSome: Effect.succeed,
 								}),
 							),
@@ -1152,12 +1322,22 @@ export function fetcher<T = unknown>(
 						return Effect.fail(error);
 					},
 				),
+				Effect.tapError((error) =>
+					Effect.annotateCurrentSpan({
+						"error.type":
+							isFetcherError(error) && error.status !== undefined
+								? String(error.status)
+								: error._tag,
+					}),
+				),
 			);
 		}).pipe(
-			Effect.withSpan("http.fetcher", {
+			withSanitizedSpan(method, {
+				kind: "client",
 				attributes: {
 					"http.request.method": method,
 					"url.full": safeUrl,
+					...serverAttributes,
 				},
 			}),
 		);

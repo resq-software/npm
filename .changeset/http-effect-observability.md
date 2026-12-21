@@ -16,7 +16,6 @@
 
 ---
 "@resq-systems/http": minor
-"@resq-systems/email-templates": patch
 ---
 
-Add Retry-After handling, an end-to-end deadline, tracing spans and URL/header redaction (`@resq-systems/http/observability`) to the fetcher, tag its errors with literal `_tag` fields, and type the email `from` address as `Name <address>`
+Add an end-to-end request deadline, OpenTelemetry tracing spans and the `@resq-systems/http/observability` subpath with URL and header redaction to the fetcher

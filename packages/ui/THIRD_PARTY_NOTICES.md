@@ -23,7 +23,7 @@ This package includes components, utilities, and primitives derived from or base
 ## 1. shadcn/ui
 Components: Button, Dialog, Sheet, Input, Tooltip, Dropdown Menu, Card, Avatar, and design system components.
 
-Apache License, Version 2.0
+MIT License
 
 Copyright (c) 2023 shadcn
 
@@ -49,7 +49,7 @@ SOFTWARE.
 
 ## 2. Radix UI Primitives
 
-Apache License, Version 2.0
+MIT License
 
 Copyright (c) 2022 WorkOS
 
