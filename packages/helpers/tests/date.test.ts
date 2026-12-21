@@ -138,6 +138,11 @@ describe("formatRelativeTime", () => {
 		vi.useRealTimers();
 	});
 
+	test('returns "Invalid date" for an unparseable date (tla-ts H4)', () => {
+		expect(formatRelativeTime("not-a-date")).toBe("Invalid date");
+		expect(formatRelativeTime(new Date(Number.NaN))).toBe("Invalid date");
+	});
+
 	test('returns "Just now" for very recent dates', () => {
 		const now = new Date("2023-06-15T12:00:00Z");
 		vi.setSystemTime(now);
