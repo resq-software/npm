@@ -85,6 +85,35 @@ describe("fractionalIndexing", () => {
 		});
 	});
 
+	describe("validateOrderKey character set", () => {
+		const bad = [" ", "-", "_", "~", "é", "😀"];
+		it.each(bad)("rejects %j in the integer part", (ch) => {
+			expect(() => validateOrderKey(`a${ch}`)).toThrow("invalid order key");
+			expect(() => validateOrderKey(`b0${ch}`)).toThrow("invalid order key");
+		});
+		it.each(bad)("rejects %j in the fractional part", (ch) => {
+			expect(() => validateOrderKey(`a0${ch}`)).toThrow("invalid order key");
+			expect(() => validateOrderKey(`a0V${ch}V`)).toThrow("invalid order key");
+		});
+		it("rejects bad characters passed through the generators", () => {
+			expect(() => generateNKeysBetween("a0 V", null, 1)).toThrow();
+			expect(() => generateNJitteredKeysBetween(null, "a0-V", 1)).toThrow();
+		});
+		it("still accepts every key the library generates", () => {
+			let prev: string | null = null;
+			for (const key of generateNKeysBetween(null, null, 300)) {
+				expect(() => validateOrderKey(key)).not.toThrow();
+				prev = key;
+			}
+			for (const key of generateNJitteredKeysBetween(prev, null, 300)) {
+				expect(() => validateOrderKey(key)).not.toThrow();
+			}
+			for (const key of generateNKeysBetween(null, "a0", 300)) {
+				expect(() => validateOrderKey(key)).not.toThrow();
+			}
+		});
+	});
+
 	describe("invariants", () => {
 		it("generateNKeysBetween yields strictly increasing, valid, in-bounds keys", () => {
 			const keys = generateNKeysBetween("a0", "a1", 200);

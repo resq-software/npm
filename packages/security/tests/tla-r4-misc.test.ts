@@ -119,3 +119,29 @@ describe("lns golden values", () => {
 		expect(lns("")).toBe("");
 	});
 });
+
+describe("lns astral-plane handling", () => {
+	const inputs = ["a😀b", "😀😀😀😀😀😀", "𠮷野家 12345 😀x", "e\u0301😀7"];
+	const nonDigits = (s: string): string[] =>
+		Array.from(s)
+			.filter((c) => !/[0-9]/.test(c))
+			.sort();
+
+	it.each(inputs)("returns well-formed UTF-16 for %j", (input) => {
+		expect(lns(input).isWellFormed()).toBe(true);
+	});
+	it.each(inputs)("preserves every non-digit code point of %j", (input) => {
+		expect(nonDigits(lns(input))).toEqual(nonDigits(input));
+	});
+	it("keeps the UTF-16 length", () => {
+		for (const input of inputs) expect(lns(input).length).toBe(input.length);
+	});
+	it("is deterministic", () => {
+		for (const input of inputs) expect(lns(input)).toBe(lns(input));
+	});
+	it("leaves BMP-only output unchanged", () => {
+		expect(lns("abcdefg1")).toBe("cba6gfed");
+		expect(lns("hello world 0123456789")).toBe(" olleh4321598765 dlrow");
+		expect(lns("12345")).toBe("76598");
+	});
+});
