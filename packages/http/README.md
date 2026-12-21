@@ -27,7 +27,7 @@
 bun add @resq-systems/http effect
 ```
 
-Peer dependency: `effect`.
+Peer dependencies: `effect` (`^4.2.1`) and, optionally, `@effect/platform-bun` (`^4.2.1`) when you run on Bun and want `BunHttpClient.layer`.
 
 ## Quick Start
 
@@ -42,7 +42,7 @@ const program = Effect.gen(function* () {
   return { users, created };
 });
 
-// Run with the default HTTP client
+// Run with the default Fetch HTTP client
 Effect.runPromise(program.pipe(Effect.provide(FetchHttpClient.layer)));
 ```
 
@@ -71,6 +71,10 @@ URL resolution: absolute URLs are used as-is; relative paths are prefixed with `
 | `retries` | `number` | `0` | Retry count on failure |
 | `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff) |
 | `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers and body |
+| `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
+| `respectRetryAfter` | `boolean` | `true` | Honours `Retry-After` headers (seconds or HTTP-date) on `429`/`503` responses |
+| `maxRetryAfter` | `number` | `60000` | Longest `Retry-After` (ms) that is waited out; a longer one fails fast instead of sleeping |
+| `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid URL, host filter rejection, body encoding) |
@@ -84,8 +88,11 @@ The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) docume
 ### Retry Behavior
 
 - Uses exponential backoff starting from `retryDelay`.
+- Honours server `Retry-After` headers (delta-seconds or HTTP-date) on `429` and `503` responses by default: the wait before a retry is `max(backoff, Retry-After)`.
+- **Long `Retry-After` fails fast.** When the server asks for longer than `maxRetryAfter` (default 60 s), the fetcher does not sleep and does not truncate the wait: it stops retrying immediately and fails with the real HTTP error (`status`, `responseData` and `retryAfterMs` intact). Opt out of `Retry-After` entirely with `respectRetryAfter: false` (pure exponential backoff).
 - **Always retries**: 429 (rate limit), 5xx, network errors, timeouts.
 - **Never retries**: validation errors, 4xx (except 429).
+- Set `deadline` to bound total wall-clock time across all attempts and retry waits. When the next wait (backoff or `Retry-After`) would end at or after the deadline, the fetcher fails right away rather than sleeping until it. The resulting `FetcherError` has the message `Request exceeded deadline`, carries the **last real failure's** `status`, `responseData` and `retryAfterMs`, and exposes that failure as `error.cause`. A first attempt that hangs is cut off at the deadline (`status` is then absent).
 
 ### Convenience Methods
 
@@ -134,17 +141,23 @@ const ApiUser = createApiResponseSchema(UserSchema);
 
 ### Error Types
 
+Both error classes carry a literal `_tag` discriminant (`"FetcherError"` / `"FetcherValidationError"`) so callers can handle them with `Effect.catchTag` and `Effect.catchTags`.
+
 #### `FetcherError`
 
-Thrown on network errors, timeouts, and non-2xx responses.
+Thrown on network errors, timeouts, deadlines, and non-2xx responses.
 
 | Property | Type | Description |
 |----------|------|-------------|
+| `_tag` | `"FetcherError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
 | `message` | `string` | Error description |
-| `url` | `string` | Request URL |
-| `status` | `number?` | HTTP status code |
-| `responseData` | `unknown?` | Response body if available |
+| `url` | `string` | The **redacted** request URL: userinfo, sensitive query values and sensitive fragment values are replaced with `REDACTED`. The real URL is only ever sent on the wire |
+| `status` | `number?` | HTTP status code (on a deadline error: the last failed attempt's status) |
+| `responseData` | `unknown?` | Response body if available. **May contain sensitive upstream data and is not redacted** |
+| `cause` | `unknown?` | On a deadline error, the last attempt's failure |
 | `attempt` | `number?` | Retry attempt number |
+| `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
+| `retryAfterMs` | `number?` | Parsed `Retry-After` delay in ms on `429`/`503` responses |
 
 #### `FetcherValidationError`
 
@@ -152,11 +165,23 @@ Thrown when response data fails schema validation.
 
 | Property | Type | Description |
 |----------|------|-------------|
+| `_tag` | `"FetcherValidationError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
 | `message` | `string` | Error description |
-| `url` | `string` | Request URL |
+| `url` | `string` | Request URL (redacted) |
 | `problems` | `string` | Schema validation errors |
 | `responseData` | `unknown` | Raw response data |
 | `attempt` | `number?` | Retry attempt number |
+| `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
+
+### Observability & Redaction (`@resq-systems/http/observability`)
+
+- Every `fetcher` call emits a client span following the [OpenTelemetry HTTP client conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-client). The span name is the HTTP method (e.g. `GET`). Attributes: `http.request.method`, `url.full` (redacted), `url.scheme`, `server.address`, `server.port` (absolute URLs), `http.response.status_code`, `http.request.resend_count` (only once a retry happened) and, on failure, `error.type` (the status code as a string, otherwise the error tag, e.g. `FetcherError`). Package-specific markers live under `resq.http.*`: `resq.http.timeout`, `resq.http.deadline_exceeded`, `resq.http.deadline_ms`, `resq.http.validation_failed`, `resq.http.retry_after_ms`.
+- The span never carries a response body: when a call fails, the span ends with a body-free failure (`HTTP <status>` or a fixed phrase) while the caller still receives the real `FetcherError`. Effect's own `HttpClient` also opens a child span for the exchange; the fetcher gives it the same URL and header redaction rules.
+- **Default URL redaction** (error `url`/`message`, `url.full`, `httpRedactionLayer`) is case-insensitive and pattern-based, not a fixed name list. It covers any parameter whose name contains `token`, `secret`, `passw`, `pwd`, `apikey`/`api_key`/`api-key`, `auth` (`auth`, `authorization`, `oauth_*`), `credential`, `session`, `jwt`, `bearer`, `signature` or `private`, any name ending in `key` (`apiKey`, `licenseKey`, `signing_key`), plus the exact names `sig`, `code`, `sid`, `otp`, `state` and `challenge`. Only names are matched: a secret nested inside another value (a callback URL in `?next=`), a path parameter (`;jsessionid=`) or a pair with no name is not redacted, so add a pattern of your own for those. It is deliberately broad (an unrelated `?author=` is redacted too) because it only affects what is logged, traced or reported, never the request. Harmless parameters such as `page`, `sort` and `q` stay visible. Add your own with `redactedQueryParams` (strings match exactly, case-insensitively; `RegExp`s are tested against the name).
+- **Fragments**: `key=value` pairs in the URL fragment are redacted with the same rules (so an OAuth implicit-flow `#access_token=...` never leaks), including hash-routed `#/path?token=...`; a plain anchor such as `#section` is left as is. The fragment is never sent on the wire, so the fetcher leaves it out of the request it hands to the `HttpClient`, which also keeps it out of that client's own span. `redactAllUrlParams` redacts every fragment value as well.
+- **Error messages and `responseData` can contain the upstream response body.** For non-2xx responses the `FetcherError.message` embeds the response text (`HTTP 500: <body>`), JSON parse failures embed up to 200 characters of it, and `responseData` holds the parsed or raw body. These are not redacted; treat them as sensitive and avoid forwarding them to untrusted sinks. Error `url`s and transport-error messages are redacted.
+- `httpRedactionLayer` / `createHttpRedactionLayer(options?)`: Effect `Layer` extending `Headers.CurrentRedactedNames` and `UrlParams.CurrentRedactedNames` with common secret patterns.
+- `redactUrl(url, extraPatterns?)` / `redactAllUrlParams(url)` / `redactingEveryUrlParam(effect)`: Helpers to scrub credentials and query parameters from logs, spans, and errors without altering wire requests.
 
 ### Security Utilities
 
@@ -193,7 +218,7 @@ The `RequestId` type is exported for annotating values threaded through logs, re
 ## Prerequisites
 
 - **Runtime**: Bun 1.1+ or Node.js 20+
-- **Peer Dependencies**: `effect` (^4.0.0), optional `@effect/platform-bun` (^4.0.0)
+- **Peer Dependencies**: `effect` (`^4.2.1`); `@effect/platform-bun` (`^4.2.1`, optional)
 
 ## Configuration
 
@@ -207,7 +232,7 @@ bun --filter @resq-systems/http test
 
 ## Troubleshooting
 
-- **Effect Version Mismatch**: Ensure your root project resolves to `effect: ^4.0.0` using overrides to prevent duplicate effect typings.
+- **Effect Version Mismatch**: Ensure your root project resolves to `effect@^4.2.1` (e.g. `4.2.1`) using overrides to prevent duplicate effect typings.
 
 
 ## License

@@ -435,7 +435,8 @@
 	"files": [
 		"lib",
 		"src/styles/globals.css",
-		"README.md"
+		"README.md",
+		"THIRD_PARTY_NOTICES.md"
 	],
 	"scripts": {
 		"build": "tsdown",
