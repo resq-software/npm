@@ -16,6 +16,18 @@
   limitations under the License.
 -->
 
+## 3.1.0
+
+### Minor Changes
+
+- [#416](https://github.com/resq-software/npm/pull/416) [`76f2b9f`](https://github.com/resq-software/npm/commit/76f2b9f0bccf9e37618fb64441e95f8cfba6d3dd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add an end-to-end request deadline, OpenTelemetry tracing spans and the `@resq-systems/http/observability` subpath with URL and header redaction to the fetcher
+
+- [#416](https://github.com/resq-software/npm/pull/416) [`76f2b9f`](https://github.com/resq-software/npm/commit/76f2b9f0bccf9e37618fb64441e95f8cfba6d3dd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Raise the peer dependency minimums to `effect` ^4.2.1 and `@effect/platform-bun` ^4.2.1
+
+- [#416](https://github.com/resq-software/npm/pull/416) [`76f2b9f`](https://github.com/resq-software/npm/commit/76f2b9f0bccf9e37618fb64441e95f8cfba6d3dd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Carry the redacted URL in `FetcherError.url` and error messages, and tag `FetcherError` and `FetcherValidationError` with literal `_tag` fields
+
+- [#416](https://github.com/resq-software/npm/pull/416) [`76f2b9f`](https://github.com/resq-software/npm/commit/76f2b9f0bccf9e37618fb64441e95f8cfba6d3dd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Honour Retry-After on 429 and 503 by default, waiting up to `maxRetryAfter` and failing fast when the server asks for longer (opt out with `respectRetryAfter: false`)
+
 ## 3.0.1
 
 ### Patch Changes

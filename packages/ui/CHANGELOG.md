@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 0.42.3
+
+### Patch Changes
+
+- [#416](https://github.com/resq-software/npm/pull/416) [`76f2b9f`](https://github.com/resq-software/npm/commit/76f2b9f0bccf9e37618fb64441e95f8cfba6d3dd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Ship THIRD_PARTY_NOTICES.md in the published package and correct the shadcn/ui and Radix UI licence headings to MIT
+
 ## 0.42.2
 
 ### Patch Changes
