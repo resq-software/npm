@@ -1,0 +1,159 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @fileoverview Redirect policy for a fetcher call: whether the fetcher follows
+ * redirects itself, refuses them or leaves them to the transport, the hook that
+ * checks every hop against the host lists and adds origin-scoped headers, and
+ * the message for a redirect that reached the fetcher unfollowed.
+ *
+ * @module @resq-systems/http/redirect-policy
+ */
+
+import { Option } from "effect";
+import { Headers as HttpHeaders, HttpClientRequest, type HttpClientResponse } from "effect/http";
+import { hasHostLists, type PreflightOptions } from "./preflight.js";
+import {
+	isRedirectStatus,
+	type PrepareRequest,
+	type RedirectMode,
+	RedirectRefusal,
+} from "./redirect.js";
+import { hasPageContext } from "./runtime.js";
+import {
+	type CompiledOriginHeaders,
+	checkHostPolicy,
+	headersForOrigin,
+	isHttpProtocol,
+	type RequestTarget,
+	resolveLikeTransport,
+} from "./url.js";
+
+/**
+ * Chooses how redirects are handled. Origin-scoped headers and host lists need
+ * every hop checked, which only works where a manual redirect exposes its
+ * target: outside browsers and workers. In a page, a request with origin headers
+ * refuses redirects; one with only host lists keeps the browser's own following.
+ *
+ * @internal
+ */
+export const redirectModeFor = (
+	originEntries: CompiledOriginHeaders,
+	hostLists: boolean,
+): RedirectMode => {
+	if (originEntries.length > 0) return hasPageContext() ? "refuse" : "follow";
+	return hostLists && !hasPageContext() ? "follow" : "transport";
+};
+
+/**
+ * Builds the per-attempt hook that checks every request the client sends (the
+ * first one and each redirect hop) against the host lists and adds the headers
+ * scoped to its origin, or `undefined` when neither applies.
+ *
+ * The first request is checked again because a custom client's request
+ * preprocessing (`prependUrl`, a rewrite) runs after the pre-flight check and
+ * can change where it goes. A request on the trusted origin (the base URL's or
+ * the page's) of an unchecked relative request remains exempt, as that request
+ * was; a placeholder origin used only to parse a relative URL on a server is not
+ * trusted. Hops to a scheme other
+ * than http(s) are refused, as `fetch` refuses them.
+ *
+ * @internal
+ */
+export const makePrepare = (
+	target: RequestTarget,
+	originEntries: CompiledOriginHeaders,
+	options: PreflightOptions,
+): PrepareRequest | undefined => {
+	const checkHosts = hasHostLists(options);
+	if (originEntries.length === 0 && !checkHosts) return undefined;
+	// Only a real trusted origin (the base URL's, or the page's) is exempt. On a
+	// server with `baseUrl: ""` the relative URL was parsed against a placeholder
+	// origin that nobody trusts, so every request, the first included, is checked.
+	const exemptOrigin = target.checkHosts ? undefined : target.trustedOrigin;
+	let sent = 0;
+	return (request) => {
+		sent++;
+		const url = resolveLikeTransport(request.url);
+		if (url === undefined) return request;
+		if (url.origin !== exemptOrigin) {
+			const refusal = refuseTarget(url, sent > 1, options);
+			if (refusal !== undefined) return refusal;
+		}
+		const scoped = headersForOrigin(originEntries, url.origin);
+		return scoped === undefined ? request : HttpClientRequest.setHeaders(request, scoped);
+	};
+};
+
+/** Why `url` must not be requested, worded for a first request or a redirect hop. */
+const refuseTarget = (
+	url: URL,
+	isHop: boolean,
+	options: PreflightOptions,
+): RedirectRefusal | undefined => {
+	if (!isHttpProtocol(url.protocol)) {
+		return new RedirectRefusal(
+			isHop
+				? `Redirect to a '${url.protocol}' URL is not allowed`
+				: `URL scheme '${url.protocol}' is not allowed`,
+		);
+	}
+	const verdict = checkHostPolicy(url.hostname, options.allowedHosts, options.blockedHosts);
+	if (verdict === undefined) return undefined;
+	const outcome = verdict === "blocked" ? "blocked" : "not allowed";
+	return new RedirectRefusal(
+		isHop
+			? `Redirect to host '${url.hostname}' is ${outcome}`
+			: `Host '${url.hostname}' is ${outcome}`,
+	);
+};
+
+/**
+ * Explains a redirect response that reached the fetcher unfollowed, when the
+ * fetcher was responsible for following it: the hop limit was hit, the
+ * `Location` was unusable, or the runtime hid the target.
+ *
+ * @returns The failure message, or `undefined` when `response` is not such a redirect.
+ * @internal
+ */
+export const unfollowedRedirect = (
+	response: HttpClientResponse.HttpClientResponse,
+	mode: RedirectMode,
+	maxRedirects: number,
+): string | undefined => {
+	if (mode === "transport") return undefined;
+	if (response.status === 0) {
+		return "Redirect not followed: the runtime hides where it leads, so it cannot be checked";
+	}
+	if (!isRedirectStatus(response.status)) return undefined;
+	const location = HttpHeaders.get(response.headers, "location");
+	if (Option.isNone(location)) return undefined;
+	if (mode === "refuse") {
+		return "Redirect not followed: origin-scoped headers are set and redirects cannot be checked here";
+	}
+	return resolveLocation(location.value, response.request.url) === undefined
+		? "Redirect has an invalid Location header"
+		: `Redirect limit reached (maxRedirects: ${maxRedirects})`;
+};
+
+const resolveLocation = (location: string, base: string): URL | undefined => {
+	try {
+		return new URL(location, base);
+	} catch {
+		return undefined;
+	}
+};

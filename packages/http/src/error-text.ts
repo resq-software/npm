@@ -20,10 +20,12 @@
  * fetcher error. A response body is untrusted and can be any size, so error
  * messages and stored body text are capped, and messages get control and
  * bidirectional-override characters replaced so a body cannot forge or reorder
- * log lines.
+ * log lines. Request URLs a message embeds are redacted.
  *
  * @module @resq-systems/http/error-text
  */
+
+import { redactUrlWithPatterns } from "./observability.js";
 
 /** Default cap, in characters, for response text kept on a fetcher error. */
 export const DEFAULT_MAX_ERROR_BODY_CHARS = 2_000;
@@ -60,3 +62,25 @@ export const capText = (text: string, max: number): string => {
  */
 export const messageExcerpt = (text: string, max: number): string =>
 	capText(text.replace(UNSAFE_IN_LOGS, " "), max);
+
+/**
+ * Replaces each raw request URL in `message` with its redacted form, in order,
+ * then redacts any other absolute URL it embeds. Transport errors format the
+ * request URL into their message, and a custom client may echo it in its own
+ * description. Pass the full URL before the wire URL (the full URL minus its
+ * fragment), so a relative URL is found in either spelling: the absolute-URL
+ * pattern cannot catch a relative one.
+ *
+ * @internal
+ */
+export const scrubUrls = (
+	message: string,
+	replacements: ReadonlyArray<readonly [raw: string, safe: string]>,
+	names: ReadonlyArray<string | RegExp>,
+): string =>
+	replacements
+		.reduce(
+			(text, [raw, safe]) => (raw === "" || raw === safe ? text : text.split(raw).join(safe)),
+			message,
+		)
+		.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (candidate) => redactUrlWithPatterns(candidate, names));

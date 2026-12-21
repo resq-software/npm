@@ -1,0 +1,323 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @fileoverview Public types of a fetcher call: its options, the context a
+ * custom retry rule receives, and the HTTP methods, query parameters, headers
+ * and request bodies it accepts, plus the constraint a response schema must meet.
+ *
+ * @module @resq-systems/http/types
+ */
+
+import { Schema } from "effect";
+import type { FetcherError, FetcherValidationError } from "./errors.js";
+// Type-only, for the {@link} targets in the docs below; erased at runtime.
+import type { fetcher } from "./fetcher.js";
+import type { DEFAULT_REDACTED_QUERY_PARAMS } from "./observability.js";
+import type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";
+
+//#region Types
+
+/**
+ * A Schema with DecodingServices constrained to `never`, allowing synchronous decoding.
+ * All standard built-in schemas (e.g. `Schema.Struct(...)`) satisfy this constraint.
+ *
+ * The Encoded slot is `unknown` (not `any`): `Codec`'s encoded type parameter is
+ * covariant, so every concrete schema — whose encoded type is a real, specific
+ * type — still satisfies the constraint, without opening an `any` hole.
+ *
+ * @internal
+ */
+export type SyncSchema<T> = Schema.Codec<T, unknown, never>;
+
+/**
+ * What {@link FetcherOptions.retryOn} receives after a failed attempt.
+ */
+export interface RetryContext {
+	/** The attempt's failure. */
+	readonly error: FetcherError | FetcherValidationError;
+	/** HTTP status of the failure, when a response (or its headers) arrived. */
+	readonly status: number | undefined;
+	/** The request's method. */
+	readonly method: HttpMethod;
+	/** The attempt that just failed, counting from `1`. */
+	readonly attempt: number;
+	/**
+	 * The built-in decision: `true` for network errors, timeouts, `429`, `5xx` and
+	 * unparseable `2xx` bodies; `false` for other `4xx` and schema failures.
+	 */
+	readonly retryableByDefault: boolean;
+	/** Whether the request runs in a browser (a `window` global exists). */
+	readonly isBrowser: boolean;
+}
+
+/**
+ * Configuration for a single {@link fetcher} call (and the verb helpers built on
+ * it). Every field is optional; the defaults listed per member apply when it is
+ * omitted.
+ *
+ * @typeParam T - The decoded response type. Bound to {@link schema} when one is
+ *   supplied (the schema's output type), otherwise defaults to `unknown`.
+ */
+export interface FetcherOptions<T = unknown> {
+	/**
+	 * Number of **additional** attempts after the first; total attempts are
+	 * `retries + 1`. A non-negative integer, or `Infinity` (stopped only by
+	 * {@link deadline}); defaults to `0` (no retry). Retries are filtered: by
+	 * default a `429` is retried while other `4xx` responses and
+	 * {@link FetcherValidationError} are not; {@link retryOn} replaces that rule.
+	 */
+	retries?: number;
+	/**
+	 * Base delay in **milliseconds** for the exponential backoff — the wait
+	 * doubles per retry (`retryDelay`, `2 × retryDelay`, ...), not a fixed gap.
+	 * A finite, non-negative number; defaults to `1000`. Ignored when
+	 * {@link retries} is `0`.
+	 */
+	retryDelay?: number;
+	/**
+	 * Decides whether a failed attempt is retried, replacing the built-in rule
+	 * (whose verdict it receives as `retryableByDefault`, so it can narrow or widen
+	 * it). For example, to stop retrying `429` in the browser:
+	 * `retryOn: (c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)`.
+	 *
+	 * It is consulted only while retries remain, and it cannot override the limits
+	 * around it: {@link retries}, {@link deadline}, a `Retry-After` beyond
+	 * {@link maxRetryAfter}, and failures that are final by nature (a refused
+	 * redirect). It runs synchronously; if it throws, the call ends with that
+	 * exception as a defect, as for {@link onError}.
+	 */
+	retryOn?: (context: RetryContext) => boolean;
+	/**
+	 * Callback fired with the failing error. May be invoked **more than once** for
+	 * a single call: once per rejected schema decode inside the retry cycle (see
+	 * {@link schema}) and once again when the effect ultimately fails. "Ultimately
+	 * fails" includes pre-flight rejections that never reach the network: an
+	 * invalid option, base URL or URL, an {@link FetcherOptions.allowedHosts} /
+	 * {@link FetcherOptions.blockedHosts} rejection, a `bodyType: "form"` mismatch
+	 * and a request-body serialisation failure. Runs
+	 * synchronously for its side effects; its return value is discarded and it is
+	 * never awaited. Throwing from it propagates out of the fetch.
+	 */
+	onError?: (error: unknown) => void;
+	/**
+	 * Per-attempt timeout in **milliseconds** — applied to each retry attempt
+	 * independently, not to the call as a whole. The budget covers the whole
+	 * attempt: receiving the response headers **and** reading the response body
+	 * (including an error-status body), across any redirects. A non-negative
+	 * number, or `Infinity` for none; defaults to `10000`. Elapsing it fails the
+	 * attempt with a {@link FetcherError}. `status` is absent unless headers had
+	 * already arrived with a non-2xx status, which is kept (with its `Retry-After`)
+	 * so a stalled non-429 `4xx` body is not retried and a stalled `429`/`503` body
+	 * still waits as the server asked.
+	 */
+	timeout?: number;
+	/**
+	 * Optional end-to-end request deadline in **milliseconds** spanning the initial
+	 * attempt plus all retries and backoff waits. Unlike {@link timeout} (which
+	 * bounds a single attempt), elapsing `deadline` immediately aborts any in-flight
+	 * attempt or retry sleep and fails with a {@link FetcherError}
+	 * (`"Request exceeded deadline"`). A retry wait that would end at or after the
+	 * deadline is not slept: the call fails right away. The deadline error keeps the
+	 * last real failure: its `status`, `responseData` and `retryAfterMs` are copied
+	 * from it and the failure itself is the error's `cause`. A non-negative number,
+	 * or `Infinity` for none.
+	 */
+	deadline?: number;
+	/**
+	 * When `true` (default), retries on `429` and `503` responses wait at least the
+	 * duration requested by the server's `Retry-After` header (delta-seconds or HTTP
+	 * date), i.e. `max(backoff, Retry-After)`. A `Retry-After` longer than
+	 * {@link maxRetryAfter} is **not** waited out or truncated: retrying stops
+	 * immediately and the call fails with the real HTTP error (status,
+	 * `responseData` and `retryAfterMs` intact). Set to `false` to ignore
+	 * `Retry-After` and use pure exponential backoff.
+	 */
+	respectRetryAfter?: boolean;
+	/**
+	 * Longest `Retry-After` in **milliseconds** the fetcher will wait out when
+	 * {@link respectRetryAfter} is enabled; anything longer fails fast instead of
+	 * sleeping. Prevents a misconfigured or malicious upstream from stalling a caller
+	 * indefinitely. A non-negative number, or `Infinity` for no limit; defaults to
+	 * `60000` (60 s).
+	 */
+	maxRetryAfter?: number;
+	/**
+	 * Most characters of an upstream response body kept on a {@link FetcherError}:
+	 * in a non-2xx error's `message`, and as `responseData.responseText` when a
+	 * 2xx body is not valid JSON. Longer text is cut and ends with `...`. A
+	 * non-negative integer, or `Infinity` to keep everything; defaults to `2000`.
+	 * Parsed JSON in `responseData` is never cut.
+	 */
+	maxErrorBodyChars?: number;
+	/**
+	 * Additional query-parameter names or regular expressions whose values should be
+	 * redacted in error messages, {@link FetcherError.url}, and trace span attributes
+	 * (in addition to {@link DEFAULT_REDACTED_QUERY_PARAMS} and the active fiber's
+	 * `UrlParams.CurrentRedactedNames`). Strings match a parameter name exactly and
+	 * case-insensitively; a `RegExp` is tested against the decoded name. The same
+	 * rules apply to `key=value` pairs in the URL fragment. The unredacted URL is
+	 * still sent on the wire.
+	 */
+	redactedQueryParams?: readonly (string | RegExp)[];
+	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */
+	headers?: Record<string, string>;
+	/**
+	 * Headers sent only to one exact origin, for values such as a deployment
+	 * bypass token that must never reach another host. Keyed by origin
+	 * (`{ "https://app.example.com": { "x-bypass": token } }`); see
+	 * {@link OriginHeaders} for how keys are matched. Applied after
+	 * {@link headers}, so they win on a clash.
+	 *
+	 * Redirects are checked: outside browsers the fetcher follows them itself (up
+	 * to {@link maxRedirects}) and adds the headers only to hops on a matching
+	 * origin. Browsers and workers hide a redirect's target, so there a request
+	 * with origin headers fails on any redirect instead of following it.
+	 */
+	originHeaders?: OriginHeaders;
+	/**
+	 * Where relative paths resolve: an absolute `http(s)` URL, or a function called
+	 * each time the request runs. Replaces the default (no prefix in a browser or
+	 * web worker; otherwise `VITE_SITE_URL`, `SITE_URL`, then
+	 * `http://localhost:5173`). A base
+	 * with a path keeps it: `"https://api.example.com/v1"` + `"/users"` requests
+	 * `/v1/users`. See {@link BaseUrl}.
+	 */
+	baseUrl?: BaseUrl;
+	/**
+	 * Most redirects followed when the fetcher follows them itself (see
+	 * {@link originHeaders}, {@link allowedHosts}); one more fails the call. A
+	 * non-negative integer; defaults to `20`, the Fetch standard's limit. `0`
+	 * fails on any redirect.
+	 */
+	maxRedirects?: number;
+	/**
+	 * Effect Schema used to decode and validate the response body. When present,
+	 * the resolved value is the schema's output type and a decode failure fails
+	 * the effect with {@link FetcherValidationError}; when absent, the raw parsed
+	 * body is returned unchecked as `T`.
+	 */
+	schema?: SyncSchema<T>;
+	/**
+	 * Reserved for request cancellation. **Currently accepted but not wired into
+	 * request execution** — the effect does not abort when this signal fires.
+	 * Cancel by interrupting the Effect fiber instead.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * Encoding for a request body on `POST`/`PUT`/`PATCH`. `"json"` (default)
+	 * serialises via `bodyJson`; `"text"` sends `JSON.stringify` of objects or
+	 * `String(...)` of primitives; `"form"` **requires** a {@link FormData} body
+	 * and fails with {@link FetcherError} otherwise. A {@link FormData} body is
+	 * always sent as multipart regardless of this field.
+	 */
+	bodyType?: "json" | "text" | "form";
+	/**
+	 * Optional list of allowed hosts (e.g. `['api.example.com']` or `['*.example.com']`).
+	 * If provided, requests to other hosts fail with FetcherError.
+	 *
+	 * Applies to absolute URLs and to relative paths that resolve off the base
+	 * origin (such as `//other.example` in a browser); a plain relative path on the
+	 * base origin is not checked. The check is made again on the URL the client
+	 * actually sends, after any rewriting by a custom client. With a host list set,
+	 * a URL that leaves the base origin must be `http(s)`. Outside browsers,
+	 * redirects are followed by the fetcher and every hop is checked (up to
+	 * {@link maxRedirects}).
+	 *
+	 * NOTE: This offers basic hostname-based security filtering. It does not protect against
+	 * advanced DNS rebinding or IP-based bypasses (e.g., alternative IP encodings, IPv6 vs IPv4)
+	 * unless such filtering is enabled at the lower network transport or HttpClient layer.
+	 */
+	allowedHosts?: readonly HostPattern[];
+	/**
+	 * Optional list of blocked hosts (e.g. `['localhost', '127.0.0.1']`).
+	 * If provided, requests to these hosts fail with FetcherError. Checked in the
+	 * same places as {@link allowedHosts}, redirects included.
+	 *
+	 * NOTE: This offers basic hostname-based security filtering. It does not protect against
+	 * advanced DNS rebinding or IP-based bypasses (e.g., alternative IP encodings, IPv6 vs IPv4)
+	 * unless such filtering is enabled at the lower network transport or HttpClient layer.
+	 */
+	blockedHosts?: readonly HostPattern[];
+}
+
+/**
+ * The HTTP verbs {@link fetcher} can issue: `GET`, `POST`, `PUT`, `PATCH`,
+ * `DELETE`, `OPTIONS`, `HEAD`. Always upper-case — {@link buildRequest} matches
+ * these literals exactly and has no case-folding fallback.
+ */
+export type HttpMethod = Schema.Schema.Type<typeof HttpMethod>;
+/**
+ * Query parameters as a flat string-keyed map. Each value is a scalar
+ * (`string | number | boolean`), `null`/`undefined`, or an array of scalars.
+ *
+ * Serialisation invariants ({@link buildQueryString}): `null`/`undefined` values
+ * — and `null`/`undefined` array elements — are dropped entirely (no empty
+ * `key=`); an array emits one repeated `key=value` pair per surviving element;
+ * scalars are stringified via `String(...)`.
+ */
+export type QueryParams = Schema.Schema.Type<typeof QueryParams>;
+/**
+ * A JSON-serialisable value: the recursive shape `bodyType: "json"` (the
+ * default) accepts and `HttpClientRequest.bodyJson` can encode.
+ */
+export type JsonValue =
+	| string
+	| number
+	| boolean
+	| null
+	| { readonly [key: string]: JsonValue }
+	| readonly JsonValue[];
+
+/**
+ * Represents a type-safe request body for HTTP methods that support a body.
+ *
+ * Either a JSON-serialisable value (encoded via `bodyType: "json"`/`"text"`) or
+ * a {@link FormData} instance (encoded via `bodyType: "form"`). These are the
+ * two shapes the request builder actually supports; other transport payloads
+ * are intentionally excluded so the type never lies about what will be sent.
+ */
+export type RequestBody = JsonValue | FormData;
+/**
+ * HTTP headers as a flat map of string names to single string values. Multi-value
+ * headers are not modelled here — pass a pre-joined string. Header-name case is
+ * preserved as given; no normalisation is applied at this layer.
+ */
+export type Headers = Schema.Schema.Type<typeof Headers>;
+
+//#endregion
+
+//#region Schemas
+
+// HTTP Method type definition
+const HttpMethod = Schema.Literals(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]);
+// Query parameters type definition
+const QueryParams = Schema.Record(
+	Schema.String,
+	Schema.Union([
+		Schema.String,
+		Schema.Number,
+		Schema.Boolean,
+		Schema.Undefined,
+		Schema.Null,
+		Schema.Array(Schema.Union([Schema.String, Schema.Number, Schema.Boolean])),
+	]),
+);
+// Headers type definition
+const Headers = Schema.Record(Schema.String, Schema.String);
+
+//#endregion
