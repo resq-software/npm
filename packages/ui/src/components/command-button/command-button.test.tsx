@@ -693,3 +693,24 @@ describe("CommandButton confirm toggled mid-hold", () => {
 		expect(onClick).not.toHaveBeenCalled();
 	});
 });
+
+describe("CommandButton native disabled mid-hold", () => {
+	it("abandons the dwell when the control goes disabled, so a later re-enable cannot complete it", () => {
+		const onClick = vi.fn();
+		const button = render(<CommandButton {...DISARM} onClick={onClick} />);
+
+		pointerDown(button);
+		advance(DEFAULT_HOLD_MS / 4);
+
+		// The release lands on a disabled control and is dropped by the browser.
+		const current = root;
+		if (current === null) throw new Error("not mounted");
+		React.act(() => current.render(<CommandButton {...DISARM} disabled onClick={onClick} />));
+		advance(DEFAULT_HOLD_MS / 8);
+		React.act(() => current.render(<CommandButton {...DISARM} onClick={onClick} />));
+		advance(DEFAULT_HOLD_MS * 2);
+
+		expect(onClick).not.toHaveBeenCalled();
+		expect(fillWidth(button)).toBe("0");
+	});
+});

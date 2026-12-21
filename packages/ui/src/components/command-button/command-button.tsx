@@ -289,9 +289,21 @@ function CommandButton({
 		setAnnouncement(INTERRUPT_ANNOUNCEMENT);
 	}, [refuses, stopDwell]);
 
+	// A natively disabled control never receives the release the operator makes
+	// while it is disabled, so a dwell begun before that can only be abandoned —
+	// otherwise re-enabling would complete a hold nobody is still making.
+	React.useEffect(() => {
+		if (disabled !== true || timerRef.current === null) return;
+		stopDwell();
+		setAnnouncement(INTERRUPT_ANNOUNCEMENT);
+	}, [disabled, stopDwell]);
+
 	const completeDwell = React.useCallback(() => {
 		stopDwell();
 		setAnnouncement("");
+		// Belt and braces: click() on a disabled button is a no-op, but never
+		// arm the re-entry flag for one.
+		if (buttonRef.current?.disabled === true) return;
 		// Re-enter through the button's own activation path instead of fabricating
 		// an event: the caller's `onClick` gets a real click whose target really is
 		// this button, and there stays exactly one route by which a command leaves.
