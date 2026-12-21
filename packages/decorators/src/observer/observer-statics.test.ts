@@ -19,7 +19,7 @@
 // biome-ignore-all lint/complexity/noThisInStatic: `this` is the receiver under test
 
 import { describe, expect, test } from "vitest";
-import { observed } from "./observer.js";
+import { observe, observed } from "./observer.js";
 
 /** Builds the same class twice: undecorated (the oracle) and wrapped by `observed`. */
 const pair = () => {
@@ -139,5 +139,64 @@ describe("@observed preserves public static-field behaviour", () => {
 		(Sub as typeof Sub & { extra?: number }).extra = 4;
 		expect(Sub.read()).toBe(4);
 		expect(Wrapped.read()).toBeUndefined();
+	});
+});
+
+describe("@observed edge cases", () => {
+	test("observed(observed(C)) preserves statics, instances and observation", () => {
+		const seen: number[] = [];
+		class Box {
+			static value = 1;
+			static read(this: { value: number }): number {
+				return this.value;
+			}
+			@observe((v: number) => seen.push(v))
+			n = 0;
+		}
+		const Twice = observed(observed(Box));
+		Twice.value = 5;
+		expect(Twice.read()).toBe(5);
+		expect(Twice.value).toBe(5);
+		const b = new Twice();
+		b.n = 3;
+		expect(seen).toEqual([3]);
+		expect(Twice.name).toBe("Box");
+	});
+
+	test("symbol-keyed static fields and methods behave as on the undecorated class", () => {
+		const field = Symbol("field");
+		const method = Symbol("method");
+		const build = () => {
+			class K {
+				static [field] = 1;
+				static [method](this: Record<symbol, number>): number {
+					return this[field] as number;
+				}
+			}
+			return K;
+		};
+		const Plain = build();
+		const Decorated = observed(build());
+		expect(Object.hasOwn(Decorated, field)).toBe(true);
+		expect(Decorated[field]).toBe(1);
+		Decorated[field] = 8;
+		Plain[field] = 8;
+		expect(Decorated[method]()).toBe(Plain[method]());
+		expect(Decorated[method]()).toBe(8);
+		expect(Reflect.ownKeys(Decorated).includes(field)).toBe(true);
+		expect(Reflect.ownKeys(Decorated).includes(method)).toBe(true);
+	});
+
+	test("a symbol-keyed static added after decoration reaches static methods", () => {
+		const late = Symbol("late");
+		class L {
+			static read(this: Record<symbol, unknown>): unknown {
+				return this[late];
+			}
+		}
+		const W = observed(L) as typeof L & Record<symbol, unknown>;
+		W[late] = 4;
+		expect(W.read()).toBe(4);
+		expect(Object.hasOwn(W, late)).toBe(true);
 	});
 });

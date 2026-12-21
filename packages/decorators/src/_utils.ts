@@ -284,24 +284,35 @@ export const assertFiniteTtl = (ttl: number, label = "expirationTimeMs"): void =
 interface TimedTask {
 	func: (...args: unknown[]) => unknown;
 	execTime: number;
+	/** Insertion order, so tasks due at the same instant fire first-in first-out. */
+	seq: number;
 }
+
+/** Whether `a` must fire before `b`: earlier due time, then earlier insertion. */
+const dueBefore = (a: TimedTask, b: TimedTask): boolean =>
+	a.execTime < b.execTime || (a.execTime === b.execTime && a.seq < b.seq);
 
 /**
  * A minimal timer-backed scheduler that fires queued tasks in due-time order,
  * keeping a single active `setTimeout` for the nearest pending task.
+ *
+ * Pending tasks live in a binary min-heap ordered by `(execTime, insertion order)`,
+ * so scheduling and firing are O(log n) each. Scheduling one task per cached entry
+ * (as TTL memoization does) therefore stays near-linear overall.
  */
 export class TaskExec {
 	private readonly tasks: TimedTask[] = [];
 	private handler: ReturnType<typeof setTimeout> | undefined;
+	private nextSeq = 0;
 
 	/**
 	 * Schedule `func` to run after `ttl` milliseconds.
 	 *
-	 * Effectful: reads the wall clock (`Date.now`), pushes onto and re-sorts the
-	 * internal task list, and arms a single `setTimeout` for the nearest due task
-	 * (rescheduling the shared timer if this task is now the soonest). `ttl` is a
-	 * relative delay in milliseconds from the moment of the call, not an absolute
-	 * timestamp. Tasks fire in due-time order regardless of insertion order.
+	 * Effectful: reads the wall clock (`Date.now`), pushes onto the internal
+	 * min-heap, and arms a single `setTimeout` for the nearest due task
+	 * (rescheduling the shared timer). `ttl` is a relative delay in milliseconds
+	 * from the moment of the call, not an absolute timestamp. Tasks fire in
+	 * due-time order regardless of insertion order; ties fire in insertion order.
 	 *
 	 * @param func - The callback to run once its delay elapses.
 	 * @param ttl - Delay before execution, in milliseconds from now.
@@ -309,9 +320,41 @@ export class TaskExec {
 	 */
 	exec(func: (...args: unknown[]) => unknown, ttl: number): void {
 		assertFiniteTtl(ttl, "ttl");
-		this.tasks.push({ func, execTime: Date.now() + ttl });
-		this.tasks.sort((a, b) => a.execTime - b.execTime);
+		this.push({ func, execTime: Date.now() + ttl, seq: this.nextSeq++ });
 		this.handleNext();
+	}
+
+	private push(task: TimedTask): void {
+		const heap = this.tasks;
+		let i = heap.length;
+		heap.push(task);
+		while (i > 0) {
+			const parent = (i - 1) >> 1;
+			const up = heap[parent]!;
+			if (!dueBefore(task, up)) break;
+			heap[i] = up;
+			i = parent;
+		}
+		heap[i] = task;
+	}
+
+	private pop(): TimedTask | undefined {
+		const heap = this.tasks;
+		const top = heap[0];
+		const last = heap.pop();
+		if (last === undefined || heap.length === 0) return top;
+		let i = 0;
+		for (;;) {
+			const left = 2 * i + 1;
+			if (left >= heap.length) break;
+			const right = left + 1;
+			const child = right < heap.length && dueBefore(heap[right]!, heap[left]!) ? right : left;
+			if (!dueBefore(heap[child]!, last)) break;
+			heap[i] = heap[child]!;
+			i = child;
+		}
+		heap[i] = last;
+		return top;
 	}
 
 	private handleNext(): void {
@@ -334,7 +377,7 @@ export class TaskExec {
 				const now = Date.now();
 				while (this.tasks.length && this.tasks[0]!.execTime <= now) {
 					try {
-						this.tasks.shift()!.func();
+						this.pop()!.func();
 					} catch (error) {
 						failures.push(error);
 					}

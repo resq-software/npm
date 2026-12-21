@@ -136,7 +136,7 @@ Also exported: `delayFn(method, delayMs)`.
 
 Deduplicates concurrent async method calls. Calls with the same key share a single promise.
 
-- **keyResolver** (`(...args) => string`, optional) -- custom key function; defaults to `JSON.stringify(args)`.
+- **keyResolver** (`(...args) => string`, optional) -- custom key function; defaults to the same type-aware key as `@memoize` (`null`, `undefined`, `NaN`, `Infinity` and bigints stay distinct; symbols are keyed by description).
 
 ```ts
 class Api {
