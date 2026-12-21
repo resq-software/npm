@@ -29,13 +29,24 @@ import { type Brand, brandRefiner, type LiteralUnion, unsafeBrand } from "@resq-
 //#region HTTPS Redirect
 
 /**
+ * True when every hop of an `x-forwarded-proto` value (single or comma-separated
+ * proxy chain) is `https`. A chain with any non-https or blank hop is not trusted
+ * as secure, which fails towards redirecting.
+ */
+const isHttpsForwardedChain = (value: string | undefined): boolean =>
+	value?.split(",").every((hop) => hop.trim().toLowerCase() === "https") === true;
+
+/**
  * Decide whether an inbound HTTP request must be redirected to HTTPS,
  * accounting for reverse-proxy and load-balancer hops that terminate
  * TLS upstream.
  *
  * The check inspects (in order) `x-forwarded-proto`, `x-forwarded-ssl`,
  * the raw `protocol`, and the URL prefix. A request is treated as
- * already-secure if **any** of these signals indicate HTTPS.
+ * already-secure if **any** of these signals indicate HTTPS. A comma-separated
+ * `x-forwarded-proto` chain (`"https,http"`) counts as HTTPS only when **every**
+ * hop is `https`; a mixed chain is redirected, so configure the edge proxy to
+ * overwrite the header rather than append to it.
  *
  * In `development` and `test` environments the function always returns
  * `null` to avoid breaking local workflows that run plain HTTP.
@@ -57,7 +68,8 @@ import { type Brand, brandRefiner, type LiteralUnion, unsafeBrand } from "@resq-
  *   required, otherwise `null` (the request is already secure or in a
  *   non-prod environment).
  * @throws {TypeError} If a redirect is required (production/non-test and
- *   not already secure) and `url` is not a parseable absolute URL — it is
+ *   not already secure) and `url` is not a parseable absolute URL with a
+ *   scheme that can be upgraded to https (`mailto:`/`data:` cannot) — it is
  *   passed to the `URL` constructor to derive the target. Not thrown on
  *   the `null` paths, which never parse `url`.
  *
@@ -89,7 +101,7 @@ export function shouldRedirectToHttps(
 	// and `URL.protocol` carries a trailing colon (`"https:"`), so normalise all
 	// signals before comparing.
 	const isSecure =
-		forwardedProto?.trim().toLowerCase() === "https" ||
+		isHttpsForwardedChain(forwardedProto) ||
 		forwardedSsl?.trim().toLowerCase() === "on" ||
 		protocol.trim().toLowerCase().replace(/:$/, "") === "https" ||
 		url.slice(0, 8).toLowerCase() === "https://";
@@ -97,6 +109,11 @@ export function shouldRedirectToHttps(
 	if (!isSecure) {
 		const httpsUrl = new URL(url);
 		httpsUrl.protocol = "https:";
+		// The protocol setter is silently ignored for non-special schemes (`mailto:`,
+		// `data:`); never hand back a non-https "redirect target".
+		if (httpsUrl.protocol !== "https:") {
+			throw new TypeError(`Cannot derive an https:// redirect target from '${url}'`);
+		}
 		return httpsUrl.toString();
 	}
 

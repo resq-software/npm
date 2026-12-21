@@ -169,6 +169,24 @@ describe("shouldRedirectToHttps – protocol signal case and form", () => {
 	});
 });
 
+describe("shouldRedirectToHttps – target scheme and proxy chains", () => {
+	it.each(["mailto:x@y", "data:text/plain,hi"])(
+		"throws TypeError instead of returning a non-https target for %s",
+		(url) => {
+			expect(() => shouldRedirectToHttps("http", url, {}, "production")).toThrow(TypeError);
+		},
+	);
+
+	it("treats a proxy chain as secure only when every hop is https", () => {
+		const call = (v: string) =>
+			shouldRedirectToHttps("http", "http://a/", { "x-forwarded-proto": v }, "production");
+		expect(call("https, HTTPS")).toBeNull();
+		expect(call("https,http")).toBe("https://a/");
+		expect(call("http,https")).toBe("https://a/");
+		expect(call("https,")).toBe("https://a/");
+	});
+});
+
 describe("getRequestId", () => {
 	it("returns a safe existing ID unchanged (and branded)", () => {
 		const id = "req-abc-123";

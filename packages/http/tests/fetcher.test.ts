@@ -1128,6 +1128,16 @@ describe("fetcher – host filters normalise the FQDN spelling once", () => {
 		).toBe("Right");
 	});
 
+	it("does not let a doubly-dotted host satisfy an allow-list entry", async () => {
+		// Only one root-label dot is a valid FQDN spelling; "example.com.." is not a DNS name.
+		expect((await run("http://example.com../x", { allowedHosts: ["example.com"] }))._tag).toBe(
+			"Left",
+		);
+		expect(
+			(await run("http://api.example.com../x", { allowedHosts: ["*.example.com"] }))._tag,
+		).toBe("Left");
+	});
+
 	it("still rejects hosts that are not on the allow list", async () => {
 		expect((await run("https://evil.test./x", { allowedHosts: ["api.example.com"] }))._tag).toBe(
 			"Left",

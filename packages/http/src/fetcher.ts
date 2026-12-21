@@ -426,14 +426,18 @@ const validateResponse = <T>(
 
 /**
  * Canonical form of a hostname for allow/block matching: lowercased, IPv6
- * brackets removed and any trailing root-label dots stripped (`localhost.` is
- * the fully-qualified spelling of `localhost`).
+ * brackets removed and trailing root-label dots stripped (`localhost.` is the
+ * fully-qualified spelling of `localhost`). `"block"` strips every trailing dot
+ * (fail closed); `"allow"` strips exactly one.
  */
-const normaliseHost = (hostname: string): string =>
-	hostname
-		.toLowerCase()
-		.replace(/^\[|\]$/g, "")
-		.replace(/\.+$/, "");
+const normaliseHost = (hostname: string, mode: "allow" | "block" = "block"): string => {
+	const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	// Block matching fails closed: any run of trailing dots is stripped so a malformed
+	// spelling such as "localhost.." can never slip past a block entry. Allow matching
+	// is strict: exactly one root-label dot is a valid FQDN spelling, so "example.com.."
+	// (not a DNS name) does not satisfy an allow entry.
+	return mode === "allow" ? bare.replace(/\.$/, "") : bare.replace(/\.+$/, "");
+};
 
 /**
  * Wraps an Effect with a timeout, converting timeout errors to FetcherError.
@@ -747,27 +751,31 @@ export function fetcher<T = unknown>(
 	// transport/HttpClient layer.
 	// A trailing dot marks the fully-qualified spelling (`localhost.`), which
 	// resolves to the same host, so it is stripped here, once, for both lists.
-	const host = normaliseHost(parsedUrl.hostname);
+	const hostFor = (mode: "allow" | "block"): string => normaliseHost(parsedUrl.hostname, mode);
 
 	// `pattern` is a HostPattern: an exact lowercased host or a `*.`-prefixed
 	// wildcard. `targetHost` is already lowercased above; we still lowercase the
 	// pattern defensively because the `*.${string}` arm permits an uppercased
 	// suffix (e.g. `*.Example.com`).
-	const matchHost = (targetHost: string, pattern: HostPattern): boolean => {
+	const matchHost = (
+		targetHost: string,
+		pattern: HostPattern,
+		mode: "allow" | "block",
+	): boolean => {
 		const patternLower = pattern.toLowerCase();
 		if (patternLower.startsWith("*.")) {
-			const apex = normaliseHost(patternLower.slice(2)); // "example.com"
+			const apex = normaliseHost(patternLower.slice(2), mode); // "example.com"
 			const dotSuffix = `.${apex}`; // ".example.com"
 			// Wildcard matches the apex itself and any subdomain, but not an
 			// unrelated host that merely ends with the bare label (e.g. "evil.com"
 			// vs "notexample.com" — the leading dot in `dotSuffix` prevents that).
 			return targetHost === apex || targetHost.endsWith(dotSuffix);
 		}
-		return targetHost === normaliseHost(patternLower);
+		return targetHost === normaliseHost(patternLower, mode);
 	};
 
 	if (isAbsoluteInput && allowedHosts && allowedHosts.length > 0) {
-		const isAllowed = allowedHosts.some((allowed) => matchHost(host, allowed));
+		const isAllowed = allowedHosts.some((allowed) => matchHost(hostFor("allow"), allowed, "allow"));
 		if (!isAllowed) {
 			return failPreflight(
 				new FetcherError(
@@ -783,7 +791,7 @@ export function fetcher<T = unknown>(
 	}
 
 	if (isAbsoluteInput && blockedHosts && blockedHosts.length > 0) {
-		const isBlocked = blockedHosts.some((blocked) => matchHost(host, blocked));
+		const isBlocked = blockedHosts.some((blocked) => matchHost(hostFor("block"), blocked, "block"));
 		if (isBlocked) {
 			return failPreflight(
 				new FetcherError(`Host '${parsedUrl.hostname}' is blocked`, url, undefined, undefined, 1),
