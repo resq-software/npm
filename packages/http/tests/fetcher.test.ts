@@ -34,7 +34,7 @@ import {
 	get,
 	type HostPattern,
 	head,
-	options as optionsHelper,
+	options,
 	patch,
 	post,
 	put,
@@ -361,9 +361,7 @@ describe("HTTP method helpers", () => {
 			);
 		});
 
-		const result = await Effect.runPromise(
-			Effect.provide(optionsHelper("/api/items"), clientLayer),
-		);
+		const result = await Effect.runPromise(Effect.provide(options("/api/items"), clientLayer));
 		expect(result).toEqual({ allowed: ["GET", "POST"] });
 	});
 
