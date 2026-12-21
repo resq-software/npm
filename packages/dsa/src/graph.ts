@@ -23,6 +23,7 @@
  * @module @resq-systems/dsa/graph
  */
 
+import { PriorityQueue } from "./priority-queue.js";
 import {
 	GraphEdgeSchema,
 	GraphOptionsSchema,
@@ -349,14 +350,15 @@ export class Graph<T, M = Record<string, unknown>> {
 			return { vertices, parents, distances };
 		}
 
+		// Head-index queue: Array.shift() is O(n) per pop on large queues.
 		const queue: T[] = [start];
+		let head = 0;
 		visited.add(start);
 		parents.set(start, null);
 		distances.set(start, 0);
 
-		while (queue.length > 0) {
-			const current = queue.shift();
-			if (current === undefined) break;
+		while (head < queue.length) {
+			const current = queue[head++] as T;
 
 			vertices.push(current);
 			const currentDistance = distances.get(current) ?? 0;
@@ -392,21 +394,32 @@ export class Graph<T, M = Record<string, unknown>> {
 			return { vertices, parents, distances };
 		}
 
-		const dfsRecursive = (vertex: T, depth: number): void => {
-			visited.add(vertex);
-			vertices.push(vertex);
-			distances.set(vertex, depth);
-
-			for (const edge of this.getNeighbors(vertex)) {
-				if (!visited.has(edge.target)) {
-					parents.set(edge.target, vertex);
-					dfsRecursive(edge.target, depth + 1);
-				}
-			}
-		};
-
+		// Explicit stack of neighbour cursors instead of recursion, so depth is
+		// bounded by memory rather than the call stack. Visit order, parents and
+		// depths are identical to the recursive formulation.
 		parents.set(start, null);
-		dfsRecursive(start, 0);
+		visited.add(start);
+		vertices.push(start);
+		distances.set(start, 0);
+		const stack: Array<{ vertex: T; edges: Array<Edge<T, M>>; next: number }> = [
+			{ vertex: start, edges: this.getNeighbors(start), next: 0 },
+		];
+
+		while (stack.length > 0) {
+			const frame = stack[stack.length - 1];
+			if (frame === undefined) break;
+			const edge = frame.edges[frame.next++];
+			if (edge === undefined) {
+				stack.pop();
+				continue;
+			}
+			if (visited.has(edge.target)) continue;
+			visited.add(edge.target);
+			parents.set(edge.target, frame.vertex);
+			vertices.push(edge.target);
+			distances.set(edge.target, stack.length);
+			stack.push({ vertex: edge.target, edges: this.getNeighbors(edge.target), next: 0 });
+		}
 
 		return { vertices, parents, distances };
 	}
@@ -439,11 +452,16 @@ export class Graph<T, M = Record<string, unknown>> {
 		distances.set(start, 0);
 		parents.set(start, null);
 
-		const queue: Array<{ vertex: T; distance: number }> = [{ vertex: start, distance: 0 }];
+		// Binary min-heap with lazy deletion; `seq` keeps equal-distance entries
+		// in insertion order so results stay deterministic.
+		let seq = 0;
+		const queue = new PriorityQueue<{ vertex: T; distance: number; seq: number }>({
+			compareFn: (a, b) => a.distance - b.distance || a.seq - b.seq,
+		});
+		queue.enqueue({ vertex: start, distance: 0, seq: seq++ });
 
-		while (queue.length > 0) {
-			queue.sort((a, b) => a.distance - b.distance);
-			const current = queue.shift();
+		while (!queue.isEmpty) {
+			const current = queue.dequeue();
 			if (!current) break;
 
 			if (visited.has(current.vertex)) continue;
@@ -461,7 +479,7 @@ export class Graph<T, M = Record<string, unknown>> {
 				if (newDistance < existingDistance) {
 					distances.set(edge.target, newDistance);
 					parents.set(edge.target, current.vertex);
-					queue.push({ vertex: edge.target, distance: newDistance });
+					queue.enqueue({ vertex: edge.target, distance: newDistance, seq: seq++ });
 				}
 			}
 		}
@@ -474,9 +492,10 @@ export class Graph<T, M = Record<string, unknown>> {
 		const path: T[] = [];
 		let current: T | null | undefined = end;
 		while (current !== null && current !== undefined) {
-			path.unshift(current);
+			path.push(current);
 			current = parents.get(current);
 		}
+		path.reverse();
 
 		return { path, distance: endDistance, found: true };
 	}
@@ -496,20 +515,29 @@ export class Graph<T, M = Record<string, unknown>> {
 		const g = new Map<T, number>([[start, 0]]);
 		const f = new Map<T, number>([[start, h(start, end)]]);
 		const prev = new Map<T, T>();
-		const open: T[] = [start];
+		// Min-heap on f-score with lazy deletion: an improved vertex is pushed
+		// again and its older, worse entry is skipped when popped. A vertex whose
+		// g improves after expansion is re-expanded, as with an inconsistent h.
+		let seq = 0;
+		const open = new PriorityQueue<{ vertex: T; f: number; seq: number }>({
+			compareFn: (a, b) => a.f - b.f || a.seq - b.seq,
+		});
+		open.enqueue({ vertex: start, f: h(start, end), seq: seq++ });
 
-		while (open.length > 0) {
-			open.sort((a, b) => (f.get(a) ?? Infinity) - (f.get(b) ?? Infinity));
-			const u = open.shift();
-			if (u === undefined) break;
+		while (!open.isEmpty) {
+			const entry = open.dequeue();
+			if (entry === undefined) break;
+			const u = entry.vertex;
+			if (entry.f > (f.get(u) ?? Number.POSITIVE_INFINITY)) continue;
 
 			if (u === end) {
 				const path: T[] = [];
 				let cur: T | undefined = end;
 				while (cur !== undefined) {
-					path.unshift(cur);
+					path.push(cur);
 					cur = prev.get(cur);
 				}
+				path.reverse();
 				const cost = g.get(end);
 				return cost === undefined ? null : { path, cost };
 			}
@@ -518,9 +546,10 @@ export class Graph<T, M = Record<string, unknown>> {
 				const tentG = (g.get(u) ?? Infinity) + edge.weight;
 				if (tentG < (g.get(edge.target) ?? Infinity)) {
 					g.set(edge.target, tentG);
-					f.set(edge.target, tentG + h(edge.target, end));
+					const fScore = tentG + h(edge.target, end);
+					f.set(edge.target, fScore);
 					prev.set(edge.target, u);
-					if (!open.includes(edge.target)) open.push(edge.target);
+					open.enqueue({ vertex: edge.target, f: fScore, seq: seq++ });
 				}
 			}
 		}
@@ -601,9 +630,9 @@ export class Graph<T, M = Record<string, unknown>> {
 			if (degree === 0) queue.push(vertex);
 		}
 
-		while (queue.length > 0) {
-			const current = queue.shift();
-			if (current === undefined) break;
+		let head = 0;
+		while (head < queue.length) {
+			const current = queue[head++] as T;
 
 			result.push(current);
 
@@ -680,10 +709,11 @@ export class Graph<T, M = Record<string, unknown>> {
 			if (!visited.has(vertex)) {
 				const component: T[] = [];
 				const queue: T[] = [vertex];
+				let head = 0;
 
-				while (queue.length > 0) {
-					const current = queue.shift();
-					if (current === undefined || visited.has(current)) continue;
+				while (head < queue.length) {
+					const current = queue[head++] as T;
+					if (visited.has(current)) continue;
 
 					visited.add(current);
 					component.push(current);
