@@ -118,7 +118,7 @@ const resolveLambda = (expr: Expr, ctx: SortContext, depth: number): ResolvedLam
 	if (expr.kind === "lambda") return { ok: true, lambda: expr, ctx };
 	if (expr.kind !== "call") return undefined;
 	const outer = resolveLambda(expr.func, ctx, depth + 1);
-	if (!outer || !outer.ok) return outer;
+	if (!outer?.ok) return outer;
 	const argResult = checkExpr(expr.arg, ctx, depth + 1);
 	if (!argResult.ok) return { ok: false, errors: argResult.errors };
 	const innerCtx = new Map(outer.ctx);
@@ -316,9 +316,13 @@ export const checkExpr = (expr: Expr, ctx: SortContext = new Map(), depth = 0): 
 
 		// ── Lambda ───────────────────────────────────────────
 		case "lambda": {
+			// A standalone lambda carries no parameter sort annotation. The parameter is
+			// fixed to `num` — never taken from `ctx`, because the binder shadows any
+			// outer variable of the same name — so the verdict is context-independent.
+			// A lambda whose body needs a non-`num` parameter is checked where it is
+			// applied (see the `call` case), under the sort of the actual argument.
 			const innerCtx = new Map(ctx);
-			const paramSort = ctx.get(expr.param) ?? "num";
-			innerCtx.set(expr.param, paramSort);
+			innerCtx.set(expr.param, "num");
 			const bodyResult = checkExpr(expr.body, innerCtx, depth + 1);
 			if (!bodyResult.ok) return bodyResult;
 			return OK("func");
@@ -326,9 +330,25 @@ export const checkExpr = (expr: Expr, ctx: SortContext = new Map(), depth = 0): 
 
 		// ── Call ─────────────────────────────────────────────
 		case "call": {
-			const funcResult = checkExpr(expr.func, ctx, depth + 1);
 			const argResult = checkExpr(expr.arg, ctx, depth + 1);
 
+			// Statically resolvable callee (a lambda, or a curried application of
+			// lambdas): check the body under param := sort(arg). The callee itself is
+			// NOT checked in isolation, because that would guess the parameter sort.
+			const callee = resolveLambda(expr.func, ctx, depth + 1);
+			if (callee) {
+				if (!callee.ok || !argResult.ok) {
+					const errors: SortError[] = [];
+					if (!callee.ok) errors.push(...callee.errors);
+					if (!argResult.ok) errors.push(...argResult.errors);
+					return FAIL(errors);
+				}
+				const innerCtx = new Map(callee.ctx);
+				innerCtx.set(callee.lambda.param, argResult.sort);
+				return checkExpr(callee.lambda.body, innerCtx, depth + 1);
+			}
+
+			const funcResult = checkExpr(expr.func, ctx, depth + 1);
 			if (!funcResult.ok || !argResult.ok) {
 				const errors: SortError[] = [];
 				if (!funcResult.ok) errors.push(...funcResult.errors);
@@ -338,23 +358,6 @@ export const checkExpr = (expr: Expr, ctx: SortContext = new Map(), depth = 0): 
 
 			if (funcResult.sort !== "func") {
 				return fail1("func", funcResult.sort, "function call");
-			}
-
-			if (expr.func.kind === "lambda") {
-				const innerCtx = new Map(ctx);
-				innerCtx.set(expr.func.param, argResult.sort);
-				return checkExpr(expr.func.body, innerCtx, depth + 1);
-			}
-
-			// Curried call: resolve the callee statically through nested lambda applications.
-			if (expr.func.kind === "call") {
-				const callee = resolveLambda(expr.func, ctx, depth + 1);
-				if (callee) {
-					if (!callee.ok) return callee;
-					const innerCtx = new Map(callee.ctx);
-					innerCtx.set(callee.lambda.param, argResult.sort);
-					return checkExpr(callee.lambda.body, innerCtx, depth + 1);
-				}
 			}
 
 			// Look up call path in context (e.g. "getItem()")
