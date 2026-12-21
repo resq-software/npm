@@ -16,17 +16,36 @@
   limitations under the License.
 -->
 
+## 0.5.0
+
+### Minor Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add observed class decorator so observe works with define-semantics class fields, validate throttleAsync parallelCalls with a RangeError, keep memoize TTL eviction from evicting a newer entry, and contain before/after fire-and-forget hook failures (a sync throw no longer rejects the call, and neither it nor an async rejection is left as a process-crashing unhandled rejection; both go to console.error)
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix throttleAsync slot leak on synchronous throws, bind mis-binding after prototype reads, memoize key collisions and stale TTL expiry, and early memoizeAsync eviction
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix boxed-string memoize keys, hook thenable inspection, non-finite TTLs, private static members under observed and async cache eviction rejections
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix observed classes so assigning a public static field through the decorated class is visible to its static methods, as on the undecorated class
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix the delegate default key aliasing undefined, null, NaN and Infinity and throwing on bigint, and schedule TTL evictions with a min-heap instead of sorting on every insert
+
 ## 0.4.0
+
 ### Minor Changes
 
 - [#201](https://github.com/resq-software/npm/pull/201) [`13ead7e`](https://github.com/resq-software/npm/commit/13ead7ed21c9165b3b13014c1b88f4af02c42c76) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `@execTime`/`execTimeFn` to return the wrapped method's value and stay synchronous for sync methods (was returning `Promise<void>`), and make `@memoize`/`@memoizeAsync`/`@rateLimit`/`@bind` return signature-preserving `Decorator`/`AsyncDecorator` so decorating concretely-typed methods no longer fails under strict `strictFunctionTypes` (TS1241/TS1270); deprecate `Memoizable`/`AsyncMemoizable`/`RateLimitable`
 
 ## 0.3.0
+
 ### Minor Changes
 
 - [#171](https://github.com/resq-software/npm/pull/171) [`1f28d41`](https://github.com/resq-software/npm/commit/1f28d4141dbaf389f0096cb93fde02e2a553e3ca) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Harden decorator types: make `Decorator`/`AsyncDecorator` generic over the decorated method so its signature is preserved end-to-end instead of erased to `Method<any>`; default Method/AsyncMethod to unknown and drop `any` across the package; narrow the isFunction/isPromise guards and cache reads; await after-hook responses; and resolve rate-limit async counters and key resolvers. Fixes a `memoizeAsync` cache race where a TTL expiry or concurrent delete between `has()` and `get()` returned `null` instead of recomputing.
 
 ## 0.2.0
+
 ### Minor Changes
 
 - [#167](https://github.com/resq-software/npm/pull/167) [`c80c8b8`](https://github.com/resq-software/npm/commit/c80c8b8f0eecd3e12af3e74cdd26aac98337675b) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Rebrand to ResQ Systems: rename npm scope `@resq-sw/*` → `@resq-systems/*`
@@ -40,6 +59,7 @@
   ("ResQ Tactical OS") are unchanged.
 
 ## 0.1.2
+
 ### Patch Changes
 
 - [#145](https://github.com/resq-software/npm/pull/145) [`c6982a6`](https://github.com/resq-software/npm/commit/c6982a6474860ddc400c622c7b9d3e2dfafe58d8) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add @total-typescript/ts-reset devDependency and reset.d.ts to improve global typing defaults during development, keeping it out of the published library output.

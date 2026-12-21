@@ -16,6 +16,20 @@
   limitations under the License.
 -->
 
+## 3.0.1
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix CountMinSketch silently truncating fractional or non-finite counts (now a RangeError) and wrapping lanes past the uint32 bounds (now clamped), Trie re-insert score inflation and null-data words, Graph.toAdjacencyMatrix self-loop diagonal, Queue tail retention, WeakCache re-entrant loaders, LRUCache re-entrant onEvict, NaN BloomFilter and CountMinSketch parameters, and bound Trie.searchByPrefix top-N selection to a heap
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Graph undirected edge updates, self-loop edgeCount and directed weak components, LRUCache capacity when onEvict throws, MultiMap.delete of NaN, and fractional-indexing keys below the smallest valid integer
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Trie.delete return value and prefix scores, ranked searchByPrefix limits, rabinKarp for non-lowercase text, RabinKarp duplicate patterns and U+0130 indexes, and Distance.minkowski rejecting Infinity
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Greek final sigma case folding in RabinKarp and make Trie prefix traversal iterative
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Graph.dfs overflowing the stack on deep graphs, and use a binary heap in findShortestPath and astar instead of sorting on every pop
+
 ## 3.0.0
 
 ### Major Changes

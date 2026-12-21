@@ -16,6 +16,14 @@
   limitations under the License.
 -->
 
+## 0.2.1
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix closestApproach, compareByRisk and derived readouts returning NaN or Infinity for extreme finite inputs
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix closestApproach returning a finite result when the relative speed squared overflows
+
 ## 0.2.0
 
 ### Minor Changes

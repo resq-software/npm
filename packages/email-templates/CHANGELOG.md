@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 2.0.1
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix subject lines carrying CR/LF or control characters from untrusted template data by sanitising them in renderEmail
+
 ## 2.0.0
 
 ### Major Changes

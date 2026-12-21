@@ -16,6 +16,20 @@
   limitations under the License.
 -->
 
+## 0.5.0
+
+### Minor Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add onError option to TelemetrySocket and MqttTelemetrySource (console.error stays the default), isolate throwing subscribers in MQTT, refcount shared socket subscriptions and subscribe static MQTT topics once
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix TelemetryProvider dropping onError and factory failures overwriting an intervening close
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix topicMatches matching a zero-length topic or filter, per MQTT 3.1.1 section 4.7.3
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix connect() sticking at "connecting" when the socket or MQTT client factory throws, and fix shared MQTT subscription objects leaking broker subscriptions
+
 ## 0.4.1
 
 ### Patch Changes

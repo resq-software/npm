@@ -16,6 +16,23 @@
   limitations under the License.
 -->
 
+## 1.1.0
+
+### Minor Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix Redis reset deleting child identities and restoring blocks from in-flight checks, add explicit Redis timeout policy options, keep calls made inside a leading debounce callback, and drain all satisfiable token bucket waiters per refill
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add SlidingWindowCounter.dispose() and unref its cleanup timer so the counter no longer keeps the process alive
+
+### Patch Changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix LeakyBucketLimiter releasing without spacing, TokenBucketLimiter dropping queued waiters, debounce ignoring maxWait and discarding flush(), and MemoryRateLimitStore resetting a key's counter when windowMs changes
+
+- [#406](https://github.com/resq-software/npm/pull/406) [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix throttle trailing call using stale arguments, debounce leading replay, Redis store reset no-op (reset now clears the key in Redis and the local blocked cache, with glob characters in the key escaped so it cannot wipe other keys) and TokenBucketLimiter tryAcquire jumping the queue
+- Updated dependencies [[`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6), [`d4a3a11`](https://github.com/resq-software/npm/commit/d4a3a11b63794df7b405bc66eb0006ede747e2b6)]:
+  - @resq-systems/dsa@3.0.1
+  - @resq-systems/types@0.2.1
+
 ## 1.0.0
 
 ### Major Changes
