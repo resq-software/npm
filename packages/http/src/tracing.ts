@@ -23,7 +23,7 @@
  * @module @resq-systems/http/tracing
  */
 
-import { Effect, Option, type Tracer } from "effect";
+import { Cause, Effect, Exit, Option, Result, type Tracer } from "effect";
 import { type Headers as HttpHeaders, HttpTraceContext } from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 
@@ -79,8 +79,35 @@ const describeSpanFailure = (error: FetcherError | FetcherValidationError): stri
 		: "response validation failed";
 
 /**
- * Runs `eff` in a span named `name`, ending the span with a body-free failure
- * ({@link SpanFailure}) while the returned effect still fails with the real error.
+ * The phrase for a failed call: the typed failure's, or a fixed one when the
+ * cause holds only defects (a throwing `onError` or `retryOn`, whose exception
+ * can quote the upstream body).
+ */
+const describeSpanCause = (cause: Cause.Cause<FetcherError | FetcherValidationError>): string => {
+	const typed = Cause.findError(cause);
+	return Result.isSuccess(typed) ? describeSpanFailure(typed.success) : "request failed";
+};
+
+/** `cause` without its typed failures: only its defects and interruptions remain. */
+const withoutFailures = <E>(cause: Cause.Cause<E>): Cause.Cause<never> =>
+	Cause.fromReasons(
+		cause.reasons.filter(
+			(reason): reason is Cause.Die | Cause.Interrupt => !Cause.isFailReason(reason),
+		),
+	);
+
+/** Replays a captured outcome as an effect. */
+const replay = <A, E>(outcome: Exit.Exit<A, E>): Effect.Effect<A, E> =>
+	Exit.isSuccess(outcome) ? Effect.succeed(outcome.value) : Effect.failCause(outcome.cause);
+
+/**
+ * Runs `eff` in a span named `name` whose exit holds nothing from the response,
+ * while the returned effect still succeeds or fails with the real outcome.
+ *
+ * The span ends with no value on success, so a decoded body never reaches a
+ * tracer. Any failure other than an interruption, defects included, ends it with
+ * a body-free {@link SpanFailure}. An interruption is recorded as one. The real
+ * outcome is held in a closure for this run only and replayed after the span.
  *
  * @internal
  */
@@ -90,15 +117,27 @@ export const withSanitizedSpan =
 		eff: Effect.Effect<A, E, R>,
 	): Effect.Effect<A, E, Exclude<R, Tracer.ParentSpan>> =>
 		Effect.suspend(() => {
-			let original: E | undefined;
+			let outcome: Exit.Exit<A, E> | undefined;
 			return eff.pipe(
-				Effect.mapError((error) => {
-					original = error;
-					return new SpanFailure(describeSpanFailure(error));
+				Effect.exit,
+				Effect.flatMap((exit): Effect.Effect<void, SpanFailure> => {
+					outcome = exit;
+					if (Exit.isSuccess(exit)) return Effect.void;
+					if (Cause.hasInterruptsOnly(exit.cause)) {
+						return Effect.failCause(withoutFailures(exit.cause));
+					}
+					return Effect.fail(new SpanFailure(describeSpanCause(exit.cause)));
 				}),
 				Effect.withSpan(name, options),
-				Effect.catch((spanFailure) =>
-					original === undefined ? Effect.die(spanFailure) : Effect.fail(original),
-				),
+				Effect.matchCauseEffect({
+					onSuccess: (): Effect.Effect<A, E> =>
+						outcome === undefined
+							? Effect.die(new Error("The span ended before the call settled"))
+							: replay(outcome),
+					// Without an outcome the span itself failed (an interruption, or a
+					// tracer defect); its cause cannot hold a response.
+					onFailure: (spanCause): Effect.Effect<A, E> =>
+						outcome === undefined ? Effect.failCause(withoutFailures(spanCause)) : replay(outcome),
+				}),
 			);
 		});

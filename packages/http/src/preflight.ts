@@ -24,8 +24,9 @@
  */
 
 import { Effect } from "effect";
+import { UrlParams } from "effect/http";
 import { FetcherError } from "./errors.js";
-import { redactUrl } from "./observability.js";
+import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import { findInvalidNumericOption } from "./options.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
@@ -89,18 +90,42 @@ const EMPTY = "";
 //#region Internal
 
 /**
+ * The query-parameter names one call redacts wherever it reports a URL: the
+ * fiber's `UrlParams.CurrentRedactedNames` (which `createHttpRedactionLayer`
+ * extends), the package defaults and the call's own `redactedQueryParams`.
+ *
+ * Read once per run, before pre-flight, and handed to both pre-flight and
+ * execution, so rejections, attempt errors, transport messages and span
+ * attributes all redact with the same list.
+ *
+ * @internal
+ */
+export const currentQueryRedactionNames = (
+	perCall: ReadonlyArray<string | RegExp> | undefined,
+): Effect.Effect<ReadonlyArray<string | RegExp>> =>
+	Effect.map(UrlParams.CurrentRedactedNames, (fiberNames) => [
+		...fiberNames,
+		...DEFAULT_REDACTED_QUERY_PARAMS,
+		...(perCall ?? []),
+	]);
+
+/**
  * Validates the options, builds and resolves the request URL, and applies the
  * host lists, all before any I/O.
  *
+ * @param redactedQueryNames - Names to redact in a rejection's URL and message
+ *   (see {@link currentQueryRedactionNames}).
  * @internal
  */
 export const runPreflight = (
 	input: string,
 	options: PreflightOptions,
 	params: QueryParams | undefined,
+	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Preflight => {
-	const { redactedQueryParams, allowedHosts, blockedHosts } = options;
-	const safeInput = redactUrl(input, redactedQueryParams);
+	const { allowedHosts, blockedHosts } = options;
+	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
+	const safeInput = redact(input);
 
 	const invalidOption = findInvalidNumericOption(options);
 	if (invalidOption !== undefined) return rejectPreflight(invalidOption, safeInput);
@@ -108,7 +133,7 @@ export const runPreflight = (
 	const origins = compileOriginHeaders(options.originHeaders);
 	if (!origins.ok) {
 		return rejectPreflight(
-			`Invalid originHeaders key '${redactUrl(origins.key)}': expected a bare http(s) origin such as "https://app.example.com"`,
+			`Invalid originHeaders key '${redact(origins.key)}': expected a bare http(s) origin such as "https://app.example.com"`,
 			safeInput,
 		);
 	}
@@ -126,7 +151,7 @@ export const runPreflight = (
 		absoluteInput ? input : joinBaseUrl(base.base, input),
 		buildQueryString(params),
 	);
-	const safeUrl = redactUrl(url, redactedQueryParams);
+	const safeUrl = redact(url);
 
 	const target = resolveRequestTarget(url, base.base, absoluteInput);
 	if (target === undefined) return rejectPreflight(`Invalid URL: ${safeUrl}`, safeUrl);

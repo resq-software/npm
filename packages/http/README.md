@@ -84,9 +84,9 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
 | `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
-| `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding) |
+| `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it |
 | `signal` | `AbortSignal` | -- | Abort signal |
-| `bodyType` | `"json" \| "text" \| "form"` | `"json"` | Request body encoding. `"form"` requires a `FormData` body (fails fast otherwise) |
+| `bodyType` | `"json" \| "text" \| "form"` | `"json"` | Request body encoding (see [Request bodies](#request-bodies)). `"form"` requires a `FormData` body (fails fast otherwise) |
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
@@ -108,9 +108,18 @@ get("/api/data", {
 
 Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spelling and default ports are normalised, so `"HTTPS://Preview.Example.com:443/"` is the same key. A different scheme, port or subdomain, or a trailing-dot host, never matches. A key with a path, query, fragment or credentials fails the call before anything is sent; the key is checked as written, so a path that the URL parser would collapse (`/admin/..`, `/%2e/`, a backslash) is rejected too. Origin headers are applied after `headers` and win on a clash, and their values never appear in error messages.
 
+### Request bodies
+
+A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both mean no body.
+
+- `bodyType: "json"` (the default) sends `JSON.stringify(body)` as `application/json`.
+- `bodyType: "text"` sends `JSON.stringify` of an object or array, or `String(...)` of a primitive, as `text/plain`.
+- A `FormData` body is sent as multipart whatever `bodyType` says. Any `Content-Type` from `headers` or `originHeaders` is dropped for it: only the runtime knows the multipart boundary, and it adds `multipart/form-data; boundary=…` only when no content type is set.
+- A body that cannot be serialised (a cycle, a `BigInt`, a value with no JSON form) fails the call before anything is sent, with a `FetcherError` whose message is `Failed to serialize request body as JSON` (or `as text`) and whose `cause` is the original error. The message never quotes the body. The failure is final (never retried), reports `attempt: 1` and is passed to `onError`, as is a `bodyType: "form"` call without a `FormData` body.
+
 ### Redirects
 
-`fetch` follows redirects on its own and forwards custom headers to wherever they lead (only `Authorization` is dropped across origins). So when a request carries `originHeaders`, `allowedHosts` or `blockedHosts`, the fetcher takes redirects over, outside browsers:
+`fetch` follows redirects on its own and forwards custom headers to wherever they lead (the fetch standard drops only `Authorization` across origins; Node's `fetch` also drops `Proxy-Authorization` and `Cookie`). So when a request carries `originHeaders`, `allowedHosts` or `blockedHosts`, the fetcher takes redirects over, outside browsers:
 
 - The transport is told not to follow (`redirect: "manual"`), and the fetcher follows each hop itself, up to `maxRedirects` (default `20`, as in `fetch`). Only `301`, `302`, `303`, `307` and `308` are followed, as in `fetch`; another `3xx` (`300`, `304`, ...) is an ordinary response even with a `Location`.
 - Every hop is checked against the host lists before it is requested. A hop to the trusted origin (the base URL's, or the page's) of an unchecked relative request remains exempt, as that request was. With `baseUrl: ""` on a server there is no trusted origin, so every request is checked, the first one included.
@@ -120,16 +129,56 @@ Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spel
 
 Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists leaves redirects to the browser. Requests without these options are unchanged everywhere.
 
+Each retry starts the redirect chain again from the original URL. The hop limit (`maxRedirects`, or the transport's own when it follows) applies per attempt, so a call can send up to `(retries + 1) × (hops + 1)` requests.
+
 ### Retry Behavior
 
 - Uses exponential backoff starting from `retryDelay`.
 - Honours server `Retry-After` headers (delta-seconds or HTTP-date) on `429` and `503` responses by default: the wait before a retry is `max(backoff, Retry-After)`.
 - **Long `Retry-After` fails fast.** When the server asks for longer than `maxRetryAfter` (default 60 s), the fetcher does not sleep and does not truncate the wait: it stops retrying immediately and fails with the real HTTP error (`status`, `responseData` and `retryAfterMs` intact). Opt out of `Retry-After` entirely with `respectRetryAfter: false` (pure exponential backoff).
 - **Retries by default**: 429 (rate limit), 5xx, network errors, timeouts, unparseable 2xx bodies.
-- **Never retries by default**: validation errors, 4xx (except 429).
+- **Never retries by default**: validation errors, 3xx, 4xx (except 429). A `3xx` reaches the error path only when it was not followed (a `304` or another `3xx` that is not a redirect, a redirect with no `Location`, or any `3xx` from a client that does not follow), and asking again returns the same answer. A redirect the fetcher refuses or cannot follow (past `maxRedirects`, an invalid `Location`, a refused host) is final and never reaches `retryOn`.
 - **`retryOn` replaces that rule.** It receives `{ error, status, method, attempt, retryableByDefault, isBrowser }` and returns whether to retry, so it can narrow the default (`(c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)` stops retrying `429` in the browser) or widen it. It runs only while retries remain and cannot override `deadline`, `maxRetryAfter` or failures that are final by nature (a refused redirect).
 - A timeout that fires while a `429`/`503` body is still arriving keeps the response's `status` and `Retry-After`, so the next wait still honours it.
 - Set `deadline` to bound total wall-clock time across all attempts and retry waits. When the next wait (backoff or `Retry-After`) would end at or after the deadline, the fetcher fails right away rather than sleeping until it. The resulting `FetcherError` has the message `Request exceeded deadline`, carries the **last real failure's** `status`, `responseData` and `retryAfterMs`, and exposes that failure as `error.cause`. A first attempt that hangs is cut off at the deadline (`status` is then absent).
+
+### Composing with Effect
+
+The fetcher runs on whatever `HttpClient` you provide, so Effect's client combinators apply to every attempt. Some combinations need care:
+
+- **Let one layer own retries.** `Effect.retry` around the fetcher, or `HttpClient.retryTransient` on the client, multiplies with `retries`: `retries: 2` inside a three-try `retryTransient` sends up to 9 requests.
+- **Combinator errors and the service type.** A client built with `HttpClient.withCircuitBreaker`, or with `HttpClient.withRateLimiter` without `failsWith: "HttpClientError"`, carries the combinator's error in its type, so it does not satisfy the `HttpClient` service without a cast. Whatever the client fails with (a `RateLimiterError`, a `CircuitBreakerError`, or a `TransportError` from `failsWith: "HttpClientError"`) reaches you as a `FetcherError` without `status` and without the original error as `cause`, and the default rule retries it, against an open circuit too. Refuse it in `retryOn`, or keep the combinator off the client and wrap the call instead (below).
+- **Circuit breakers belong around the call.** A client-level breaker sees only the response headers, so a body that stalls never counts against it. Wrap the whole call in `breaker.execute` from `effect/persistence` (experimental in Effect 4.2) with a classifier over the fetcher's errors:
+
+  ```ts
+  import { type FetcherError, type FetcherValidationError, get } from "@resq-systems/http";
+  import { Cause, Effect, Exit, Option } from "effect";
+  import { CircuitBreaker } from "effect/persistence";
+
+  // Count outages; ignore other 4xx, validation failures and interruptions.
+  const isOutage = (error: FetcherError | FetcherValidationError) =>
+    error._tag === "FetcherError" &&
+    (error.status === undefined || error.status >= 500 || error.status === 408 || error.status === 429);
+
+  const program = Effect.gen(function* () {
+    const breaker = yield* CircuitBreaker.make({ tripPolicy: CircuitBreaker.consecutive(5) });
+    return yield* get<User>("/api/users/1").pipe(
+      breaker.execute({
+        key: "users-api",
+        classify: (exit) => {
+          if (Exit.isSuccess(exit)) return CircuitBreaker.success;
+          const error = Cause.findErrorOption(exit.cause);
+          return Option.isSome(error) && isOutage(error.value) ? CircuitBreaker.failure() : CircuitBreaker.ignored;
+        },
+      }),
+    );
+  }).pipe(Effect.provide(CircuitBreaker.layerStoreMemory()));
+  ```
+
+  An open circuit fails the call with a `CircuitBreakerError`, so the call's error type gains it. A `FetcherError` without `status` is a transport failure, a timeout or a deadline, but also a pre-flight rejection (an invalid option or URL, a refused host, an unserialisable body), so a misconfigured call counts as an outage too.
+- **Rate limiters.** `withRateLimiter` retries `429` itself, without limit unless `times` is set. Set `times: 0` and leave `429` to the fetcher's `Retry-After` rules. A limiter's wait counts against the per-attempt `timeout`.
+- **Request rewrites.** A client-level `mapRequest` that rewrites the URL is checked against `allowedHosts` / `blockedHosts` only when host lists are set.
+- **Cross-origin headers.** On a cross-origin redirect, `fetch` drops `Authorization` (Node's also `Proxy-Authorization` and `Cookie`) and Effect's redirect follower drops `Authorization`, `Proxy-Authorization`, `Cookie` and `baggage`. Any other header, whether from `headers` or from a client-level `mapRequest` (an `x-api-key`, say), goes to every hop. Per-origin credentials belong in `originHeaders`.
 
 ### Convenience Methods
 
@@ -144,6 +193,8 @@ All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.H
 | `del` | `(url, options?, params?) => Effect` |
 | `options` | `(url, options?, params?) => Effect` |
 | `head` | `(url, options?, params?) => Effect` |
+
+A response with an empty body resolves to `null`: every `head()` call, a `204`, and any other `2xx` without a body (with a `schema`, `null` is what gets validated). `head()` does not return the response headers, so it serves as an existence or reachability check (a non-2xx status fails with `status` set), not to read `Content-Length` or `ETag`.
 
 All methods support schema overloads for compile-time type safety:
 
@@ -191,8 +242,8 @@ Thrown on network errors, timeouts, deadlines, and non-2xx responses.
 | `url` | `string` | The **redacted** request URL: userinfo, sensitive query values and sensitive fragment values are replaced with `REDACTED`. The real URL is only ever sent on the wire |
 | `status` | `number?` | HTTP status code (on a deadline error: the last failed attempt's status) |
 | `responseData` | `unknown?` | Response body if available: parsed JSON, or `{ originalError, responseText }` for an unparseable 2xx body (`responseText` capped at `maxErrorBodyChars`). **May contain sensitive upstream data and is not redacted** |
-| `cause` | `unknown?` | On a deadline error, the last attempt's failure |
-| `attempt` | `number?` | Retry attempt number |
+| `cause` | `unknown?` | On a deadline error, the last attempt's failure; on a request-body serialisation failure, the serialisation error |
+| `attempt` | `number?` | Attempt number, from `1`. Pre-flight and body-encoding failures report `1` |
 | `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
 | `retryAfterMs` | `number?` | Parsed `Retry-After` delay in ms on `429`/`503` responses |
 
@@ -213,11 +264,12 @@ Thrown when response data fails schema validation.
 ### Observability & Redaction (`@resq-systems/http/observability`)
 
 - Every `fetcher` call emits a client span following the [OpenTelemetry HTTP client conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-client). The span name is the HTTP method (e.g. `GET`). Attributes: `http.request.method`, `url.full` (redacted), `url.scheme`, `server.address`, `server.port` (absolute URLs), `http.response.status_code`, `http.request.resend_count` (only once a retry happened) and, on failure, `error.type` (the status code as a string, otherwise the error tag, e.g. `FetcherError`). Package-specific markers live under `resq.http.*`: `resq.http.timeout`, `resq.http.deadline_exceeded`, `resq.http.deadline_ms`, `resq.http.validation_failed`, `resq.http.retry_after_ms`.
-- The span never carries a response body: when a call fails, the span ends with a body-free failure (`HTTP <status>` or a fixed phrase) while the caller still receives the real `FetcherError`. Effect's own `HttpClient` also opens a child span for the exchange; the fetcher gives it the same URL and header redaction rules.
+- The span's exit never carries anything from the response. A successful call ends it with no value (the decoded body is handed to the caller only after the span has ended). A failed call ends it with a body-free failure (`HTTP <status>` or a fixed phrase), including when `onError` or `retryOn` throws, while the caller still receives the real error or exception. An interrupted call is recorded as an interruption.
+- Effect's own `HttpClient` also opens a child span for the exchange; the fetcher gives it the same URL and header redaction rules for its attributes. Effect ends that span with the raw `HttpClientResponse` (or a `StatusCodeError` holding it), whose request carries the unredacted wire URL and headers, so a tracer that records span exits sees them.
 - **Default URL redaction** (error `url`/`message`, `url.full`, `httpRedactionLayer`) is case-insensitive and pattern-based, not a fixed name list. It covers any parameter whose name contains `token`, `secret`, `passw`, `pwd`, `apikey`/`api_key`/`api-key`, `auth` (`auth`, `authorization`, `oauth_*`), `credential`, `session`, `jwt`, `bearer`, `signature` or `private`, any name ending in `key` (`apiKey`, `licenseKey`, `signing_key`), plus the exact names `sig`, `code`, `sid`, `otp`, `state` and `challenge`. Only names are matched: a secret nested inside another value (a callback URL in `?next=`), a path parameter (`;jsessionid=`) or a pair with no name is not redacted, so add a pattern of your own for those. It is deliberately broad (an unrelated `?author=` is redacted too) because it only affects what is logged, traced or reported, never the request. Harmless parameters such as `page`, `sort` and `q` stay visible. Add your own with `redactedQueryParams` (strings match exactly, case-insensitively; `RegExp`s are tested against the name).
 - **Fragments**: `key=value` pairs in the URL fragment are redacted with the same rules (so an OAuth implicit-flow `#access_token=...` never leaks), including hash-routed `#/path?token=...`; a plain anchor such as `#section` is left as is. The fragment is never sent on the wire, so the fetcher leaves it out of the request it hands to the `HttpClient`, which also keeps it out of that client's own span. `redactAllUrlParams` redacts every fragment value as well.
 - **Error messages and `responseData` can contain the upstream response body.** For non-2xx responses the `FetcherError.message` embeds the response text (`HTTP 500: <body>`), JSON parse failures embed up to 200 characters of it, and `responseData` holds the parsed or raw body. These are not redacted; treat them as sensitive and avoid forwarding them to untrusted sinks. Error `url`s and transport-error messages are redacted.
-- `httpRedactionLayer` / `createHttpRedactionLayer(options?)`: Effect `Layer` extending `Headers.CurrentRedactedNames` and `UrlParams.CurrentRedactedNames` with common secret patterns.
+- `httpRedactionLayer` / `createHttpRedactionLayer(options?)`: Effect `Layer` extending `Headers.CurrentRedactedNames` and `UrlParams.CurrentRedactedNames` with common secret patterns. The fetcher reads `UrlParams.CurrentRedactedNames` once per call and adds the defaults and `redactedQueryParams`; that one list redacts the URL everywhere the call reports it: pre-flight rejections, attempt errors, transport messages and both spans.
 - `redactUrl(url, extraPatterns?)` / `redactAllUrlParams(url)` / `redactingEveryUrlParam(effect)`: Helpers to scrub credentials and query parameters from logs, spans, and errors without altering wire requests.
 
 ### Security Utilities

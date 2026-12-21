@@ -34,11 +34,7 @@ import {
 } from "effect/http";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
 import { FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
-import {
-	DEFAULT_REDACTED_HEADER_NAMES,
-	DEFAULT_REDACTED_QUERY_PARAMS,
-	redactUrlWithPatterns,
-} from "./observability.js";
+import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import {
 	clientForMode,
@@ -48,7 +44,12 @@ import {
 	redirectRefusalOf,
 	releaseBody,
 } from "./redirect.js";
-import { makePrepare, redirectModeFor, unfollowedRedirect } from "./redirect-policy.js";
+import {
+	makePrepare,
+	redirectModeFor,
+	unfollowedRedirect,
+	withMultipartBoundary,
+} from "./redirect-policy.js";
 import { parseResponse, validateResponse } from "./response.js";
 import {
 	asFinal,
@@ -77,6 +78,8 @@ interface ReceivedHead {
  * Sends a pre-flighted request: encodes the body, runs the attempts with retry,
  * the deadline and the final `onError`, all inside the sanitised client span.
  *
+ * @param redactedQueryNames - Names redacted wherever the call reports its URL
+ *   (see `currentQueryRedactionNames`); the same list pre-flight used.
  * @internal
  */
 export const executeFetch = <T>(
@@ -84,6 +87,7 @@ export const executeFetch = <T>(
 	method: HttpMethod,
 	options: FetcherOptions<T>,
 	body: RequestBody | undefined,
+	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> => {
 	const {
 		retries = 0,
@@ -96,7 +100,6 @@ export const executeFetch = <T>(
 		maxErrorBodyChars = DEFAULT_MAX_ERROR_BODY_CHARS,
 		maxRedirects = DEFAULT_MAX_REDIRECTS,
 		retryOn,
-		redactedQueryParams,
 		headers = {},
 		schema,
 		bodyType = "json",
@@ -122,15 +125,9 @@ export const executeFetch = <T>(
 		: {};
 
 	return Effect.gen(function* () {
-		const fiberRedactedNames = yield* UrlParams.CurrentRedactedNames;
 		// Everything below that records or reports the URL (errors, our span, and the
-		// HttpClient's own client span) goes through these names. The wire URL is
-		// never altered.
-		const redactedQueryNames: ReadonlyArray<string | RegExp> = [
-			...fiberRedactedNames,
-			...DEFAULT_REDACTED_QUERY_PARAMS,
-			...(redactedQueryParams ?? []),
-		];
+		// HttpClient's own client span) goes through `redactedQueryNames`, the list
+		// pre-flight used. The wire URL is never altered.
 		const redactedHeaderNames: ReadonlyArray<string | RegExp> = [
 			...(yield* HttpHeaders.CurrentRedactedNames),
 			...DEFAULT_REDACTED_HEADER_NAMES,
@@ -156,65 +153,28 @@ export const executeFetch = <T>(
 			const client = yield* HttpClient.HttpClient;
 			let attempt = 0;
 
-			let req = buildRequest(method, wireUrl);
-
-			if (body != null && (method === "POST" || method === "PUT" || method === "PATCH")) {
-				if (body instanceof FormData) {
-					// Real FormData: safe to encode as multipart, regardless of bodyType.
-					req = HttpClientRequest.bodyFormData(body)(req);
-				} else {
-					// `body` is now narrowed to JsonValue. The remaining discriminant is
-					// `bodyType`; an exhaustive switch makes adding a future body type a
-					// compile error (via assertNever) rather than a silent JSON fallback.
-					switch (bodyType) {
-						case "form": {
-							// bodyType 'form' was requested but the body is not FormData — the old
-							// `as FormData` cast lied here. Fail fast rather than send a malformed body.
-							const traceId = yield* currentTraceId;
-							return yield* failPreflight(
-								new FetcherError(
-									"bodyType 'form' requires a FormData body",
-									safeUrl,
-									undefined,
-									undefined,
-									attempt,
-									{ traceId },
-								),
-								onError,
-							);
-						}
-						case "text": {
-							const textBody = typeof body === "object" ? JSON.stringify(body) : String(body);
-							req = HttpClientRequest.bodyText(textBody)(req);
-							break;
-						}
-						case "json":
-							req = yield* pipe(
-								HttpClientRequest.bodyJson(body)(req),
-								Effect.catch((error: unknown) =>
-									Effect.flatMap(currentTraceId, (traceId) =>
-										failPreflight(
-											new FetcherError(
-												`Failed to serialize request body: ${safeStringify(error)}`,
-												safeUrl,
-												undefined,
-												undefined,
-												attempt,
-												{ traceId },
-											),
-											onError,
-										),
-									),
-								),
-							);
-							break;
-						default:
-							return assertNever(bodyType);
-					}
-				}
+			const encoded =
+				body != null && (method === "POST" || method === "PUT" || method === "PATCH")
+					? encodeBody(buildRequest(method, wireUrl), body, bodyType)
+					: ({ _tag: "Encoded", request: buildRequest(method, wireUrl) } as const);
+			if (encoded._tag === "Refused") {
+				// Nothing was sent, but the call still made its one attempt: it reports
+				// attempt 1, like any other failure of a first attempt. The error is final
+				// (encoding the same body again fails the same way) and never echoes the body.
+				const traceId = yield* currentTraceId;
+				return yield* failPreflight(
+					new FetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
+						traceId,
+						...(encoded.cause === undefined ? {} : { cause: encoded.cause }),
+					}),
+					onError,
+				);
 			}
 
-			req = HttpClientRequest.setHeaders(headers)(req);
+			// The caller's headers are set after the body, so for FormData any
+			// `Content-Type` they set must be dropped again: only the runtime knows the
+			// multipart boundary, and it adds it only when no content type is set.
+			const req = withMultipartBoundary(HttpClientRequest.setHeaders(headers)(encoded.request));
 
 			const retryPolicy: RetryPolicy = {
 				retries,
@@ -439,14 +399,83 @@ export const executeFetch = <T>(
 
 //#region Helpers
 
-const safeStringify = (error: unknown): string => {
-	if (error instanceof Error) {
-		return error.message;
-	}
+/** A request with its body attached, or why the body could not be encoded. */
+type EncodedBody =
+	| { readonly _tag: "Encoded"; readonly request: HttpClientRequest.HttpClientRequest }
+	| { readonly _tag: "Refused"; readonly message: string; readonly cause?: unknown };
+
+/**
+ * `JSON.stringify(value)`, or the reason it has no JSON text: it throws for a
+ * cycle or a `BigInt`, and returns `undefined` for a value JSON cannot hold
+ * (which `HttpBody.json` would silently send as an empty body).
+ */
+const serializeJson = (
+	value: unknown,
+):
+	| { readonly ok: true; readonly text: string }
+	| { readonly ok: false; readonly cause: unknown } => {
 	try {
-		return JSON.stringify(error);
-	} catch {
-		return String(error);
+		const text: unknown = JSON.stringify(value);
+		return typeof text === "string"
+			? { ok: true, text }
+			: { ok: false, cause: new TypeError("The value has no JSON representation") };
+	} catch (cause) {
+		return { ok: false, cause };
+	}
+};
+
+/**
+ * Attaches `body` to `req` as `bodyType` says. A serialisation failure comes
+ * back as a fixed phrase with the original error as `cause`: the error's own
+ * message can quote the body (a cycle's path, a `toJSON` that throws), so it
+ * never reaches `message`.
+ */
+const encodeBody = (
+	req: HttpClientRequest.HttpClientRequest,
+	body: RequestBody,
+	bodyType: NonNullable<FetcherOptions["bodyType"]>,
+): EncodedBody => {
+	// Real FormData: safe to encode as multipart, regardless of bodyType.
+	if (body instanceof FormData) {
+		return { _tag: "Encoded", request: HttpClientRequest.bodyFormData(body)(req) };
+	}
+	// `body` is now narrowed to JsonValue. The remaining discriminant is `bodyType`;
+	// an exhaustive switch makes adding a future body type a compile error (via
+	// assertNever) rather than a silent JSON fallback.
+	switch (bodyType) {
+		case "form":
+			// bodyType 'form' was requested but the body is not FormData. Fail fast
+			// rather than send a malformed body.
+			return { _tag: "Refused", message: "bodyType 'form' requires a FormData body" };
+		case "text": {
+			if (typeof body !== "object") {
+				return { _tag: "Encoded", request: HttpClientRequest.bodyText(String(body))(req) };
+			}
+			const serialized = serializeJson(body);
+			return serialized.ok
+				? { _tag: "Encoded", request: HttpClientRequest.bodyText(serialized.text)(req) }
+				: {
+						_tag: "Refused",
+						message: "Failed to serialize request body as text",
+						cause: serialized.cause,
+					};
+		}
+		case "json": {
+			// The same bytes and content type as `HttpClientRequest.bodyJson`.
+			const serialized = serializeJson(body);
+			return serialized.ok
+				? {
+						_tag: "Encoded",
+						request: HttpClientRequest.bodyText(serialized.text, "application/json")(req),
+					}
+				: {
+						_tag: "Refused",
+						message: "Failed to serialize request body as JSON",
+						cause: serialized.cause,
+					};
+		}
+		default:
+			return assertNever(bodyType);
 	}
 };
 
