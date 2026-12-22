@@ -1,0 +1,134 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Runs the hooks that only observe a call (`onAttemptError`, `onRetry`) so that
+ * nothing they do changes its outcome: a throw, a rejected promise, a failed
+ * Effect and a defect are all caught and recorded on the current span by the
+ * hook's name alone, since the failure itself can quote a response body. An
+ * interruption is never caught: the deadline, the signal and the caller can
+ * always end a hook.
+ *
+ * @module
+ * @internal
+ */
+
+import { Cause, Clock, Effect, Option } from "effect";
+
+//#region Types
+
+/**
+ * The hooks run through {@link runObserver}.
+ *
+ * @internal
+ */
+export type ObserverName = "onAttemptError" | "onRetry";
+
+//#endregion
+
+//#region Constants
+
+/** Span attribute holding the name of the last hook that failed. */
+const HOOK_FAILED_ATTRIBUTE = "resq.http.hook_failed";
+
+/** Span event added for every hook failure. */
+const HOOK_FAILED_EVENT = "resq.http.hook_failed";
+
+/** Attribute of {@link HOOK_FAILED_EVENT} naming the hook. */
+const HOOK_NAME_ATTRIBUTE = "resq.http.hook";
+
+//#endregion
+
+//#region Internal
+
+/**
+ * Whether `value` is a promise or another thenable. Reading `then` can throw (a
+ * hostile getter or `Proxy`); the caller runs this inside the isolated region,
+ * so such a throw counts as a hook failure.
+ */
+const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
+	(typeof value === "object" || typeof value === "function") &&
+	value !== null &&
+	typeof (value as { readonly then?: unknown }).then === "function";
+
+/** `cause` without its failures and defects: only its interruptions remain. */
+const interruptionsOf = <E>(cause: Cause.Cause<E>): Cause.Cause<never> =>
+	Cause.fromReasons(cause.reasons.filter(Cause.isInterruptReason));
+
+/**
+ * Runs `effect`, turning any failure or defect into `onFailure` while letting an
+ * interruption through.
+ */
+const isolate = <E, R>(
+	effect: Effect.Effect<unknown, E, R>,
+	onFailure: Effect.Effect<void, never, R>,
+): Effect.Effect<void, never, R> =>
+	effect.pipe(
+		Effect.asVoid,
+		Effect.catchCause((cause) =>
+			Cause.hasInterrupts(cause) ? Effect.failCause(interruptionsOf(cause)) : onFailure,
+		),
+	);
+
+/**
+ * Marks the current span: the attribute names the last hook that failed, and
+ * one event per failure keeps the count and the order. A tracer that throws is
+ * ignored too, so recording can never change the call either.
+ */
+const recordFailure = (name: ObserverName): Effect.Effect<void> =>
+	isolate(
+		Effect.gen(function* () {
+			yield* Effect.annotateCurrentSpan({ [HOOK_FAILED_ATTRIBUTE]: name });
+			const span = yield* Effect.option(Effect.currentSpan);
+			if (Option.isNone(span)) return;
+			const now = yield* Clock.currentTimeNanos;
+			span.value.event(HOOK_FAILED_EVENT, now, { [HOOK_NAME_ATTRIBUTE]: name });
+		}),
+		Effect.void,
+	);
+
+//#endregion
+
+//#region Public API
+
+/**
+ * Runs an observing hook and waits for what it returns: an Effect is run and a
+ * promise awaited, both within the call, so their time counts against the
+ * deadline; anything else is ignored. Whatever the hook throws, rejects with,
+ * fails with or dies with is recorded under `name` and dropped. An interruption
+ * propagates.
+ *
+ * The hook's declared type allows only Effects that need no services. One that
+ * needs a service anyway (from untyped code) dies for the missing service, and
+ * that defect is dropped like any other.
+ *
+ * @param name - The hook's option name, the only thing recorded on a failure.
+ * @param invoke - Calls the hook with its arguments.
+ * @internal
+ */
+export const runObserver = (name: ObserverName, invoke: () => unknown): Effect.Effect<void> =>
+	isolate(
+		Effect.suspend((): Effect.Effect<unknown, unknown> => {
+			const result = invoke();
+			if (Effect.isEffect(result)) return result as Effect.Effect<unknown, unknown>;
+			if (isPromiseLike(result)) return Effect.tryPromise(() => result);
+			return Effect.void;
+		}),
+		recordFailure(name),
+	);
+
+//#endregion

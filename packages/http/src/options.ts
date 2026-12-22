@@ -140,3 +140,20 @@ export const findInvalidSignal = (signal: unknown): string | undefined =>
 	signal === undefined || isAbortSignalLike(signal)
 		? undefined
 		: `Invalid option "signal": expected an AbortSignal, got ${signal === null ? "null" : typeof signal}`;
+
+/**
+ * Checks a hook option. A hook that is not a function would only fail when the
+ * call first reached it, long after the call started, so it fails pre-flight.
+ *
+ * @param name - The option's name, for the message.
+ * @param hook - The option as passed; `undefined` means "no hook".
+ * @returns A message naming the option and what it got, or `undefined` when the
+ *   value is absent or a function.
+ */
+export const findInvalidHook = (
+	name: "onAttemptError" | "onRetry",
+	hook: unknown,
+): string | undefined =>
+	hook === undefined || typeof hook === "function"
+		? undefined
+		: `Invalid option "${name}": expected a function, got ${hook === null ? "null" : typeof hook}`;

@@ -55,6 +55,8 @@ export { FetcherError, FetcherValidationError } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
+	AttemptErrorContext,
+	FetcherHookResult,
 	FetcherOptions,
 	Headers,
 	HttpMethod,
@@ -62,6 +64,7 @@ export type {
 	QueryParams,
 	RequestBody,
 	RetryContext,
+	RetryEvent,
 } from "./types.js";
 export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";
 export type { HttpRedactionOptions } from "./observability.js";

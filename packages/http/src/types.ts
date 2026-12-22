@@ -23,7 +23,7 @@
  * @module @resq-systems/http/types
  */
 
-import { Schema } from "effect";
+import { type Effect, Schema } from "effect";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 // Type-only, for the {@link} targets in the docs below; erased at runtime.
 import type { fetcher } from "./fetcher.js";
@@ -64,6 +64,63 @@ export interface RetryContext {
 	/** Whether the request runs in a browser (a `window` global exists). */
 	readonly isBrowser: boolean;
 }
+
+/**
+ * What {@link FetcherOptions.onAttemptError} receives with the attempt's failure.
+ */
+export interface AttemptErrorContext {
+	/** The attempt that failed, counting from `1`. */
+	readonly attempt: number;
+	/**
+	 * How many retries {@link FetcherOptions.retries} still allows: `retries`
+	 * minus the retries already made, so `0` on the last attempt it allows and
+	 * `Infinity` when `retries` is. A failure that is not retried leaves it as it
+	 * was.
+	 */
+	readonly retriesLeft: number;
+	/**
+	 * The retry decision, made before the hook runs: `false` when the failure is
+	 * not retried (by the built-in rule or {@link FetcherOptions.retryOn}, or
+	 * because it is final), no retries are left, a `Retry-After` exceeds
+	 * {@link FetcherOptions.maxRetryAfter}, or the wait would end past the
+	 * {@link FetcherOptions.deadline}. `false` is final. `true` means the fetcher
+	 * waits and retries, unless the deadline passes or the signal fires first
+	 * (the hooks' own time counts toward the deadline).
+	 */
+	readonly willRetry: boolean;
+}
+
+/**
+ * What {@link FetcherOptions.onRetry} receives before the fetcher waits to retry.
+ */
+export interface RetryEvent {
+	/** The attempt that failed, counting from `1`. */
+	readonly attempt: number;
+	/** The attempt that follows the wait: `attempt + 1`. */
+	readonly nextAttempt: number;
+	/**
+	 * The wait before the next attempt, in milliseconds: the shaped backoff, or a
+	 * longer `Retry-After` (see {@link FetcherOptions.retryJitter}).
+	 */
+	readonly delayMs: number;
+	/** The failure that is retried. */
+	readonly error: FetcherError | FetcherValidationError;
+}
+
+/**
+ * What {@link FetcherOptions.onAttemptError} and {@link FetcherOptions.onRetry}
+ * may return: nothing, a promise, or an Effect that needs no services. The
+ * fetcher waits for a promise or an Effect before it goes on, unlike
+ * {@link FetcherOptions.onError}, which is never awaited. What either resolves
+ * to is ignored, and a rejection or failure is handled like a throw.
+ *
+ * Any other value is refused by the type, so an Effect that still needs a
+ * service cannot slip through. A one-expression hook whose expression has a
+ * value (`() => counter++`, `() => list.push(x)`) needs braces or `void`:
+ * `() => { counter++; }`.
+ */
+// biome-ignore lint/suspicious/noConfusingVoidType: a hook that returns nothing is typed `void`, which `undefined` would refuse.
+export type FetcherHookResult = void | PromiseLike<unknown> | Effect.Effect<unknown, unknown>;
 
 /**
  * Configuration for a single {@link fetcher} call (and the verb helpers built on
@@ -145,6 +202,45 @@ export interface FetcherOptions<T = unknown> {
 	 * package's span records only a fixed phrase for it.
 	 */
 	onError?: (error: unknown) => void;
+	/**
+	 * Called after every attempt that fails, with its failure and
+	 * {@link AttemptErrorContext} (the attempt, the retries left and whether the
+	 * fetcher will retry). It runs after the retry decision ({@link retryOn}
+	 * included), then {@link onRetry} runs if the fetcher retries, or
+	 * {@link onError} if the call fails. The call fails with the last attempt's
+	 * failure, except when the next wait would pass the {@link deadline}: it then
+	 * fails with a `deadline` error that keeps that failure as its `cause`.
+	 *
+	 * It fires only for an attempt that ends in a failure of its own. It does not
+	 * fire for a call that never sends (a pre-flight rejection or a body that
+	 * cannot be encoded), or for an attempt that the {@link deadline} or the
+	 * {@link signal} cuts off: {@link onError} still reports those calls.
+	 *
+	 * Like {@link onRetry}, it only observes: it cannot change the request or the
+	 * outcome. It may return nothing, a promise or an Effect that needs no
+	 * services ({@link FetcherHookResult}), and the call waits for it before it
+	 * goes on. Its time counts against {@link deadline} but not {@link timeout},
+	 * and the deadline and the signal still end it. If it throws, rejects or
+	 * fails, the call goes on as if it had returned: the package's span records
+	 * the hook's name under `resq.http.hook_failed` and in a span event, never
+	 * the failure itself. An interruption inside it still ends the call.
+	 *
+	 * The errors it receives have redacted URLs, but until 4.0 their messages and
+	 * `responseData` can still quote the response body, as {@link onError}'s do.
+	 */
+	onAttemptError?: (
+		error: FetcherError | FetcherValidationError,
+		context: AttemptErrorContext,
+	) => FetcherHookResult;
+	/**
+	 * Called before every wait between attempts, with {@link RetryEvent}: the
+	 * attempt that failed, the one that follows, the wait in milliseconds and the
+	 * failure. It runs after {@link onAttemptError}, and the wait starts once it
+	 * has finished, so a slow hook delays the next attempt. It never runs when the
+	 * fetcher does not retry. Its other rules, including what it may return and
+	 * how its failures are handled, are {@link onAttemptError}'s.
+	 */
+	onRetry?: (event: RetryEvent) => FetcherHookResult;
 	/**
 	 * Per-attempt timeout in **milliseconds** — applied to each retry attempt
 	 * independently, not to the call as a whole. The budget covers the whole

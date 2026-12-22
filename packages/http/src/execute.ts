@@ -82,6 +82,8 @@ export const executeFetch = <T>(
 		retryJitter = "none",
 		maxRetryDelay = Number.POSITIVE_INFINITY,
 		onError,
+		onAttemptError,
+		onRetry,
 		timeout = 10_000,
 		deadline: deadlineOption,
 		respectRetryAfter = true,
@@ -260,6 +262,7 @@ export const executeFetch = <T>(
 				deadline,
 				deadlineFailure,
 				abortWatch,
+				{ onAttemptError, onRetry },
 			).pipe(
 				Effect.catch((error: AttemptFailure): Effect.Effect<never, AttemptFailure> => {
 					if (onError) onError(error);
