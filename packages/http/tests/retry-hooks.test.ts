@@ -40,7 +40,7 @@ import {
 	Schema,
 	Tracer,
 } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import {
@@ -171,6 +171,29 @@ const run = async (
 	);
 	const exit = await Effect.runPromise(withRandom.pipe(Effect.provide(layers)));
 	return { exit, requests: client.requests() };
+};
+
+/**
+ * Runs a call on the test clock for `ms` milliseconds and returns its exit if it
+ * has ended by then, or `undefined` if it is still running. The call is then
+ * interrupted in the background, so a stuck call cannot hang the test.
+ */
+const settledWithin = async (
+	options: FetcherOptions<unknown>,
+	responses: ReadonlyArray<() => Response>,
+	ms: number,
+): Promise<Exit.Exit<unknown, Failure> | undefined> => {
+	const client = scripted(responses, []);
+	const call = Effect.gen(function* () {
+		const fiber = yield* Effect.forkChild(Effect.exit(fetcher(TARGET, "GET", options)));
+		yield* TestClock.adjust(Duration.millis(ms));
+		const settled = fiber.pollUnsafe();
+		yield* Effect.forkDetach(Fiber.interrupt(fiber));
+		return settled !== undefined && Exit.isSuccess(settled) ? settled.value : undefined;
+	});
+	return Effect.runPromise(
+		call.pipe(Effect.provide(Layer.mergeAll(client.layer, TestClock.layer()))),
+	);
 };
 
 /** Runs a call on the real clock, for hooks that leave the Effect scheduler. */
@@ -534,8 +557,9 @@ describe("a hook's Effect or promise", () => {
 					await new Promise((resolve) => setTimeout(resolve, 5));
 					log.push("attempt promise settled");
 				},
+				// A macrotask, so the zero-delay wait would win if this were not awaited.
 				onRetry: async () => {
-					await Promise.resolve();
+					await new Promise((resolve) => setTimeout(resolve, 5));
 					log.push("retry promise settled");
 				},
 			},
@@ -876,6 +900,104 @@ describe("interruption", () => {
 		expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
 	});
 
+	it("records a hook that fails while it is interrupted, then propagates the interruption", async () => {
+		const { ended, layer } = recordingTracer();
+
+		const { exit } = await run(
+			{
+				onAttemptError: () =>
+					Effect.interrupt.pipe(Effect.ensuring(Effect.die(new Error("SECRET-HOOK-MESSAGE")))),
+			},
+			[unavailable],
+			[],
+			{ tracer: layer },
+		);
+
+		expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+		const span = packageSpan(ended);
+		expect(hookMarks(span)).toEqual({ attribute: "onAttemptError", events: ["onAttemptError"] });
+		expect(exported(span)).not.toContain("SECRET-HOOK-MESSAGE");
+	});
+
+	it("lets the deadline end a hook whose Effect is uninterruptible", async () => {
+		const { exit, requests } = await run(
+			{
+				retries: 1,
+				retryDelay: 100,
+				deadline: 5_000,
+				onRetry: () => Effect.uninterruptible(Effect.never),
+			},
+			[unavailable, noContent],
+		);
+
+		expect(failureOf(exit)).toMatchObject({ kind: "deadline", attempt: 1 });
+		expect(requests).toBe(1);
+	});
+
+	it("lets the signal end a hook whose Effect is uninterruptible", async () => {
+		const controller = new AbortController();
+
+		const { exit, requests } = await run(
+			{
+				retries: 1,
+				retryDelay: 100,
+				signal: controller.signal,
+				onRetry: () =>
+					Effect.uninterruptible(
+						Effect.sync(() => controller.abort("stop")).pipe(Effect.andThen(Effect.never)),
+					),
+			},
+			[unavailable, noContent],
+		);
+
+		expect(failureOf(exit)).toMatchObject({ kind: "aborted", abortReason: "stop" });
+		expect(requests).toBe(1);
+	});
+
+	it("ends at the deadline, not when an uninterruptible hook finishes", async () => {
+		const exit = await settledWithin(
+			{
+				retries: 1,
+				retryDelay: 100,
+				deadline: 500,
+				onRetry: () => Effect.uninterruptible(Effect.sleep(Duration.minutes(1))),
+			},
+			[unavailable, noContent],
+			500,
+		);
+
+		expect(exit).toBeDefined();
+		if (exit !== undefined) expect(failureOf(exit)).toMatchObject({ kind: "deadline", attempt: 1 });
+	});
+
+	it("fails at once when the hooks leave too little time for the wait", async () => {
+		const retried = retryEvents();
+
+		// The wait (800 ms) fits the deadline when it is chosen, but not after a
+		// 500 ms hook, so the call fails at 500 ms rather than sleeping until 1000.
+		const exit = await settledWithin(
+			{
+				retries: 1,
+				retryDelay: 800,
+				deadline: 1_000,
+				onRetry: (event) =>
+					Effect.andThen(
+						Effect.sync(() => retried.hook(event)),
+						Effect.sleep(500),
+					),
+			},
+			[unavailable, noContent],
+			500,
+		);
+
+		expect(retried.calls).toHaveLength(1);
+		expect(exit).toBeDefined();
+		if (exit === undefined) return;
+		const failure = failureOf(exit);
+		expect(failure).toMatchObject({ kind: "deadline", attempt: 1 });
+		expect(failure.cause).toMatchObject({ status: 503 });
+	});
+
 	it("fires no onAttemptError for an attempt the deadline cuts off", async () => {
 		const seen = attemptErrors();
 		const seenErrors: unknown[] = [];
@@ -970,6 +1092,37 @@ describe("a call that never sends", () => {
 		expect(seen.calls).toEqual([]);
 		expect(retried.calls).toEqual([]);
 		expect(seenErrors).toHaveLength(1);
+	});
+});
+
+describe("an attempt the send step refuses", () => {
+	it("reaches onAttemptError: the attempt began, though nothing left", async () => {
+		const seen = attemptErrors();
+		const retried = retryEvents();
+		let transported = 0;
+		// A custom client that retargets the request to a host the call blocks.
+		const base = HttpClient.make((request) => {
+			transported += 1;
+			return Effect.succeed(HttpClientResponse.fromWeb(request, noContent()));
+		});
+		const client = Layer.succeed(
+			HttpClient.HttpClient,
+			HttpClient.mapRequest(base, HttpClientRequest.setUrl("https://evil.test/x")),
+		);
+
+		const { exit } = await run(
+			{ retries: 2, blockedHosts: ["evil.test"], onAttemptError: seen.hook, onRetry: retried.hook },
+			[],
+			[],
+			{ client },
+		);
+
+		const failure = failureOf(exit);
+		expect(failure).toMatchObject({ kind: "rejected" });
+		expect(transported).toBe(0);
+		expect(seen.contexts()).toEqual([{ attempt: 1, retriesLeft: 2, willRetry: false }]);
+		expect(seen.calls[0]?.[0]).toBe(failure);
+		expect(retried.calls).toEqual([]);
 	});
 });
 

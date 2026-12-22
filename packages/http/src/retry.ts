@@ -311,8 +311,9 @@ export const decideRetry = (
  * `onAttemptError`, then `onRetry` and the wait when the fetcher retries. The
  * hooks run through {@link runObserver}, so they cannot change the outcome;
  * their time counts against the deadline, which (like the signal) still ends
- * them. An attempt cut off by the deadline or the signal did not fail on its
- * own, so it reaches no hook.
+ * them, and a wait that no longer fits once they finish fails at once with the
+ * deadline error. An attempt cut off by the deadline or the signal did not fail
+ * on its own, so it reaches no hook.
  *
  * State (the attempt in progress and the last failure) is created per run, so
  * the returned effect can be run more than once.
@@ -394,10 +395,20 @@ export const runWithRetries = <T>(
 													error,
 												}),
 											);
+								// The hooks' time counts toward the deadline: once they are done,
+								// a wait that no longer fits fails now, as the decision would have,
+								// instead of sleeping until the deadline cuts it off. The chosen
+								// delay is kept; `retryOn` and the jitter do not run again.
+								const waitThenRetry = Effect.flatMap(Clock.currentTimeMillis, (afterHooks) =>
+									deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
+										? exceeded
+										: Effect.sleep(Duration.millis(delayMs)).pipe(
+												Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
+											),
+								);
 								return reportFailure(true).pipe(
 									Effect.andThen(announceRetry),
-									Effect.andThen(Effect.sleep(Duration.millis(delayMs))),
-									Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
+									Effect.andThen(waitThenRetry),
 								);
 							}
 							default:

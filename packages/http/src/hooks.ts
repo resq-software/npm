@@ -27,7 +27,7 @@
  * @internal
  */
 
-import { Cause, Clock, Effect, Option } from "effect";
+import { Cause, Clock, Effect, Fiber, Option } from "effect";
 
 //#region Types
 
@@ -71,7 +71,10 @@ const interruptionsOf = <E>(cause: Cause.Cause<E>): Cause.Cause<never> =>
 
 /**
  * Runs `effect`, turning any failure or defect into `onFailure` while letting an
- * interruption through.
+ * interruption through. A cause that holds both (a finalizer that fails while
+ * the effect is interrupted) runs `onFailure` first, uninterruptibly so the
+ * interruption cannot cut it short, then lets the interruption through. A pure
+ * interruption is ordinary cancellation, not a failure, and runs nothing.
  */
 const isolate = <E, R>(
 	effect: Effect.Effect<unknown, E, R>,
@@ -79,9 +82,13 @@ const isolate = <E, R>(
 ): Effect.Effect<void, never, R> =>
 	effect.pipe(
 		Effect.asVoid,
-		Effect.catchCause((cause) =>
-			Cause.hasInterrupts(cause) ? Effect.failCause(interruptionsOf(cause)) : onFailure,
-		),
+		Effect.catchCause((cause) => {
+			if (!Cause.hasInterrupts(cause)) return onFailure;
+			const interruption = Effect.failCause(interruptionsOf(cause));
+			return cause.reasons.every(Cause.isInterruptReason)
+				? interruption
+				: Effect.andThen(Effect.uninterruptible(onFailure), interruption);
+		}),
 	);
 
 /**
@@ -116,12 +123,20 @@ const recordFailure = (name: ObserverName): Effect.Effect<void> =>
  * needs a service anyway (from untyped code) dies for the missing service, and
  * that defect is dropped like any other.
  *
+ * The hook runs on a detached fiber that inherits the call's context (span,
+ * tracer, clock, random) and that the call joins. The join can be interrupted,
+ * so when the deadline or the signal ends the call, the call interrupts the
+ * hook's fiber without waiting for it to stop: a hook that returns an
+ * uninterruptible Effect cannot hold the call open, and runs on in the
+ * background until it ends. The hook's synchronous part runs before the fork
+ * returns, so its order relative to the call is unchanged.
+ *
  * @param name - The hook's option name, the only thing recorded on a failure.
  * @param invoke - Calls the hook with its arguments.
  * @internal
  */
-export const runObserver = (name: ObserverName, invoke: () => unknown): Effect.Effect<void> =>
-	isolate(
+export const runObserver = (name: ObserverName, invoke: () => unknown): Effect.Effect<void> => {
+	const observed = isolate(
 		Effect.suspend((): Effect.Effect<unknown, unknown> => {
 			const result = invoke();
 			if (Effect.isEffect(result)) return result as Effect.Effect<unknown, unknown>;
@@ -130,5 +145,15 @@ export const runObserver = (name: ObserverName, invoke: () => unknown): Effect.E
 		}),
 		recordFailure(name),
 	);
+	return Effect.uninterruptibleMask((restore) =>
+		Effect.flatMap(Effect.forkDetach(observed, { startImmediately: true }), (fiber) =>
+			restore(Fiber.join(fiber)).pipe(
+				Effect.onInterrupt(() =>
+					Effect.asVoid(Effect.forkDetach(Fiber.interrupt(fiber), { startImmediately: true })),
+				),
+			),
+		),
+	);
+};
 
 //#endregion

@@ -212,15 +212,21 @@ export interface FetcherOptions<T = unknown> {
 	 * fails with a `deadline` error that keeps that failure as its `cause`.
 	 *
 	 * It fires only for an attempt that ends in a failure of its own. It does not
-	 * fire for a call that never sends (a pre-flight rejection or a body that
-	 * cannot be encoded), or for an attempt that the {@link deadline} or the
-	 * {@link signal} cuts off: {@link onError} still reports those calls.
+	 * fire for a call rejected before its first attempt (a pre-flight rejection or
+	 * a body that cannot be encoded), or for an attempt that the {@link deadline}
+	 * or the {@link signal} cuts off: {@link onError} still reports those calls.
+	 * An attempt that the host lists refuse at the send step (a custom client that
+	 * retargets the request to a blocked host, or a refused redirect) has begun,
+	 * so it does fire, with a `rejected` error, though nothing was sent.
 	 *
 	 * Like {@link onRetry}, it only observes: it cannot change the request or the
 	 * outcome. It may return nothing, a promise or an Effect that needs no
 	 * services ({@link FetcherHookResult}), and the call waits for it before it
-	 * goes on. Its time counts against {@link deadline} but not {@link timeout},
-	 * and the deadline and the signal still end it. If it throws, rejects or
+	 * goes on. Its time counts against {@link deadline} but not {@link timeout}:
+	 * once the hooks finish, a wait that no longer fits fails at once with the
+	 * `deadline` error. The deadline and the signal still end it, without waiting
+	 * for it to stop: it is interrupted in the background, where an Effect marked
+	 * uninterruptible runs on until it finishes. If it throws, rejects or
 	 * fails, the call goes on as if it had returned: the package's span records
 	 * the hook's name under `resq.http.hook_failed` and in a span event, never
 	 * the failure itself. An interruption inside it still ends the call.
