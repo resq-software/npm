@@ -21,9 +21,9 @@ Applies to: `@resq-systems/http`
 
 The 3.2.x fixes shipped in 3.2.1 (#425). 3.3 is under way on master and not yet
 released: cancellation (#435), `bodyExcerpt` and `toSafeJSON` (#436), bounded
-body reading (#438), backoff shaping (#440), the retry hooks (#441) and
-`idempotencyKey` with `DEFAULT_RETRY_STATUSES` (#442). Nothing from 3.4 on is
-implemented yet.
+body reading (#438), backoff shaping (#440), the retry hooks (#441),
+`idempotencyKey` with `DEFAULT_RETRY_STATUSES` (#442) and structured validation
+issues (#443). Nothing from 3.4 on is implemented yet.
 The plan covers the road from 3.2 to 4.0: fixes that can ship now, additions for
 3.x minors, and the breaking changes that need a major release. Statements about
 today's behaviour were checked against the code at `5cbd8fb`, most of them with
@@ -196,6 +196,40 @@ option or a `future` flag.
   issue before the package's limits apply (50,000 for a 50,000-element array), so
   the cost grows with the number of issues, and `problems`, which would otherwise
   grow to megabytes, is capped at 8 KiB.
+
+  **Shipped in 3.3 (#443)**, with these refinements of the rules above:
+  - `[key]` also replaces any key a custom check builds from a value, and every
+    number in a check's own report (below a `Filter` node): a check can build one
+    from the value, and nothing tells it apart from a position. A number is kept
+    only as an index the decoder reported where the schema has a place for it: a
+    declared tuple element, or any index under a rest (every array schema has one).
+  - A path holds at most 64 segments, checked before any key is resolved. A longer
+    one is a cut like the depth limit. Nodes cut at the depth limit count against
+    the 8,192-node budget. The `truncated` issue sits at the path where the walk was
+    first cut.
+  - `expected` comes only from the schema: an identifier, a type name, a union's or
+    enum's members (the first 16, then `...`) or a check's `expected` annotation.
+    It is capped at 200 characters including the `...`, with control characters
+    replaced.
+  - A node kind the package does not know (a newer Effect) is reported as
+    `invalid_value` without reading inside it.
+  - With `"first"`, a union none of whose members accepts the value still reports
+    one issue per member.
+  - `issues` is empty when the schema throws instead of reporting (a throwing
+    filter or transformation); `problems` then holds what it threw.
+  - The 8 KiB cap on `problems` is 8,192 characters including the `...`.
+  - `validation` is checked and read once in pre-flight, before anything is sent.
+    Any other value fails with `invalid-option`, including a getter that throws
+    (on `validation` or on `errors`) and a revoked `Proxy`.
+  - The exported `FetcherValidationErrorSafeJSON` type gains both fields as
+    optional, so 3.x code that builds one keeps compiling; `toSafeJSON()` always
+    sets them. Issues passed to the error's constructor are held to the same
+    bounds: only their documented fields, a known code with its fixed summary,
+    `expected` capped at 200 characters, at most 64 path segments (an index must be
+    a non-negative safe integer) and 64 issues. Anything cut or dropped sets
+    `issuesTruncated`.
+  - The `toJSON()` that drops `responseData` and `problems`, and deprecating
+    `problems`, stay in 4.0 (§1): both change what existing code sees.
 - **`idempotencyKey`** and **`DEFAULT_RETRY_STATUSES`** (§3, §4).
 - **Cancellation.** `signal` is accepted today but documented as not wired:
   aborting it cancels nothing, whether headers are pending, the body is stalled or a
@@ -881,11 +915,12 @@ onto the base (`<base>/file:///etc/passwd`).
   `responseType`.
 - **Composition**: `withCircuitBreaker` and `withRateLimiter` on a loopback client,
   provided through the 3.3 helper, with their errors recognised.
-- **Validation issues** on a 50,000-element failing array with
-  `errors: "first"`: 64 issues at most, `issuesTruncated`, bounded time, and no
-  input value or undeclared key in the output; with `"all"`, `problems` stays under
-  its cap. A nesting test sets the depth limit, which has not been prototyped at
-  32.
+- **Validation issues** on a 50,000-element failing array: one issue with
+  `errors: "first"`; with `"all"`, 64 issues, `issuesTruncated`, `problems` at its
+  cap, and no input value or undeclared key in the output. Hand-built issue trees
+  pin each limit exactly (depth 32 kept and 33 cut, the 8,192nd node visited and
+  the next not, 64 path segments, 64 issues). Shipped with these tests in 3.3
+  (#443).
 - **Hooks**: the firing order; a throwing or failing hook never changes the outcome
   and never reaches a span exit.
 - **Resilience**: the retry budget and the origin limit under concurrent load
@@ -998,7 +1033,8 @@ The plan proposes these; each is a single constant.
 - `maxResponseBytes` 10 MiB, `maxErrorBodyBytes` 64 KiB.
 - `maxRetryDelay` 30 seconds, with full jitter.
 - The allow-list of headers kept on status errors (3.4).
-- Validation-issue limits: 64 issues, depth 32 (to prototype), 8,192 nodes, and
-  the 8 KiB cap on `problems` with `errors: "all"` (3.3).
+- Validation-issue limits: 64 issues, depth 32, 8,192 nodes, 64 path segments,
+  and the 8,192-character cap on `problems` with `errors: "all"`, as shipped in
+  3.3 (#443).
 - Retry budget defaults: `ratio` 0.1, `initial` 10, `max` 100 (3.4).
 - `originLimit` `maxQueue` default 1,000 (3.4).
