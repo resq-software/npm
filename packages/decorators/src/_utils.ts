@@ -264,6 +264,9 @@ export class Queue<T> {
 
 //#region Task Scheduler
 
+/** The longest delay `setTimeout` honours (2^31 - 1 ms, about 24.8 days). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 /**
  * Reject a TTL that cannot be scheduled. A non-finite delay produces a task whose
  * due time never satisfies the drain condition, so the timer would re-arm forever
@@ -392,7 +395,9 @@ export class TaskExec {
 	private handleNext(): void {
 		if (!this.tasks.length) return;
 		const { execTime } = this.tasks[0]!;
-		this.execNext(Math.max(execTime - Date.now(), 0));
+		// A longer delay would fire after 1 ms instead (and warn), so a far-off task waits
+		// in chunks: the timer fires with nothing due and re-arms for the rest.
+		this.execNext(Math.min(Math.max(execTime - Date.now(), 0), MAX_TIMER_DELAY_MS));
 	}
 
 	private execNext(ttl: number): void {

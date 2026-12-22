@@ -29,8 +29,9 @@
  * predicts — which catches the code drifting from the model, not just a broken rule —
  * and that the real cache obeys the model's rules: no hit serves an entry the TTL has
  * expired, no delete removes a fresh non-null entry the code knew it wrote, and no
- * entry is left without an eviction. The plain-text model is `quint/memoize-async.md`;
- * exhaustive checking is `bun run quint:verify`.
+ * entry is left without an eviction. Runs for the model's witnesses, states random runs
+ * reach too rarely, are generated and replayed too. The plain-text model is
+ * `quint/memoize-async.md`; exhaustive checking is `bun run quint:verify`.
  *
  * @module @resq-systems/decorators/memoize-async/memoize-async.quint.test
  */
@@ -63,7 +64,7 @@ const MODEL_POLICY: EvictionPolicy = {
 	// The model has no per-attempt deadline: a delete stays in flight until the model
 	// settles it, so the replay turns the deadline off.
 	deleteTimeoutMs: Number.POSITIVE_INFINITY,
-	lateWriteSweepMs: 2,
+	lateWriteSweepMs: 5,
 	orderWaitMs: 2,
 	maxAbandonedKeys: 1024,
 };
@@ -73,8 +74,60 @@ const MAX_STEPS = 40;
 const GENERATED_RUNS = 1000;
 /** The first this-many generated runs are replayed whatever they reach. */
 const SAMPLED_RUNS = 100;
+/**
+ * Seeds of the witness runs (see "Witnesses" in the plain-text model). Quint's seeds 1, 5
+ * and 7 reach the witness by the same run here; seed 3 reaches it by another.
+ */
+const WITNESS_SEEDS = ["1", "3"] as const;
+/** Runs Quint samples per witness seed before giving up; it needs a few hundred. */
+const WITNESS_SAMPLES = 100_000;
 const GENERATION_TIMEOUT_MS = 120_000;
 const KEY = "key";
+
+/**
+ * Ask Quint for a run that reaches the refused-read witness. It checks the witness's
+ * negation, and on breaking it exits with status 1, reports a violation and writes the
+ * run that broke it. Any other outcome, including no run reaching it, is an error.
+ */
+function generateWitness(dir: string, seed: string): void {
+	try {
+		execFileSync(
+			QUINT,
+			[
+				"run",
+				MODEL,
+				"--main",
+				"fixed",
+				"--backend",
+				"typescript",
+				"--invariant",
+				"noRefusedReadInFlight",
+				"--mbt",
+				"--seed",
+				seed,
+				"--max-samples",
+				String(WITNESS_SAMPLES),
+				"--max-steps",
+				String(MAX_STEPS),
+				"--out-itf",
+				join(dir, `witness_${seed}_{seq}.itf.json`),
+			],
+			{ stdio: "pipe", timeout: GENERATION_TIMEOUT_MS },
+		);
+	} catch (error) {
+		if (
+			error instanceof Error &&
+			"status" in error &&
+			error.status === 1 &&
+			"stdout" in error &&
+			String(error.stdout).includes("[violation]")
+		) {
+			return;
+		}
+		throw error;
+	}
+	throw new Error(`no run reached the refused-read witness at seed ${seed}`);
+}
 
 const traceDir = mkdtempSync(join(tmpdir(), "memoize-async-quint-"));
 try {
@@ -103,6 +156,7 @@ try {
 		],
 		{ stdio: "pipe", timeout: GENERATION_TIMEOUT_MS },
 	);
+	for (const seed of WITNESS_SEEDS) generateWitness(traceDir, seed);
 } catch (error) {
 	// afterAll is never registered when module evaluation throws; clean up here.
 	rmSync(traceDir, { recursive: true, force: true });
@@ -129,6 +183,7 @@ interface Stored {
 
 interface KeyRecord {
 	readonly token: number;
+	readonly issuedAt: number;
 	readonly expiresAt: number;
 	readonly owesSweep: boolean;
 	readonly stage: Stage;
@@ -150,6 +205,8 @@ interface Delete {
 interface Landing {
 	readonly token: number;
 	readonly entry: Entry;
+	/** When the write's set was issued. */
+	readonly at: number;
 	readonly until: number;
 }
 
@@ -172,6 +229,7 @@ interface ModelState {
 	readonly timers: readonly Timer[];
 	readonly deletes: readonly Delete[];
 	readonly landings: readonly Landing[];
+	readonly refused: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -225,6 +283,7 @@ const decodeDelete = (value: unknown): Delete => ({
 const decodeLanding = (value: unknown): Landing => ({
 	token: decodeInt(field(value, "token")),
 	entry: decodeEntry(field(value, "entry")),
+	at: decodeInt(field(value, "at")),
 	until: decodeInt(field(value, "until")),
 });
 
@@ -272,10 +331,12 @@ function decodeState(raw: unknown): ModelState {
 		setApplied: decodeBool(variable(raw, "setApplied")),
 		rec: {
 			token: decodeInt(field(rec, "token")),
+			issuedAt: decodeInt(field(rec, "issuedAt")),
 			expiresAt: decodeInt(field(rec, "expiresAt")),
 			owesSweep: decodeBool(field(rec, "owesSweep")),
 			stage: decodeTag(field(rec, "stage"), STAGES),
 		},
+		refused: decodeBool(variable(raw, "refused")),
 		timers: decodeSet(variable(raw, "timers"), decodeTimer),
 		deletes: decodeSet(variable(raw, "deletes"), decodeDelete),
 		landings: decodeSet(variable(raw, "landings"), decodeLanding),
@@ -290,12 +351,25 @@ function loadRun(file: string): ModelState[] {
 	return parsed.states.map(decodeState);
 }
 
-const runFiles: readonly string[] = readdirSync(traceDir)
+const traceFiles: readonly string[] = readdirSync(traceDir)
 	.filter((file: string) => file.endsWith(".itf.json"))
 	.sort((a: string, b: string) => a.localeCompare(b, "en", { numeric: true }));
+const runFiles = traceFiles.filter((file) => file.startsWith("run_"));
+const witnessFiles = traceFiles.filter((file) => file.startsWith("witness_"));
 const runs: ReadonlyMap<string, readonly ModelState[]> = new Map(
-	runFiles.map((file) => [file, loadRun(file)] as const),
+	traceFiles.map((file) => [file, loadRun(file)] as const),
 );
+
+/** The refused-read witness: a read in flight that the model will refuse. */
+function refusedReadInFlight(state: ModelState): boolean {
+	return (
+		state.refused &&
+		state.rec.token !== 0 &&
+		state.rec.expiresAt < 0 &&
+		state.store.entry === "RealValue" &&
+		state.phase === "Getting"
+	);
+}
 
 //#endregion
 
@@ -306,8 +380,9 @@ type StepTest = (before: ModelState, after: ModelState) => boolean;
 
 /**
  * An interleaving a fix is about. At seed 1, at least twice `min` of the replayed runs
- * reach each (and at seeds 2 to 5 too); below `min`, the replay has stopped exercising
- * that fix and its guard test says so. Every run that reaches a `rare` one is replayed.
+ * reach each (and at seeds 3 and 5 too; Quint's seeds 2 and 4 repeat 1 and 3); below
+ * `min`, the replay has stopped exercising that fix and its guard test says so. Every
+ * run that reaches a `rare` one is replayed.
  */
 interface Interleaving {
 	readonly name: string;
@@ -334,7 +409,7 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "a read refuses a non-null entry past its serving deadline",
-		min: 35,
+		min: 51,
 		rare: true,
 		step: (before, after) =>
 			after.action === "getResolves" &&
@@ -343,7 +418,7 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "a failed delete of the latest write is retried",
-		min: 90,
+		min: 114,
 		rare: false,
 		step: (before, after) =>
 			after.action === "deleteRejects" &&
@@ -352,13 +427,13 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "an eviction is given up",
-		min: 26,
+		min: 46,
 		rare: false,
 		step: (before, after) => before.rec.stage !== "Abandoned" && after.rec.stage === "Abandoned",
 	},
 	{
 		name: "a second sweep starts",
-		min: 30,
+		min: 10,
 		rare: true,
 		step: (before, after) =>
 			after.action === "tick" &&
@@ -367,28 +442,52 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "a rejected write lands after its key's first eviction",
-		min: 3,
+		min: 1,
 		rare: true,
 		step: (_before, after) => after.action === "land" && after.rec.stage === "Sweeping",
 	},
 	{
 		name: "a write waits for an in-flight delete",
-		min: 70,
+		min: 93,
 		rare: true,
 		step: (before, after) => before.phase !== "Waiting" && after.phase === "Waiting",
 	},
 	{
 		name: "a write stops waiting for a delete that is taking too long",
-		min: 10,
+		min: 9,
 		rare: true,
 		step: (before, after) =>
 			after.action === "tick" && before.phase === "Waiting" && after.phase === "Setting",
 	},
 	{
 		name: "an overdue delete applies",
-		min: 3,
+		min: 1,
 		rare: true,
 		step: (_before, after) => after.action === "deleteApplies" && after.picks.d?.overdue === true,
+	},
+	{
+		// The hold: the write's set resolves while an earlier rejected write may still
+		// land on top of it, and that write's value expires before this one's would.
+		name: "a write succeeds while an earlier rejected write may still land",
+		min: 33,
+		rare: false,
+		step: (before, after) =>
+			after.action === "setResolves" && after.rec.expiresAt < before.rec.issuedAt + TTL_MS,
+	},
+	{
+		name: "a key is refused once a record that owed a sweep is freed",
+		min: 4,
+		rare: true,
+		step: (before, after) => !before.refused && after.refused,
+	},
+	{
+		// A write of a refused key with no write on record claims a deadline already
+		// past. That a read of what its rejected set leaves behind is then refused is
+		// checked by the witness runs, which random runs reach too rarely.
+		name: "a write claims a refused key that has no write on record",
+		min: 2,
+		rare: true,
+		step: (before, after) => before.rec.token === 0 && before.refused && after.rec.token !== 0,
 	},
 ];
 
@@ -436,10 +535,21 @@ function deferred<T>(): Deferred<T> {
 
 interface PendingSet {
 	readonly value: string | null;
+	/** `Date.now()` when the code issued the set. */
+	readonly issuedAt: number;
 	readonly settle: Deferred<void>;
 }
 
-/** When the entry in the real store arrived, and whether the code knows its write's outcome. */
+/** A rejected write that may still land: its value and when its set was issued. */
+interface QueuedLanding {
+	readonly value: string | null;
+	readonly issuedAt: number;
+}
+
+/**
+ * The entry in the real store: when the set that wrote it was issued (its age is
+ * measured from then, as the model's is), and whether the code knows its outcome.
+ */
 interface Arrival {
 	readonly at: number;
 	readonly unknown: boolean;
@@ -475,7 +585,7 @@ function createSystem() {
 	/** In-flight deletes, by model `token:attempt`. */
 	const inFlightDeletes = new Map<string, Deferred<void>>();
 	/** Rejected writes that may still land, by model token. */
-	const queuedLandings = new Map<number, string | null>();
+	const queuedLandings = new Map<number, QueuedLanding>();
 
 	const cache: AsyncCache<string | null> = {
 		get: (key) =>
@@ -484,7 +594,7 @@ function createSystem() {
 			}),
 		set: (_key, value) => {
 			const settle = deferred<void>();
-			pendingSet = { value, settle };
+			pendingSet = { value, issuedAt: Date.now(), settle };
 			return settle.promise;
 		},
 		delete: () => {
@@ -523,9 +633,9 @@ function createSystem() {
 		return settled ? "Idle" : "Waiting";
 	}
 
-	function write(value: string | null, unknown: boolean): void {
+	function write(value: string | null, issuedAt: number, unknown: boolean): void {
 		backing.set(KEY, value);
-		arrival = { at: Date.now(), unknown };
+		arrival = { at: issuedAt, unknown };
 	}
 
 	function erase(): void {
@@ -579,7 +689,8 @@ function createSystem() {
 				break;
 			}
 			case "setApplies": {
-				write(take(pendingSet, "a set").value, false);
+				const set = take(pendingSet, "a set");
+				write(set.value, set.issuedAt, false);
 				setApplied = true;
 				break;
 			}
@@ -602,7 +713,7 @@ function createSystem() {
 						state.landings.find((l) => !known.has(l.token)),
 						"a new landing",
 					);
-					queuedLandings.set(landing.token, set.value);
+					queuedLandings.set(landing.token, { value: set.value, issuedAt: set.issuedAt });
 				}
 				setApplied = false;
 				set.settle.reject(new Error("set failed"));
@@ -610,10 +721,11 @@ function createSystem() {
 			}
 			case "land": {
 				const landing = take(state.picks.l, "a picked landing");
-				if (!queuedLandings.has(landing.token)) {
+				const queued = queuedLandings.get(landing.token);
+				if (queued === undefined) {
 					throw new Error(`the run lands write ${landing.token}, which never rejected`);
 				}
-				write(queuedLandings.get(landing.token) ?? null, true);
+				write(queued.value, queued.issuedAt, true);
 				queuedLandings.delete(landing.token);
 				break;
 			}
@@ -672,6 +784,7 @@ function createSystem() {
 		return {
 			now: Date.now(),
 			store: storeEntry(),
+			storeIssuedAt: arrival?.at ?? -1,
 			phase: phase(),
 			setApplied,
 			timersPending: vi.getTimerCount() > 0,
@@ -698,7 +811,7 @@ afterEach(() => {
 });
 
 test("quint generated the runs", () => {
-	expect(runs.size).toBe(GENERATED_RUNS);
+	expect(runFiles).toHaveLength(GENERATED_RUNS);
 });
 
 test.each(INTERLEAVINGS.map((i) => [i.name, i.min] as const))(
@@ -713,10 +826,10 @@ test.each(INTERLEAVINGS.map((i) => [i.name, i.min] as const))(
 	},
 );
 
-test.each(replayed)("%s: the code follows the model and keeps its rules", async (file) => {
-	const states = runs.get(file) ?? [];
-	const system = createSystem();
+type ReplaySystem = ReturnType<typeof createSystem>;
 
+/** Play `states` against `system`, checking the code's state and the rules after each step. */
+async function replay(states: readonly ModelState[], system: ReplaySystem): Promise<void> {
 	for (const [index, state] of states.entries()) {
 		const before = states[index - 1];
 		if (before !== undefined) await system.perform(before, state);
@@ -725,6 +838,7 @@ test.each(replayed)("%s: the code follows the model and keeps its rules", async 
 		expect(real, `step ${index} (${state.action})`).toEqual({
 			now: state.now,
 			store: state.store.entry,
+			storeIssuedAt: state.store.at,
 			phase: state.phase,
 			setApplied: state.setApplied,
 			timersPending: state.timers.length > 0 || state.phase === "Waiting",
@@ -744,8 +858,41 @@ test.each(replayed)("%s: the code follows the model and keeps its rules", async 
 			).toBe(true);
 		}
 	}
-	// Only failed deletes are reported; anything else is the ledger breaking.
+}
+
+/** Only failed deletes are reported; anything else is the ledger breaking. */
+function expectOnlyEvictionFailuresLogged(): void {
 	for (const [message] of consoleError.mock.calls) {
 		expect(String(message)).toMatch(/evicting an entry failed|gave up evicting an entry/);
 	}
+}
+
+test.each(replayed)("%s: the code follows the model and keeps its rules", async (file) => {
+	await replay(runs.get(file) ?? [], createSystem());
+	expectOnlyEvictionFailuresLogged();
 });
+
+test("quint reached every witness", () => {
+	expect(witnessFiles).toHaveLength(WITNESS_SEEDS.length);
+	for (const file of witnessFiles) {
+		const last = runs.get(file)?.at(-1);
+		expect(last !== undefined && refusedReadInFlight(last), file).toBe(true);
+	}
+});
+
+test.each(witnessFiles)(
+	"%s: the code refuses the read the witness leaves in flight",
+	async (file) => {
+		const states = runs.get(file) ?? [];
+		const system = createSystem();
+		await replay(states, system);
+		const last = states.at(-1);
+		if (last === undefined) throw new Error(`${file} has no states`);
+
+		// The model's next step: the read resolves and is refused, so the method runs again.
+		await system.perform(last, { ...last, action: "getResolves", phase: "Computing" });
+
+		expect(system.observe().phase).toBe("Computing");
+		expectOnlyEvictionFailuresLogged();
+	},
+);

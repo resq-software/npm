@@ -18,4 +18,4 @@
 "@resq-systems/decorators": patch
 ---
 
-Fix `memoizeAsync` with a TTL serving expired entries, or leaving them in an async cache for good, when the cache's `delete` fails or hangs, a rejected `set` reaches the store later, or a slow `delete` overtakes the next write; failed and hung deletes are now retried with backoff and logged, an entry is served only while its write is younger than the TTL, and a TTL of 0 caches nothing
+Fix `memoizeAsync` with a TTL serving expired entries, or leaving them in an async cache for good, when the cache's `delete` fails or hangs, a rejected `set` reaches the store later (within 30 s, even on top of a newer write), a slow `get` overlaps an eviction, or a slow `delete` overtakes the next write; failed and hung deletes are now retried with backoff and logged, an entry is served only while its write is younger than the TTL, counted from when its `set` was issued, and a TTL of 0 caches nothing

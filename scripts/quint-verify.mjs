@@ -115,10 +115,11 @@ const MEMOIZE_ASYNC = "packages/decorators/quint/memoize-async.qnt";
 /** @type {readonly Check[]} */
 const CHECKS = [
 	{ model: MEMOIZE_ASYNC, main: "fixed", invariant: "safety", expect: "holds" },
-	// The code before any fix breaks three of the four rules...
+	// The code before any fix breaks all four rules...
 	{ model: MEMOIZE_ASYNC, main: "original", invariant: "neverServeExpired", expect: "violated" },
 	{ model: MEMOIZE_ASYNC, main: "original", invariant: "noEarlyEviction", expect: "violated" },
 	{ model: MEMOIZE_ASYNC, main: "original", invariant: "noImmortalEntry", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "original", invariant: "noStrandedRecord", expect: "violated" },
 	// ...and each fix, turned off alone, breaks the rule it is for.
 	{ model: MEMOIZE_ASYNC, main: "claimLate", invariant: "noEarlyEviction", expect: "violated" },
 	{
@@ -138,6 +139,7 @@ const CHECKS = [
 	{ model: MEMOIZE_ASYNC, main: "noSweep", invariant: "noImmortalEntry", expect: "violated" },
 	{ model: MEMOIZE_ASYNC, main: "noInherit", invariant: "noImmortalEntry", expect: "violated" },
 	{ model: MEMOIZE_ASYNC, main: "noOrdering", invariant: "noEarlyEviction", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "noHold", invariant: "neverServeExpired", expect: "violated" },
 ];
 
 /**

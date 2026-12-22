@@ -37,6 +37,10 @@ module memoizeAsync {
   // - ORDER_WRITES_AFTER_DELETES: a new write waits for the previous write's in-flight
   //   delete
   const ORDER_WRITES_AFTER_DELETES: bool
+  // - HOLD_DEADLINE_FOR_LATE_WRITES: a write whose set resolves while an earlier
+  //   rejected write may still land is served no longer than that write's value stays
+  //   fresh
+  const HOLD_DEADLINE_FOR_LATE_WRITES: bool
 
   // - TTL = 3 ms
   pure val TTL = 3
@@ -44,15 +48,17 @@ module memoizeAsync {
   pure val RETRY = 1
   // - MAX_ATTEMPTS = 2 (delete attempts per eviction before it is given up)
   pure val MAX_ATTEMPTS = 2
-  // - SWEEP = 2 ms (delay of the second sweep after a failed write's eviction)
-  pure val SWEEP = 2
+  // - SWEEP = 5 ms (delay of the second sweep after a failed write's eviction, and how
+  //   long after its rejection a rejected write is taken to be able to land)
+  pure val SWEEP = 5
   // - ORDER_WAIT = 2 ms (longest a write waits for an in-flight delete)
   pure val ORDER_WAIT = 2
   // - LAND_WINDOW = 4 ms (a rejected write that has not reached the store can still
-  //   land up to this long after its set rejected, and never later)
+  //   land up to this long after its set rejected, and never later: below SWEEP, as the
+  //   code assumes, and above TTL, so it can land after its key's first eviction)
   pure val LAND_WINDOW = 4
-  // - MAX_TIME = 10 ms (the clock stops here)
-  pure val MAX_TIME = 10
+  // - MAX_TIME = 12 ms (the clock stops here)
+  pure val MAX_TIME = 12
   // - MAX_WRITES = 3 (calls stop starting once this many write tokens were taken)
   pure val MAX_WRITES = 3
 
@@ -62,10 +68,18 @@ module memoizeAsync {
   type Phase = Idle | Getting | Computing | Waiting(Entry) | Setting(Entry)
   // - stage: Live | Sweeping | Abandoned
   type Stage = Live | Sweeping | Abandoned
-  // - store = empty (what the async cache really holds): entry, at, unknown
+  // - store = empty (what the async cache really holds): entry, at (when the set that
+  //   wrote it was issued), unknown
   type Stored = { entry: Entry, at: int, unknown: bool }
-  // - rec = none (the code's record of the latest write of the key)
-  type KeyRecord = { token: int, claimedAt: int, expiresAt: int, owesSweep: bool, stage: Stage }
+  // - rec = none (the code's record of the latest write of the key; issuedAt: when its
+  //   set was issued, at its claim or when its wait for an earlier delete ended;
+  //   lands: the rejected writes of the key that may still land)
+  type KeyRecord = {
+    token: int, issuedAt: int, expiresAt: int, owesSweep: bool, lands: Set[Bound], stage: Stage,
+  }
+  // - a pending landing: fresh (its set's issue plus TTL, when the value it would land
+  //   expires), by (its rejection plus SWEEP; it lands before then or never)
+  type Bound = { fresh: int, by: int }
   // - wait = none (on: the token whose delete the write waits for; until: when it
   //   stops waiting)
   type OrderWait = { on: int, until: int }
@@ -73,11 +87,13 @@ module memoizeAsync {
   type Timer = { token: int, due: int, attempt: int }
   // - deletes: set of (token, attempt, applied, overdue)
   type Delete = { token: int, attempt: int, applied: bool, overdue: bool }
-  // - landings: set of (token, entry, until)
-  type Landing = { token: int, entry: Entry, until: int }
+  // - landings: set of (token, entry, at, until)
+  type Landing = { token: int, entry: Entry, at: int, until: int }
 
   pure val EMPTY: Stored = { entry: Absent, at: -1, unknown: false }
-  pure val NO_RECORD: KeyRecord = { token: 0, claimedAt: -1, expiresAt: -1, owesSweep: false, stage: Live }
+  pure val NO_RECORD: KeyRecord = {
+    token: 0, issuedAt: -1, expiresAt: -1, owesSweep: false, lands: Set(), stage: Live,
+  }
   pure val NO_WAIT: OrderWait = { on: 0, until: -1 }
 
   // - now: 0..MAX_TIME = 0 (the fake clock, in ms)
@@ -88,6 +104,8 @@ module memoizeAsync {
   var phase: Phase
   // - setApplied: bool = false (whether the in-flight set has reached the store yet)
   var setApplied: bool
+  // - setIssuedAt: int = -1 (when the in-flight set was issued)
+  var setIssuedAt: int
   // - rec = none
   var rec: KeyRecord
   // - wait = none
@@ -101,12 +119,19 @@ module memoizeAsync {
   // - landings: ... = {} (rejected writes that have not reached the store but still
   //   may, up to `until`)
   var landings: Set[Landing]
-  // - servedExpired: int = 0 (history: hits served whose entry had been in the store
-  //   for the TTL or longer)
+  // - servedExpired: int = 0 (history: hits served whose entry's set was issued the
+  //   TTL or longer ago)
   var servedExpired: int
-  // - earlyEvictions: int = 0 (history: deletes that removed a non-null entry younger
-  //   than the TTL whose outcome was known, and were not overdue)
+  // - earlyEvictions: int = 0 (history: deletes that removed a non-null entry whose set
+  //   was issued less than the TTL ago, whose outcome was known, and were not overdue)
   var earlyEvictions: int
+  // - refused: bool = false (with no record on file, the key is refused: a record that
+  //   owed a second sweep was freed, and a write landing even later must not be served.
+  //   Within LAND_WINDOW no landing comes that late, so no rule depends on it, and a
+  //   read of a refused key with no record never finds an entry here; it keeps the
+  //   model's verdicts, and the deadline a write of such a key claims, in step with the
+  //   code's)
+  var refused: bool
 
   pure def isSetting(p: Phase): bool = match p {
     | Setting(_) => true
@@ -127,13 +152,16 @@ module memoizeAsync {
   pure def minInt(a: int, b: int): int = if (a < b) a else b
 
   // - method resolves r ... the write claims the key: rec = a Live record with token
-  //   nextToken, claimedAt = now, expiresAt = now + TTL but no later than the previous
-  //   record's, and owesSweep carried over from the previous record when INHERIT_SWEEP
+  //   nextToken, issuedAt = now, expiresAt = now + TTL but no later than the previous
+  //   record's (already past when there is none and the key is refused), owesSweep
+  //   carried over from the previous record when INHERIT_SWEEP, and lands carried over
+  //   from it
   def claimed(token: int): KeyRecord = {
     token: token,
-    claimedAt: now,
-    expiresAt: if (rec.token == 0) now + TTL else minInt(rec.expiresAt, now + TTL),
+    issuedAt: now,
+    expiresAt: if (rec.token != 0) minInt(rec.expiresAt, now + TTL) else if (refused) -1 else now + TTL,
     owesSweep: INHERIT_SWEEP and rec.owesSweep,
+    lands: rec.lands,
     stage: Live,
   }
 
@@ -148,6 +176,7 @@ module memoizeAsync {
     store' = EMPTY,
     phase' = Idle,
     setApplied' = false,
+    setIssuedAt' = -1,
     rec' = NO_RECORD,
     wait' = NO_WAIT,
     nextToken' = 1,
@@ -156,6 +185,7 @@ module memoizeAsync {
     landings' = Set(),
     servedExpired' = 0,
     earlyEvictions' = 0,
+    refused' = false,
   }
 
   // - call
@@ -165,27 +195,27 @@ module memoizeAsync {
     phase == Idle,
     nextToken <= MAX_WRITES,
     phase' = Getting,
-    now' = now, store' = store, setApplied' = setApplied, rec' = rec, wait' = wait,
+    now' = now, store' = store, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
   // - get resolves
   //   - Guard: phase is Getting
-  //   - Effect: a RealValue in the store is a hit when there is no record, or now <
-  //     rec.expiresAt, or not GATE_READS; then phase = Idle (counted in servedExpired
-  //     if the entry arrived TTL or more ago). Anything else is a miss, phase =
-  //     Computing
+  //   - Effect: a RealValue in the store is a hit when there is no record and the key
+  //     is not refused, or now < rec.expiresAt, or not GATE_READS; then phase = Idle
+  //     (counted in servedExpired if the entry's set was issued TTL or more ago).
+  //     Anything else is a miss, phase = Computing
   action getResolves = {
-    val gateOpen = rec.token == 0 or now < rec.expiresAt or not(GATE_READS)
+    val gateOpen = (rec.token == 0 and not(refused)) or now < rec.expiresAt or not(GATE_READS)
     val hit = store.entry == RealValue and gateOpen
     all {
       phase == Getting,
       phase' = if (hit) Idle else Computing,
       servedExpired' = if (hit and now >= store.at + TTL) servedExpired + 1 else servedExpired,
-      now' = now, store' = store, setApplied' = setApplied, rec' = rec, wait' = wait,
+      now' = now, store' = store, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
       nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
-      earlyEvictions' = earlyEvictions,
+      earlyEvictions' = earlyEvictions, refused' = refused,
     }
   }
 
@@ -194,7 +224,7 @@ module memoizeAsync {
   //   - Effect: when CLAIM_TOKEN_BEFORE_SET, the write claims the key (nextToken + 1).
   //     If ORDER_WRITES_AFTER_DELETES and a delete of the previous record's token is
   //     in flight, phase = Waiting(r) on it until now + ORDER_WAIT; otherwise phase =
-  //     Setting(r). setApplied = false
+  //     Setting(r), its set issued now. setApplied = false
   action methodResolves(r: Entry): bool = {
     val waits = ORDER_WRITES_AFTER_DELETES and rec.token != 0 and deletes.exists(d => d.token == rec.token)
     all {
@@ -204,8 +234,9 @@ module memoizeAsync {
       phase' = if (waits) Waiting(r) else Setting(r),
       wait' = if (waits) { on: rec.token, until: now + ORDER_WAIT } else NO_WAIT,
       setApplied' = false,
+      setIssuedAt' = if (waits) -1 else now,
       now' = now, store' = store, timers' = timers, deletes' = deletes,
-      landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+      landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
     }
   }
 
@@ -215,74 +246,87 @@ module memoizeAsync {
   action methodRejects = all {
     phase == Computing,
     phase' = Idle,
-    now' = now, store' = store, setApplied' = setApplied, rec' = rec, wait' = wait,
+    now' = now, store' = store, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
   // - set applies
   //   - Guard: phase is Setting(r) and not setApplied
-  //   - Effect: store = r, arrived now, outcome known; setApplied = true
+  //   - Effect: store = r, issued at setIssuedAt, outcome known; setApplied = true
   action setApplies = all {
     isSetting(phase),
     not(setApplied),
-    store' = { entry: written(phase), at: now, unknown: false },
+    store' = { entry: written(phase), at: setIssuedAt, unknown: false },
     setApplied' = true,
-    now' = now, phase' = phase, rec' = rec, wait' = wait, nextToken' = nextToken,
+    now' = now, setIssuedAt' = setIssuedAt, phase' = phase, rec' = rec, wait' = wait, nextToken' = nextToken,
     timers' = timers, deletes' = deletes, landings' = landings,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
   // - set resolves
   //   - Guard: phase is Setting(r) and setApplied
   //   - Effect: (claiming the key now if not CLAIM_TOKEN_BEFORE_SET) rec.expiresAt =
-  //     rec.claimedAt + TTL, the first eviction is scheduled at now + TTL, phase = Idle
-  action setResolves = all {
-    isSetting(phase),
-    setApplied,
-    rec' = writer.with("expiresAt", writer.claimedAt + TTL),
-    nextToken' = nextTokenAfterSettle,
-    timers' = timers.union(Set({ token: writer.token, due: now + TTL, attempt: 0 })),
-    phase' = Idle,
-    setApplied' = false,
-    now' = now, store' = store, wait' = wait, deletes' = deletes, landings' = landings,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+  //     rec.issuedAt + TTL, but when HOLD_DEADLINE_FOR_LATE_WRITES no later than the
+  //     fresh of any of rec.lands whose by is after rec.issuedAt; rec.lands keeps those
+  //     whose by is after now. The first eviction is scheduled at now + TTL, phase = Idle
+  action setResolves = {
+    val held = writer.lands.filter(b => HOLD_DEADLINE_FOR_LATE_WRITES and b.by > writer.issuedAt)
+    all {
+      isSetting(phase),
+      setApplied,
+      rec' = writer
+        .with("expiresAt", held.fold(writer.issuedAt + TTL, (deadline, b) => minInt(deadline, b.fresh)))
+        .with("lands", writer.lands.filter(b => b.by > now)),
+      nextToken' = nextTokenAfterSettle,
+      timers' = timers.union(Set({ token: writer.token, due: now + TTL, attempt: 0 })),
+      phase' = Idle,
+      setIssuedAt' = setIssuedAt,
+      setApplied' = false,
+      now' = now, store' = store, wait' = wait, deletes' = deletes, landings' = landings,
+      servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+    }
   }
 
   // - set rejects
   //   - Guard: phase is Setting(r) (applied or not)
   //   - Effect: (claiming the key now if not CLAIM_TOKEN_BEFORE_SET) rec.owesSweep =
-  //     true; when ARM_EVICTION_ON_SET_FAILURE the first eviction is scheduled at now +
-  //     TTL. If the write had applied and its entry is still in the store, the entry's
-  //     outcome becomes unknown; if it had not applied, it joins landings until now +
-  //     LAND_WINDOW. phase = Idle
+  //     true, and rec.lands keeps those whose by is after now and gains (setIssuedAt +
+  //     TTL, now + SWEEP); when ARM_EVICTION_ON_SET_FAILURE the first eviction is
+  //     scheduled at now + TTL. If the write had applied and its entry is still in the store, the entry's
+  //     outcome becomes unknown; if it had not applied, it joins landings (issued at
+  //     setIssuedAt) until now + LAND_WINDOW. phase = Idle
   action setRejects = all {
     isSetting(phase),
-    rec' = writer.with("owesSweep", true),
+    rec' = writer.with("owesSweep", true).with(
+      "lands",
+      writer.lands.filter(b => b.by > now).union(Set({ fresh: setIssuedAt + TTL, by: now + SWEEP }))
+    ),
     nextToken' = nextTokenAfterSettle,
     timers' = if (ARM_EVICTION_ON_SET_FAILURE)
       timers.union(Set({ token: writer.token, due: now + TTL, attempt: 0 }))
     else timers,
     store' = if (setApplied and store.entry != Absent) store.with("unknown", true) else store,
     landings' = if (setApplied) landings
-    else landings.union(Set({ token: writer.token, entry: written(phase), until: now + LAND_WINDOW })),
+    else landings.union(Set({ token: writer.token, entry: written(phase), at: setIssuedAt, until: now + LAND_WINDOW })),
     phase' = Idle,
+    setIssuedAt' = setIssuedAt,
     setApplied' = false,
     now' = now, wait' = wait, deletes' = deletes,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
   // - a rejected write lands
   //   - Guard: a landing exists and now <= its until
-  //   - Effect: store = its entry, arrived now, outcome unknown; it leaves landings
+  //   - Effect: store = its entry, issued at its at, outcome unknown; it leaves landings
   action land(l: Landing): bool = all {
     landings.contains(l),
     now <= l.until,
-    store' = { entry: l.entry, at: now, unknown: true },
+    store' = { entry: l.entry, at: l.at, unknown: true },
     landings' = landings.exclude(Set(l)),
-    now' = now, phase' = phase, setApplied' = setApplied, rec' = rec, wait' = wait,
+    now' = now, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
   // - store evicts on its own
@@ -291,16 +335,16 @@ module memoizeAsync {
   action storeEvicts = all {
     store.entry != Absent,
     store' = EMPTY,
-    now' = now, phase' = phase, setApplied' = setApplied, rec' = rec, wait' = wait,
+    now' = now, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
-    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
   // - delete applies d
   //   - Guard: d is in flight and not applied
   //   - Effect: store = empty, d is applied; counted in earlyEvictions if it removed a
-  //     RealValue that arrived less than TTL ago, whose outcome was known, and d is not
-  //     overdue
+  //     RealValue whose set was issued less than TTL ago, whose outcome was known, and d
+  //     is not overdue
   action deleteApplies(d: Delete): bool = {
     val early = store.entry == RealValue and not(store.unknown) and now < store.at + TTL and not(d.overdue)
     all {
@@ -309,7 +353,8 @@ module memoizeAsync {
       store' = EMPTY,
       deletes' = deletes.exclude(Set(d)).union(Set(d.with("applied", true))),
       earlyEvictions' = if (early) earlyEvictions + 1 else earlyEvictions,
-      now' = now, phase' = phase, setApplied' = setApplied, rec' = rec, wait' = wait,
+      refused' = refused,
+      now' = now, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
       nextToken' = nextToken, timers' = timers, landings' = landings,
       servedExpired' = servedExpired,
     }
@@ -320,7 +365,8 @@ module memoizeAsync {
   //   - Effect: d leaves the in-flight set. If d is the record's: when
   //     SWEEP_FAILED_WRITES and the record is Live and owes a sweep, it becomes
   //     Sweeping and the second sweep is scheduled at now + SWEEP; otherwise the
-  //     record is freed. A write waiting on d stops waiting: phase = Setting(r)
+  //     record is freed (and the key refused if the record owed a sweep). A write
+  //     waiting on d stops waiting: phase = Setting(r), its set issued now
   action deleteResolves(d: Delete): bool = {
     val mine = rec.token != 0 and d.token == rec.token
     val sweeps = mine and SWEEP_FAILED_WRITES and rec.stage == Live and rec.owesSweep
@@ -329,10 +375,15 @@ module memoizeAsync {
       deletes.contains(d),
       d.applied,
       deletes' = deletes.exclude(Set(d)),
-      rec' = if (sweeps) rec.with("stage", Sweeping) else if (mine) NO_RECORD else rec,
+      rec' = if (sweeps) rec.with("stage", Sweeping)
+      else if (mine) NO_RECORD
+      else if (released and CLAIM_TOKEN_BEFORE_SET) rec.with("issuedAt", now)
+      else rec,
+      refused' = if (mine and not(sweeps) and rec.owesSweep) true else refused,
       timers' = if (sweeps) timers.union(Set({ token: rec.token, due: now + SWEEP, attempt: 0 })) else timers,
       phase' = if (released) Setting(written(phase)) else phase,
       wait' = if (released) NO_WAIT else wait,
+      setIssuedAt' = if (released) now else setIssuedAt,
       now' = now, store' = store, setApplied' = setApplied, nextToken' = nextToken,
       landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
     }
@@ -343,7 +394,8 @@ module memoizeAsync {
   //   - Effect: d leaves the in-flight set. If d is the record's: without
   //     RETRY_FAILED_DELETES the record is freed; with it, a retry is scheduled at now
   //     + RETRY with attempt + 1, or the record becomes Abandoned once MAX_ATTEMPTS
-  //     attempts have failed. A write waiting on d stops waiting: phase = Setting(r)
+  //     attempts have failed. A write waiting on d stops waiting: phase = Setting(r),
+  //     its set issued now
   action deleteRejects(d: Delete): bool = {
     val mine = rec.token != 0 and d.token == rec.token
     val exhausted = d.attempt + 1 >= MAX_ATTEMPTS
@@ -353,14 +405,16 @@ module memoizeAsync {
       deletes' = deletes.exclude(Set(d)),
       rec' = if (mine and not(RETRY_FAILED_DELETES)) NO_RECORD
       else if (mine and exhausted) rec.with("stage", Abandoned)
+      else if (released and CLAIM_TOKEN_BEFORE_SET) rec.with("issuedAt", now)
       else rec,
       timers' = if (mine and RETRY_FAILED_DELETES and not(exhausted))
         timers.union(Set({ token: rec.token, due: now + RETRY, attempt: d.attempt + 1 }))
       else timers,
       phase' = if (released) Setting(written(phase)) else phase,
       wait' = if (released) NO_WAIT else wait,
+      setIssuedAt' = if (released) now else setIssuedAt,
       now' = now, store' = store, setApplied' = setApplied, nextToken' = nextToken,
-      landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+      landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
     }
   }
 
@@ -369,8 +423,8 @@ module memoizeAsync {
   //   - Effect: now + 1; every timer whose due time is now reached is removed, and one
   //     whose token is still the record's starts that delete (in flight, not applied,
   //     with its attempt). A write still waiting at its until stops waiting (phase =
-  //     Setting(r)) and the delete it waited for becomes overdue. Landings whose until
-  //     has passed can no longer land
+  //     Setting(r), its set issued at now + 1) and the delete it waited for becomes
+  //     overdue. Landings whose until has passed can no longer land
   action tick = {
     val later = now + 1
     val due = timers.filter(t => t.due <= later)
@@ -384,9 +438,11 @@ module memoizeAsync {
       deletes' = marked.union(starts.map(t => { token: t.token, attempt: t.attempt, applied: false, overdue: false })),
       phase' = if (timesOut) Setting(written(phase)) else phase,
       wait' = if (timesOut) NO_WAIT else wait,
+      setIssuedAt' = if (timesOut) later else setIssuedAt,
+      rec' = if (timesOut and CLAIM_TOKEN_BEFORE_SET) rec.with("issuedAt", later) else rec,
       landings' = landings.filter(l => l.until >= later),
-      store' = store, setApplied' = setApplied, rec' = rec, nextToken' = nextToken,
-      servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+      store' = store, setApplied' = setApplied, nextToken' = nextToken,
+      servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
     }
   }
 
@@ -445,6 +501,12 @@ module memoizeAsync {
 
   // - safety: all four
   val safety = neverServeExpired and noEarlyEviction and noImmortalEntry and noStrandedRecord
+
+  // - refused read in flight: refused, rec.token != 0, rec.expiresAt < 0, the store holds a
+  //   RealValue, phase = Getting (noRefusedReadInFlight is its negation)
+  val noRefusedReadInFlight = not(
+    refused and rec.token != 0 and rec.expiresAt < 0 and store.entry == RealValue and phase == Getting
+  )
 }
 
 // The code: every fix on. Every rule must hold.
@@ -457,6 +519,7 @@ module fixed {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -470,6 +533,7 @@ module original {
     SWEEP_FAILED_WRITES = false,
     INHERIT_SWEEP = false,
     ORDER_WRITES_AFTER_DELETES = false,
+    HOLD_DEADLINE_FOR_LATE_WRITES = false,
   ).*
 }
 
@@ -486,6 +550,7 @@ module claimLate {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -499,6 +564,7 @@ module noArmOnFailure {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -512,6 +578,7 @@ module noGate {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -525,6 +592,7 @@ module noRetry {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -538,6 +606,7 @@ module noSweep {
     SWEEP_FAILED_WRITES = false,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -552,6 +621,7 @@ module noInherit {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = false,
     ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
   ).*
 }
 
@@ -565,5 +635,21 @@ module noOrdering {
     SWEEP_FAILED_WRITES = true,
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = false,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
+  ).*
+}
+
+// No hold: a write that succeeds while an earlier rejected write may still land takes
+// a fresh deadline, and the older write, landing on top of it, is served past its TTL.
+module noHold {
+  import memoizeAsync(
+    CLAIM_TOKEN_BEFORE_SET = true,
+    ARM_EVICTION_ON_SET_FAILURE = true,
+    GATE_READS = true,
+    RETRY_FAILED_DELETES = true,
+    SWEEP_FAILED_WRITES = true,
+    INHERIT_SWEEP = true,
+    ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = false,
   ).*
 }

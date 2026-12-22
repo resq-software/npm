@@ -48,7 +48,8 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  * - With `expirationTimeMs`, a cached entry is served only while the write that
  *   stored it is younger than the TTL, counted from just before its `set` was
  *   issued. This holds even when the cache misbehaves: a `delete` that fails or
- *   never lands, a `set` that rejects but reaches the store later, or an eviction
+ *   never lands, a `set` that rejects but reaches the store within 30 s (even on
+ *   top of a newer write), a slow `get` that overlaps an eviction, or an eviction
  *   timer that runs late. A refused entry is treated as a miss and recomputed.
  * - Each write is evicted one TTL after its `set` settles (a clock/timer effect),
  *   whether the `set` resolved or rejected. A failed `delete` (rejected, thrown, or
@@ -57,13 +58,21 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  *   and when given up; a given-up entry stays refused until its key is written
  *   again. Retries and second sweeps don't keep the process alive. A write whose
  *   `set` rejected gets a second sweep 30 s after its eviction, in case it lands
- *   late. A new write of a key waits (up to 10 s) for a `delete` of that key still
- *   in flight, so that delete cannot remove the newer entry, and a stale timer never
- *   removes it either. A `delete` that reported failure (or timed out) but still
+ *   late. For 30 s after the rejection, a newer write of the key is served no longer
+ *   than the rejected one would have been, so a rejection can leave the key uncached
+ *   for up to 30 s plus the time its `set` took, minus the TTL (longer while
+ *   rejections keep coming); once the second sweep has run, the key is refused while
+ *   it has no write on record. Only a rejected
+ *   `set` that lands more than 30 s after its rejection, on top of a newer write,
+ *   can be served past its TTL, until the newer write's deadline. A new write of a
+ *   key waits (up to 10 s) for a `delete` of that key still in flight, so that
+ *   delete cannot remove the newer entry, and a stale timer never removes it
+ *   either. A `delete` that reported failure (or timed out) but still
  *   reaches the store later can remove a newer entry early: the cache interface
- *   cannot tell, and the cost is one recompute, never a stale value. Only the TTL
- *   eviction's first attempt rethrows a `delete` that throws synchronously; the
- *   scheduler still evicts every other due entry first.
+ *   cannot tell, and the cost is one recompute, never a stale value. A `delete`
+ *   that throws synchronously is reported and retried too, and the TTL eviction's
+ *   first attempt also rethrows it; the scheduler still evicts every other due
+ *   entry first.
  * - These rules are model-checked: see `quint/memoize-async.md` in this package,
  *   which also states what they do not cover. Expiry state lives in this process:
  *   another process, or this one after a restart, can still read an entry the
@@ -197,10 +206,13 @@ export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unkno
 			// a wrong value instead of a recompute. `AsyncCache.get` returns `null`
 			// for an absent key by contract, so one read is both race-free and
 			// sufficient to distinguish hit from miss.
+			// The serving deadline is taken before the read and checked after it resolves:
+			// an entry whose write is past its TTL is a miss even if its eviction failed or
+			// has not run yet, and a read that overlapped a successful eviction is still
+			// judged by the deadline of the write it may have read.
+			const deadline = ledger?.readDeadline(key);
 			const cached = await resolvedConfig.cache?.get(key);
-			// The expiry check runs after the read resolves: an entry whose write is past
-			// its TTL is a miss even if its eviction failed or has not run yet.
-			if (cached != null && (ledger === undefined || ledger.servable(key))) {
+			if (cached != null && (deadline === undefined || Date.now() < deadline)) {
 				return cached as D;
 			}
 
@@ -221,6 +233,8 @@ export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unkno
 			if (claim.wait !== undefined) await claim.wait;
 
 			let stored = false;
+			// The new entry's TTL starts here, after any wait, just before the set.
+			const issuedAt = Date.now();
 			try {
 				await resolvedConfig.cache?.set(key, data);
 				stored = true;
@@ -228,7 +242,7 @@ export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unkno
 				// Settled whether or not the set resolved: a store can apply a write and
 				// still reject (a timeout after the command ran), or apply it later, and
 				// without an eviction that entry would never expire.
-				ledger.settle(key, claim, stored);
+				ledger.settle(key, claim, stored, issuedAt);
 			}
 
 			return data;

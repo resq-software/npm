@@ -217,10 +217,10 @@ class Api {
 With a TTL, an entry is served only while the write that stored it is younger than the TTL, counted from just before its `set` was issued, even when an async cache (Redis and the like) misbehaves:
 
 - A `delete` that fails, or has not settled after 10 s, is retried with jittered backoff (250 ms, doubling to 30 s, 20 attempts) and logged with `console.error` on the first failure, every tenth, and when it gives up. The entry is refused in the meantime, and after giving up until the key is written again. Retries don't keep the process alive.
-- A `set` that rejects gets a second sweep 30 s after its eviction, in case the write still reaches the store.
+- A `set` that rejects gets a second sweep 30 s after its eviction, in case the write still reaches the store. For 30 s after the rejection, a newer write of the key is served no longer than the rejected one would have been, since that write may still land on top of it. So a rejection can leave the key uncached for up to 30 s plus the time its `set` took, minus the TTL, and for longer while rejections keep coming. Once the second sweep has run, the key is refused while it has no write on record, and a newer write is served by its own deadline. Only a rejected write that lands more than 30 s after its rejection, on top of a newer write, can be served past its TTL (until the newer write's deadline).
 - A new write waits (up to 10 s) for a `delete` of the same key still in flight, so that delete cannot remove it. A `delete` that reported failure but still reaches the store later can remove the newer entry early; that costs a recompute, never a stale value.
 
-A TTL of 0 or less caches nothing (concurrent calls still share one computation). The expiry records live in memory, so entries another process wrote, or this one before a restart, are not covered.
+A hit is judged by the serving deadline in force when its `get` started, so a slow read that overlaps an eviction is still refused once that deadline has passed. A TTL of 0 or less caches nothing (concurrent calls still share one computation). The expiry records live in memory, so entries another process wrote, or this one before a restart, are not covered.
 
 Also exported: `memoizeAsyncFn(method, configOrTTL?)`.
 

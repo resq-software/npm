@@ -55,6 +55,26 @@ describe("TaskExec", () => {
 		expect(fired).toEqual(["later"]);
 	});
 
+	test("waits in chunks for a task further off than setTimeout's limit", () => {
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const te = new TaskExec();
+		const fired: string[] = [];
+		const limit = 2 ** 31 - 1;
+		const far = 3_000_000_000;
+
+		te.exec(() => fired.push("far"), far);
+
+		// Never a delay past the limit, which would fire after 1 ms, over and over.
+		expect(setTimeoutSpy.mock.calls.at(-1)?.[1]).toBe(limit);
+		vi.advanceTimersByTime(limit);
+		expect(fired).toEqual([]);
+		expect(setTimeoutSpy.mock.calls.at(-1)?.[1]).toBe(far - limit);
+		vi.advanceTimersByTime(far - limit);
+		expect(fired).toEqual(["far"]);
+		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
+		setTimeoutSpy.mockRestore();
+	});
+
 	test("scheduling many tasks stays near-linear (no sort per insert)", () => {
 		vi.useRealTimers();
 		const te = new TaskExec();

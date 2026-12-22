@@ -26,7 +26,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, type MockInstance, test, vi } from "vitest";
-import { DEFAULT_EVICTION_POLICY, type EvictionPolicy, ExpiryLedger } from "./expiry-ledger.js";
+import {
+	boundLandings,
+	DEFAULT_EVICTION_POLICY,
+	type EvictionPolicy,
+	ExpiryLedger,
+	MAX_PENDING_LANDINGS,
+} from "./expiry-ledger.js";
 
 const TTL = 100;
 const KEY = "k";
@@ -77,7 +83,7 @@ function deleter(...outcomes: Outcome[]): Deleter {
 
 /** Claim `key` now and settle the write at once, as a resolved (`stored`) or rejected set. */
 function write(ledger: ExpiryLedger, key: string, stored: boolean): void {
-	ledger.settle(key, ledger.claim(key), stored);
+	ledger.settle(key, ledger.claim(key), stored, Date.now());
 }
 
 let consoleError: MockInstance<typeof console.error>;
@@ -95,13 +101,15 @@ afterEach(() => {
 });
 
 describe("ExpiryLedger: serving", () => {
-	test("serves a key with no write on record, and a write until the TTL from its claim", () => {
+	test("serves a key with no write on record, and a write until the TTL from when its set was issued", () => {
 		const ledger = new ExpiryLedger(deleter("ok"), TTL, DEFAULT_EVICTION_POLICY);
 		expect(ledger.servable(KEY)).toBe(true);
 
 		const claim = ledger.claim(KEY);
+		const issuedAt = Date.now();
+		// The set takes 40 ms; the TTL still runs from when it was issued.
 		vi.setSystemTime(40);
-		ledger.settle(KEY, claim, true);
+		ledger.settle(KEY, claim, true, issuedAt);
 
 		vi.setSystemTime(99);
 		expect(ledger.servable(KEY)).toBe(true);
@@ -122,7 +130,7 @@ describe("ExpiryLedger: serving", () => {
 		vi.setSystemTime(100);
 		const claim = ledger.claim(KEY);
 		expect(ledger.servable(KEY)).toBe(false);
-		ledger.settle(KEY, claim, true);
+		ledger.settle(KEY, claim, true, Date.now());
 		expect(ledger.servable(KEY)).toBe(true);
 	});
 });
@@ -180,8 +188,12 @@ describe("ExpiryLedger: evictions", () => {
 		expect(cache.calls).toEqual([100, 350]);
 		expect(ledger.servable(KEY)).toBe(true);
 		expect(vi.getTimerCount()).toBe(0);
-		// The rethrown failure surfaces as an uncaught error, so it is not also logged.
-		expect(consoleError).not.toHaveBeenCalled();
+		// Reported as well as rethrown, like any first failure.
+		expect(consoleError).toHaveBeenCalledTimes(1);
+		expect(consoleError).toHaveBeenCalledWith(
+			expect.stringContaining("(attempt 1); retrying"),
+			expect.objectContaining({ message: "delete boom" }),
+		);
 	});
 
 	test("a `then` getter that throws counts as a failed delete", () => {
@@ -275,7 +287,7 @@ describe("ExpiryLedger: evictions", () => {
 });
 
 describe("ExpiryLedger: rejected writes", () => {
-	test("a rejected set owes a second sweep 30 s after its eviction, and stays refused until it", async () => {
+	test("a rejected set owes a second sweep 30 s after its eviction, and its key stays refused", async () => {
 		const cache = deleter("resolve");
 		const ledger = new ExpiryLedger(cache, TTL, DEFAULT_EVICTION_POLICY);
 		write(ledger, KEY, false);
@@ -287,8 +299,26 @@ describe("ExpiryLedger: rejected writes", () => {
 		await vi.advanceTimersByTimeAsync(30_000);
 
 		expect(cache.calls).toEqual([100, 30_100]);
-		expect(ledger.servable(KEY)).toBe(true);
 		expect(vi.getTimerCount()).toBe(0);
+		// The record is freed, but a write landing even later is still refused.
+		expect(ledger.servable(KEY)).toBe(false);
+		vi.advanceTimersByTime(3_600_000);
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+
+	test("a refused key stays refused when a rewrite's set rejects, and is served once one resolves", async () => {
+		const ledger = new ExpiryLedger(deleter("resolve"), TTL, DEFAULT_EVICTION_POLICY);
+		write(ledger, KEY, false);
+		await vi.runAllTimersAsync();
+		expect(ledger.servable(KEY)).toBe(false);
+
+		// A rewrite whose set rejects: the store may still hold the late write.
+		write(ledger, KEY, false);
+		expect(ledger.servable(KEY)).toBe(false);
+		// Its own sweeps run and its record is freed; a rewrite that succeeds is served.
+		await vi.runAllTimersAsync();
+		write(ledger, KEY, true);
+		expect(ledger.servable(KEY)).toBe(true);
 	});
 
 	test("the next write takes over the second sweep a rejected write still owes", async () => {
@@ -301,9 +331,122 @@ describe("ExpiryLedger: rejected writes", () => {
 		await vi.runAllTimersAsync();
 
 		// The rejected write's own eviction at 100 is stale; the retry's at 101 sweeps
-		// again 30 s later.
+		// again 30 s later, and the key stays refused after that.
 		expect(cache.calls).toEqual([101, 30_101]);
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+});
+
+describe("ExpiryLedger: writes that succeed while an earlier one may still land", () => {
+	test("are served no longer than the earlier write's value stays fresh", () => {
+		const ledger = new ExpiryLedger(deleter("resolve"), TTL, DEFAULT_EVICTION_POLICY);
+		// A rejected set issued at 0: its value expires at 100, and it may land until 30 000.
+		write(ledger, KEY, false);
+		vi.setSystemTime(50);
+		write(ledger, KEY, true);
+
+		vi.setSystemTime(99);
 		expect(ledger.servable(KEY)).toBe(true);
+		// Alone, the new write would be served until 150; the old one may land on it.
+		vi.setSystemTime(100);
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+
+	test("are capped by when the earlier write's set was issued, not when it rejected", () => {
+		const ledger = new ExpiryLedger(deleter("resolve"), TTL, DEFAULT_EVICTION_POLICY);
+		// Its set was issued at 0 and took 50 ms to reject: its value expires at 100.
+		const rejected = ledger.claim(KEY);
+		vi.setSystemTime(50);
+		ledger.settle(KEY, rejected, false, 0);
+		vi.setSystemTime(60);
+		write(ledger, KEY, true);
+
+		vi.setSystemTime(99);
+		expect(ledger.servable(KEY)).toBe(true);
+		vi.setSystemTime(100);
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+
+	test("are capped when their set was issued inside the window, even if it resolved after", () => {
+		const ledger = new ExpiryLedger(deleter("resolve"), TTL, DEFAULT_EVICTION_POLICY);
+		write(ledger, KEY, false);
+		// Issued at 29 990, while the rejected write could still land; resolved at 30 010.
+		vi.setSystemTime(29_990);
+		const late = ledger.claim(KEY);
+		vi.setSystemTime(30_010);
+		ledger.settle(KEY, late, true, 29_990);
+
+		// The rejected write may have landed on top of it before 30 000.
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+
+	test("take their own deadline once it can no longer land", () => {
+		const ledger = new ExpiryLedger(deleter("resolve"), TTL, DEFAULT_EVICTION_POLICY);
+		write(ledger, KEY, false);
+		vi.setSystemTime(30_000);
+		write(ledger, KEY, true);
+
+		vi.setSystemTime(30_099);
+		expect(ledger.servable(KEY)).toBe(true);
+		vi.setSystemTime(30_100);
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+
+	test("are capped by every earlier rejected set that may still land", () => {
+		const ledger = new ExpiryLedger(deleter("resolve"), TTL, DEFAULT_EVICTION_POLICY);
+		write(ledger, KEY, false);
+		vi.setSystemTime(20_000);
+		write(ledger, KEY, false);
+		vi.setSystemTime(29_999);
+		write(ledger, KEY, true);
+
+		// The first rejected value expired at 100 and may still land until 30 000.
+		expect(ledger.servable(KEY)).toBe(false);
+		vi.setSystemTime(30_000);
+		write(ledger, KEY, true);
+		// Only the second may still land; its value is fresh until 20 100.
+		expect(ledger.servable(KEY)).toBe(false);
+		vi.setSystemTime(50_000);
+		write(ledger, KEY, true);
+		expect(ledger.servable(KEY)).toBe(true);
+	});
+
+	test("are not held to an expired deadline when the rejected write followed an expiry", () => {
+		// The window for late landings is shorter than the TTL here, so a rejection costs
+		// one early recompute at most.
+		const policy: EvictionPolicy = { ...DEFAULT_EVICTION_POLICY, lateWriteSweepMs: 50 };
+		const ledger = new ExpiryLedger(deleter("hang"), TTL, policy);
+		write(ledger, KEY, true);
+		// The entry expired at 100; its recompute's set is rejected at 150.
+		vi.setSystemTime(150);
+		write(ledger, KEY, false);
+		vi.setSystemTime(160);
+		write(ledger, KEY, true);
+
+		// Capped at 250, when the rejected value would expire, not at the old 100.
+		vi.setSystemTime(249);
+		expect(ledger.servable(KEY)).toBe(true);
+		vi.setSystemTime(250);
+		expect(ledger.servable(KEY)).toBe(false);
+		// The rejected write could land only until 200: the next write gets its full TTL.
+		write(ledger, KEY, true);
+		vi.setSystemTime(349);
+		expect(ledger.servable(KEY)).toBe(true);
+	});
+
+	test("keep at most 32 pending landings, merging the oldest so that they only refuse more", () => {
+		const landings = Array.from({ length: 40 }, (_, i) => ({
+			freshUntil: 100 + i * 10,
+			landsBy: 30_000 + i * 10,
+		}));
+
+		const bounded = boundLandings(landings);
+
+		expect(bounded).toHaveLength(MAX_PENDING_LANDINGS);
+		// The first nine became one: as early to expire and as late to land as any of them.
+		expect(bounded[0]).toEqual({ freshUntil: 100, landsBy: 30_080 });
+		expect(bounded.slice(1)).toEqual(landings.slice(9));
+		expect(boundLandings(landings.slice(0, 32))).toEqual(landings.slice(0, 32));
 	});
 });
 
@@ -360,7 +503,7 @@ describe("ExpiryLedger: ordering", () => {
 
 		cache.release("reject");
 		await claim.wait;
-		ledger.settle(KEY, claim, true);
+		ledger.settle(KEY, claim, true, Date.now());
 		await vi.advanceTimersByTimeAsync(TTL);
 
 		// Only the newer write's eviction ran after the superseded one failed, and the
@@ -506,6 +649,22 @@ describe("ExpiryLedger: memory", () => {
 		write(ledger, KEY, true);
 		expect(ledger.servable(KEY)).toBe(true);
 		await vi.advanceTimersByTimeAsync(TTL);
+		expect(ledger.servable(KEY)).toBe(false);
+	});
+
+	test("a dropped key whose replacement set rejects stays refused", async () => {
+		const policy: EvictionPolicy = {
+			...DEFAULT_EVICTION_POLICY,
+			maxDeleteAttempts: 1,
+			maxAbandonedKeys: 0,
+		};
+		const ledger = new ExpiryLedger(deleter("reject"), TTL, policy);
+		write(ledger, KEY, true);
+		await vi.advanceTimersByTimeAsync(TTL);
+
+		write(ledger, KEY, false);
+
+		// The store may still hold the given-up entry.
 		expect(ledger.servable(KEY)).toBe(false);
 	});
 
