@@ -24,16 +24,17 @@ the line of this text it comes from. Review this file; the Quint file is generat
 it and checked by the tools.
 
 The replay test (`src/memoize-async/memoize-async.quint.test.ts`) generates runs of the
-model with a fixed seed, plus one run per witness below, and plays each one, step by step,
-against the real `memoizeAsyncFn` with model-sized timings, checking after every step that
-the code is in the state the model predicts and that the first three rules below hold for
-the real cache (the fourth is about the code's records, which the replay does not see).
+model with a fixed seed, plus two runs per witness below (found under different step
+limits), and plays each one, step by step, against the real `memoizeAsyncFn` with
+model-sized timings, checking after every step that the code is in the state the model
+predicts and that the first three rules below hold for the real cache (the fourth is about
+the code's records, which the replay does not see).
 
 ## Why it exists
 
 The function's contract says an entry is served only while the write that stored it is
 younger than the TTL, and a stale eviction never removes a newer entry early. With an
-async cache that held only while the cache behaved. Six ways it broke are now fixed:
+async cache that held only while the cache behaved. Seven ways it broke are now fixed:
 
 - The write token that marks the latest entry was taken only after `await cache.set(...)`
   settled, so an earlier eviction timer firing while the set was in flight still matched
@@ -51,6 +52,10 @@ async cache that held only while the cache behaved. Six ways it broke are now fi
   (A first fix kept the newer write's claimed deadline instead, which inherited an
   already expired one after a rejection that followed an expiry, and left the key
   uncached for as long as rejections kept coming.)
+- A `get` that read the entry before its serving deadline but resolved after the
+  eviction had freed the key's record was judged by the deadline in force when it
+  resolved. With no record there is none, so the expired entry was served. (A flaw in the
+  first version of the read gate; the old code had no gate.)
 
 Each fix has its own switch below. One instance of the model turns them all on and must
 keep every rule; for each switch, one instance turns only that fix off and must break the
@@ -70,6 +75,8 @@ rule the fix is for, so no fix can stop mattering without the check noticing.
   and above TTL, so it can land after its key's first eviction)
 - MAX_TIME = 12 ms (the clock stops here)
 - MAX_WRITES = 3 (calls stop starting once this many write tokens were taken)
+- NO_DEADLINE = 1000 ms (later than the clock ever gets: the serving deadline of a key
+  with no record that is not refused)
 - CLAIM_TOKEN_BEFORE_SET: the write token is taken before the set is awaited, or only
   once it settles
 - ARM_EVICTION_ON_SET_FAILURE: a rejected set still schedules its eviction
@@ -83,6 +90,8 @@ rule the fix is for, so no fix can stop mattering without the check noticing.
 - ORDER_WRITES_AFTER_DELETES: a new write waits for the previous write's in-flight delete
 - HOLD_DEADLINE_FOR_LATE_WRITES: a write whose set resolves while an earlier rejected
   write may still land is served no longer than that write's value stays fresh
+- SNAPSHOT_READ_DEADLINE: a read is judged by the serving deadline in force when it
+  started, or (as the first version of the gate did) by the one in force when it resolves
 
 ## Variables
 
@@ -127,18 +136,27 @@ rule the fix is for, so no fix can stop mattering without the check noticing.
   LAND_WINDOW no landing comes that late, so no rule depends on it, and a read of a
   refused key with no record never finds an entry here; it keeps the model's verdicts,
   and the deadline a write of such a key claims, in step with the code's)
+- readDeadline: int = -1 (the serving deadline in force when the read in flight started)
+- read = empty (what the read in flight saw in the store, once it has read it)
+- readDone: bool = false (whether the read in flight has read the store yet)
 
 ## Actions
 
 - call
   - Guard: phase is Idle and nextToken <= MAX_WRITES
-  - Effect: phase = Getting (the code awaits `cache.get`)
+  - Effect: phase = Getting (the code awaits `cache.get`); readDeadline = the serving
+    deadline in force now: rec.expiresAt, or with no record NO_DEADLINE (-1 when the key
+    is refused); the read has not read the store yet
+- get reads
+  - Guard: phase is Getting and the read has not read the store yet
+  - Effect: read = store; it has read the store
 - get resolves
-  - Guard: phase is Getting
-  - Effect: a RealValue in the store is a hit when there is no record and the key is not
-    refused, or now < rec.expiresAt, or not GATE_READS; then phase = Idle (counted in
-    servedExpired if the entry's set was issued TTL or more ago). Anything else is a
-    miss, phase = Computing
+  - Guard: phase is Getting and the read has read the store
+  - Effect: a RealValue the read saw is a hit when now is before the deadline:
+    readDeadline when SNAPSHOT_READ_DEADLINE, otherwise the serving deadline in force
+    now; or always when not GATE_READS. Then phase = Idle (counted in servedExpired if
+    that entry's set was issued TTL or more ago). Anything else is a miss, phase =
+    Computing. The read is over: readDeadline = -1, read = empty, not read
 - method resolves r (r is NullValue or RealValue)
   - Guard: phase is Computing
   - Effect: when CLAIM_TOKEN_BEFORE_SET, the write claims the key: rec = a Live record
@@ -227,16 +245,24 @@ checking their negation and keeping the run that breaks it.
 
 - refused read in flight: a read is in flight while the key is refused and its record
   claimed a deadline already past (a write of a refused key with no record, whose set
-  rejected), and the store holds an entry: refused, rec.token != 0, rec.expiresAt < 0, the
-  store holds a RealValue, phase = Getting. The model refuses that read; the replay
-  resolves it after the run ends and checks that the code refuses it too.
+  rejected), and the store holds an entry the read has yet to reach: refused, rec.token !=
+  0, rec.expiresAt < 0, the store holds a RealValue, phase = Getting, the read has not
+  read the store. The model refuses that read; after the run ends, the replay has it read
+  the entry and resolve, and checks that the code refuses it too.
+- freed read in flight: a read saw an entry, the eviction has freed the record it started
+  under since (and the key is not refused, so there is no deadline now), and the deadline
+  in force when it started has passed: phase = Getting, the read has read the store, read
+  holds a RealValue, rec.token == 0, not refused, now >= readDeadline. The model refuses
+  that read, judging it by the deadline it started under; the replay resolves it after
+  the run ends and checks that the code refuses it too.
 
 Neither rule bounds how *late* an entry goes: an eviction that exists but runs long after
 the TTL satisfies them. The TTL's length is checked by the replay test instead. At every
 step it compares what the code exposes with the model: the clock, whether the store holds
 an entry and when the set that wrote it was issued, the phase of the call, whether the
-write has applied, whether a timer is pending, and the deletes in flight; and every read's
-hit or miss against the model's serving deadline. It does not see the ledger's records
+write has applied, whether a timer is pending, the deletes in flight, and whether the read
+in flight has reached the store and what it found there; and every read's hit or miss
+against the model's serving deadline. It does not see the ledger's records
 directly.
 
 ## Considerations
@@ -281,8 +307,3 @@ directly.
   code's off: a delete stays in flight until the model settles it, and the next write
   stops waiting after ORDER_WAIT, which is the same state the code's deadline leads to.
 - A delete that reported failure but still lands later (see "store evicts on its own").
-- A `get` that reads the store before it resolves. Here a get reads and is judged at once,
-  when it resolves. The code takes the serving deadline before it calls `get` and judges
-  the result by it when the `get` resolves, so a read that overlapped a successful
-  eviction (which frees the record) is still refused past that deadline; the unit tests
-  cover that interleaving.

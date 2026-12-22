@@ -70,26 +70,61 @@ const MODEL_POLICY: EvictionPolicy = {
 };
 const SEED = "1";
 const MAX_STEPS = 40;
-/** Runs generated per test run; quint writes them in about four seconds. */
-const GENERATED_RUNS = 1000;
+/** Runs generated per test run; quint writes them in about fifteen seconds. */
+const GENERATED_RUNS = 2000;
 /** The first this-many generated runs are replayed whatever they reach. */
 const SAMPLED_RUNS = 100;
 /**
- * Seeds of the witness runs (see "Witnesses" in the plain-text model). Quint's seeds 1, 5
- * and 7 reach the witness by the same run here; seed 3 reaches it by another.
+ * A witness (see "Witnesses" in the plain-text model): a state random runs reach too
+ * rarely, and the steps the model takes from it, the last of which refuses a read.
  */
-const WITNESS_SEEDS = ["1", "3"] as const;
-/** Runs Quint samples per witness seed before giving up; it needs a few hundred. */
+interface Witness {
+	readonly name: string;
+	/** The model's `val` that negates the witness state. */
+	readonly invariant: string;
+	/**
+	 * Step limits to search under, one run each. Quint's seed makes no difference to the
+	 * run it finds (for the refused-read witness, seeds 1, 2, 3, 4, 5, 7, 11, 42 and 1000
+	 * found the same one; for the freed-read witness, seeds 1, 3, 5, 7 and 9 did), but
+	 * each of these limits finds a different run.
+	 */
+	readonly stepLimits: readonly number[];
+	readonly reached: (state: ModelState) => boolean;
+	readonly next: (last: ModelState) => readonly ModelState[];
+}
+
+const WITNESSES: readonly Witness[] = [
+	{
+		name: "refused",
+		invariant: "noRefusedReadInFlight",
+		stepLimits: [30, MAX_STEPS],
+		reached: refusedReadInFlight,
+		// The read reaches the store and finds the entry, then resolves and is refused.
+		next: (last) => {
+			const read: ModelState = { ...last, action: "getReads", read: last.store, readDone: true };
+			return [read, { ...read, action: "getResolves", phase: "Computing" }];
+		},
+	},
+	{
+		name: "freed",
+		invariant: "noFreedReadInFlight",
+		stepLimits: [30, MAX_STEPS],
+		reached: freedReadInFlight,
+		// The read resolves and is refused.
+		next: (last) => [{ ...last, action: "getResolves", phase: "Computing" }],
+	},
+];
+/** Runs Quint samples per witness search before giving up; it needs a few hundred. */
 const WITNESS_SAMPLES = 100_000;
 const GENERATION_TIMEOUT_MS = 120_000;
 const KEY = "key";
 
 /**
- * Ask Quint for a run that reaches the refused-read witness. It checks the witness's
- * negation, and on breaking it exits with status 1, reports a violation and writes the
- * run that broke it. Any other outcome, including no run reaching it, is an error.
+ * Ask Quint for a run that reaches a witness. It checks the witness's negation, and on
+ * breaking it exits with status 1, reports a violation and writes the run that broke it.
+ * Any other outcome, including no run reaching it, is an error.
  */
-function generateWitness(dir: string, seed: string): void {
+function generateWitness(dir: string, witness: Witness, steps: number): void {
 	try {
 		execFileSync(
 			QUINT,
@@ -101,16 +136,16 @@ function generateWitness(dir: string, seed: string): void {
 				"--backend",
 				"typescript",
 				"--invariant",
-				"noRefusedReadInFlight",
+				witness.invariant,
 				"--mbt",
 				"--seed",
-				seed,
+				SEED,
 				"--max-samples",
 				String(WITNESS_SAMPLES),
 				"--max-steps",
-				String(MAX_STEPS),
+				String(steps),
 				"--out-itf",
-				join(dir, `witness_${seed}_{seq}.itf.json`),
+				join(dir, `witness_${witness.name}_${steps}_{seq}.itf.json`),
 			],
 			{ stdio: "pipe", timeout: GENERATION_TIMEOUT_MS },
 		);
@@ -126,7 +161,7 @@ function generateWitness(dir: string, seed: string): void {
 		}
 		throw error;
 	}
-	throw new Error(`no run reached the refused-read witness at seed ${seed}`);
+	throw new Error(`no run of up to ${steps} steps reached the ${witness.name} witness`);
 }
 
 const traceDir = mkdtempSync(join(tmpdir(), "memoize-async-quint-"));
@@ -156,7 +191,9 @@ try {
 		],
 		{ stdio: "pipe", timeout: GENERATION_TIMEOUT_MS },
 	);
-	for (const seed of WITNESS_SEEDS) generateWitness(traceDir, seed);
+	for (const witness of WITNESSES) {
+		for (const steps of witness.stepLimits) generateWitness(traceDir, witness, steps);
+	}
 } catch (error) {
 	// afterAll is never registered when module evaluation throws; clean up here.
 	rmSync(traceDir, { recursive: true, force: true });
@@ -230,6 +267,12 @@ interface ModelState {
 	readonly deletes: readonly Delete[];
 	readonly landings: readonly Landing[];
 	readonly refused: boolean;
+	/** The serving deadline in force when the read in flight started. */
+	readonly readDeadline: number;
+	/** What the read in flight saw in the store, once it has read it. */
+	readonly read: Stored;
+	/** Whether the read in flight has read the store yet. */
+	readonly readDone: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -313,6 +356,7 @@ function decodeState(raw: unknown): ModelState {
 	if (typeof action !== "string") throw new TypeError("state is missing mbt::actionTaken");
 	const picks = raw["mbt::nondetPicks"];
 	const store = variable(raw, "store");
+	const read = variable(raw, "read");
 	const rec = variable(raw, "rec");
 	return {
 		action,
@@ -337,6 +381,13 @@ function decodeState(raw: unknown): ModelState {
 			stage: decodeTag(field(rec, "stage"), STAGES),
 		},
 		refused: decodeBool(variable(raw, "refused")),
+		readDeadline: decodeInt(variable(raw, "readDeadline")),
+		read: {
+			entry: decodeEntry(field(read, "entry")),
+			at: decodeInt(field(read, "at")),
+			unknown: decodeBool(field(read, "unknown")),
+		},
+		readDone: decodeBool(variable(raw, "readDone")),
 		timers: decodeSet(variable(raw, "timers"), decodeTimer),
 		deletes: decodeSet(variable(raw, "deletes"), decodeDelete),
 		landings: decodeSet(variable(raw, "landings"), decodeLanding),
@@ -360,14 +411,33 @@ const runs: ReadonlyMap<string, readonly ModelState[]> = new Map(
 	traceFiles.map((file) => [file, loadRun(file)] as const),
 );
 
-/** The refused-read witness: a read in flight that the model will refuse. */
+/**
+ * The refused-read witness: a read in flight, not yet at the store, that will find a
+ * non-null entry the model refuses.
+ */
 function refusedReadInFlight(state: ModelState): boolean {
 	return (
 		state.refused &&
 		state.rec.token !== 0 &&
 		state.rec.expiresAt < 0 &&
 		state.store.entry === "RealValue" &&
-		state.phase === "Getting"
+		state.phase === "Getting" &&
+		!state.readDone
+	);
+}
+
+/**
+ * The freed-read witness: a read in flight that saw a non-null entry, under a record the
+ * eviction has freed since (with no deadline now), past the deadline it started under.
+ */
+function freedReadInFlight(state: ModelState): boolean {
+	return (
+		state.phase === "Getting" &&
+		state.readDone &&
+		state.read.entry === "RealValue" &&
+		state.rec.token === 0 &&
+		!state.refused &&
+		state.now >= state.readDeadline
 	);
 }
 
@@ -380,9 +450,9 @@ type StepTest = (before: ModelState, after: ModelState) => boolean;
 
 /**
  * An interleaving a fix is about. At seed 1, at least twice `min` of the replayed runs
- * reach each (and at seeds 3 and 5 too; Quint's seeds 2 and 4 repeat 1 and 3); below
- * `min`, the replay has stopped exercising that fix and its guard test says so. Every
- * run that reaches a `rare` one is replayed.
+ * reach each, and at seeds 3 and 5 too (Quint's seeds are not independent: some give
+ * the same runs); below `min`, the replay has stopped exercising that fix and its guard
+ * test says so. Every run that reaches a `rare` one is replayed.
  */
 interface Interleaving {
 	readonly name: string;
@@ -398,7 +468,7 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 		// in-flight write has claimed rec.token, so that is rec.token - 1) falls due. Code
 		// that took the token only once the set settled would delete the fresh value.
 		name: "a stale eviction falls due under an applied, in-flight set",
-		min: 6,
+		min: 4,
 		rare: true,
 		step: (before, after) =>
 			after.action === "tick" &&
@@ -409,16 +479,33 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "a read refuses a non-null entry past its serving deadline",
-		min: 51,
+		min: 83,
 		rare: true,
 		step: (before, after) =>
 			after.action === "getResolves" &&
-			before.store.entry === "RealValue" &&
+			before.read.entry === "RealValue" &&
+			after.phase === "Computing",
+	},
+	{
+		// The read snapshot: a read saw a non-null entry, and by the time it resolves the
+		// eviction has freed the record (the key is not refused, so there is no deadline
+		// now), but the deadline in force when the read started has passed. Code that took
+		// the deadline when the read resolved would serve the expired entry. Random runs
+		// rarely reach it, so the freed-read witness checks it too.
+		name: "a read resolves after the record it started under was freed",
+		min: 1,
+		rare: true,
+		step: (before, after) =>
+			after.action === "getResolves" &&
+			before.read.entry === "RealValue" &&
+			before.rec.token === 0 &&
+			!before.refused &&
+			before.now >= before.readDeadline &&
 			after.phase === "Computing",
 	},
 	{
 		name: "a failed delete of the latest write is retried",
-		min: 114,
+		min: 157,
 		rare: false,
 		step: (before, after) =>
 			after.action === "deleteRejects" &&
@@ -427,13 +514,13 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "an eviction is given up",
-		min: 46,
+		min: 51,
 		rare: false,
 		step: (before, after) => before.rec.stage !== "Abandoned" && after.rec.stage === "Abandoned",
 	},
 	{
 		name: "a second sweep starts",
-		min: 10,
+		min: 26,
 		rare: true,
 		step: (before, after) =>
 			after.action === "tick" &&
@@ -442,26 +529,26 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 	},
 	{
 		name: "a rejected write lands after its key's first eviction",
-		min: 1,
+		min: 3,
 		rare: true,
 		step: (_before, after) => after.action === "land" && after.rec.stage === "Sweeping",
 	},
 	{
 		name: "a write waits for an in-flight delete",
-		min: 93,
+		min: 131,
 		rare: true,
 		step: (before, after) => before.phase !== "Waiting" && after.phase === "Waiting",
 	},
 	{
 		name: "a write stops waiting for a delete that is taking too long",
-		min: 9,
+		min: 17,
 		rare: true,
 		step: (before, after) =>
 			after.action === "tick" && before.phase === "Waiting" && after.phase === "Setting",
 	},
 	{
 		name: "an overdue delete applies",
-		min: 1,
+		min: 4,
 		rare: true,
 		step: (_before, after) => after.action === "deleteApplies" && after.picks.d?.overdue === true,
 	},
@@ -469,14 +556,14 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 		// The hold: the write's set resolves while an earlier rejected write may still
 		// land on top of it, and that write's value expires before this one's would.
 		name: "a write succeeds while an earlier rejected write may still land",
-		min: 33,
+		min: 44,
 		rare: false,
 		step: (before, after) =>
 			after.action === "setResolves" && after.rec.expiresAt < before.rec.issuedAt + TTL_MS,
 	},
 	{
 		name: "a key is refused once a record that owed a sweep is freed",
-		min: 4,
+		min: 5,
 		rare: true,
 		step: (before, after) => !before.refused && after.refused,
 	},
@@ -485,7 +572,7 @@ const INTERLEAVINGS: readonly Interleaving[] = [
 		// past. That a read of what its rejected set leaves behind is then refused is
 		// checked by the witness runs, which random runs reach too rarely.
 		name: "a write claims a refused key that has no write on record",
-		min: 2,
+		min: 3,
 		rare: true,
 		step: (before, after) => before.rec.token === 0 && before.refused && after.rec.token !== 0,
 	},
@@ -555,6 +642,16 @@ interface Arrival {
 	readonly unknown: boolean;
 }
 
+/** A `get` the code awaits, and what it read once the run has it reach the store. */
+interface PendingGet {
+	readonly resolve: (value: string | null) => void;
+	readonly read?: {
+		readonly value: string | null;
+		readonly entry: Entry;
+		readonly arrival: Arrival | undefined;
+	};
+}
+
 /** Let every pending promise continuation run (the fake clock does not move). */
 async function drainMicrotasks(): Promise<void> {
 	for (let i = 0; i < 25; i++) await Promise.resolve();
@@ -575,7 +672,7 @@ function startedDeletes(before: ModelState, after: ModelState): string[] {
 function createSystem() {
 	const backing = new Map<string, string | null>();
 	let arrival: Arrival | undefined;
-	let pendingGet: (() => void) | undefined;
+	let pendingGet: PendingGet | undefined;
 	let pendingSet: PendingSet | undefined;
 	let pendingMethod: Deferred<string | null> | undefined;
 	let setApplied = false;
@@ -588,9 +685,9 @@ function createSystem() {
 	const queuedLandings = new Map<number, QueuedLanding>();
 
 	const cache: AsyncCache<string | null> = {
-		get: (key) =>
+		get: () =>
 			new Promise((resolve) => {
-				pendingGet = () => resolve(backing.get(key) ?? null);
+				pendingGet = { resolve };
 			}),
 		set: (_key, value) => {
 			const settle = deferred<void>();
@@ -663,16 +760,28 @@ function createSystem() {
 				);
 				break;
 			}
+			case "getReads": {
+				// The get reaches the store now, and resolves with what it saw later.
+				const get = take(pendingGet, "a get");
+				pendingGet = {
+					...get,
+					read: { value: backing.get(KEY) ?? null, entry: storeEntry(), arrival },
+				};
+				break;
+			}
 			case "getResolves": {
-				const resolveGet = take(pendingGet, "a get");
+				const get = take(pendingGet, "a get");
+				const read = take(get.read, "a get that has read the store");
 				pendingGet = undefined;
-				resolveGet();
+				get.resolve(read.value);
 				await drainMicrotasks();
 				// The rule `neverServeExpired`, on the real cache: a hit serves an entry
-				// younger than the TTL.
+				// younger than the TTL (the entry the get read, whatever the store holds now).
 				if (phase() === "Idle") {
-					expect(arrival, "a hit with nothing in the store").toBeDefined();
-					expect(Date.now() - (arrival?.at ?? 0), "served an expired entry").toBeLessThan(TTL_MS);
+					expect(read.arrival, "a hit on an entry the get did not see").toBeDefined();
+					expect(Date.now() - (read.arrival?.at ?? 0), "served an expired entry").toBeLessThan(
+						TTL_MS,
+					);
 				}
 				break;
 			}
@@ -787,6 +896,8 @@ function createSystem() {
 			storeIssuedAt: arrival?.at ?? -1,
 			phase: phase(),
 			setApplied,
+			readDone: pendingGet?.read !== undefined,
+			readEntry: pendingGet?.read?.entry ?? "Absent",
 			timersPending: vi.getTimerCount() > 0,
 			deletesInFlight: inFlightDeletes.size,
 		};
@@ -841,6 +952,8 @@ async function replay(states: readonly ModelState[], system: ReplaySystem): Prom
 			storeIssuedAt: state.store.at,
 			phase: state.phase,
 			setApplied: state.setApplied,
+			readDone: state.readDone,
+			readEntry: state.read.entry,
 			timersPending: state.timers.length > 0 || state.phase === "Waiting",
 			deletesInFlight: state.deletes.length,
 		});
@@ -872,11 +985,19 @@ test.each(replayed)("%s: the code follows the model and keeps its rules", async 
 	expectOnlyEvictionFailuresLogged();
 });
 
-test("quint reached every witness", () => {
-	expect(witnessFiles).toHaveLength(WITNESS_SEEDS.length);
-	for (const file of witnessFiles) {
+/** The witness a witness run was generated for. */
+function witnessOf(file: string): Witness {
+	const witness = WITNESSES.find((w) => file.startsWith(`witness_${w.name}_`));
+	if (witness === undefined) throw new Error(`${file} is not a witness run`);
+	return witness;
+}
+
+test.each(WITNESSES.map((w) => [w.name, w] as const))("quint reached the %s witness", (_, w) => {
+	const files = witnessFiles.filter((file) => witnessOf(file) === w);
+	expect(files).toHaveLength(w.stepLimits.length);
+	for (const file of files) {
 		const last = runs.get(file)?.at(-1);
-		expect(last !== undefined && refusedReadInFlight(last), file).toBe(true);
+		expect(last !== undefined && w.reached(last), file).toBe(true);
 	}
 });
 
@@ -889,8 +1010,12 @@ test.each(witnessFiles)(
 		const last = states.at(-1);
 		if (last === undefined) throw new Error(`${file} has no states`);
 
-		// The model's next step: the read resolves and is refused, so the method runs again.
-		await system.perform(last, { ...last, action: "getResolves", phase: "Computing" });
+		// The model's next steps, which end with the read refused, so the method runs again.
+		let before = last;
+		for (const step of witnessOf(file).next(last)) {
+			await system.perform(before, step);
+			before = step;
+		}
 
 		expect(system.observe().phase).toBe("Computing");
 		expectOnlyEvictionFailuresLogged();

@@ -140,6 +140,7 @@ const CHECKS = [
 	{ model: MEMOIZE_ASYNC, main: "noInherit", invariant: "noImmortalEntry", expect: "violated" },
 	{ model: MEMOIZE_ASYNC, main: "noOrdering", invariant: "noEarlyEviction", expect: "violated" },
 	{ model: MEMOIZE_ASYNC, main: "noHold", invariant: "neverServeExpired", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "noSnapshot", invariant: "neverServeExpired", expect: "violated" },
 ];
 
 /**

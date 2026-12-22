@@ -41,6 +41,9 @@ module memoizeAsync {
   //   rejected write may still land is served no longer than that write's value stays
   //   fresh
   const HOLD_DEADLINE_FOR_LATE_WRITES: bool
+  // - SNAPSHOT_READ_DEADLINE: a read is judged by the serving deadline in force when it
+  //   started, or (as the old code did) by the one in force when it resolves
+  const SNAPSHOT_READ_DEADLINE: bool
 
   // - TTL = 3 ms
   pure val TTL = 3
@@ -61,6 +64,9 @@ module memoizeAsync {
   pure val MAX_TIME = 12
   // - MAX_WRITES = 3 (calls stop starting once this many write tokens were taken)
   pure val MAX_WRITES = 3
+  // - NO_DEADLINE = 1000 ms (later than the clock ever gets: the serving deadline of a
+  //   key with no record that is not refused)
+  pure val NO_DEADLINE = 1000
 
   // - entry: Absent | NullValue | RealValue
   type Entry = Absent | NullValue | RealValue
@@ -132,6 +138,13 @@ module memoizeAsync {
   //   model's verdicts, and the deadline a write of such a key claims, in step with the
   //   code's)
   var refused: bool
+  // - readDeadline: int = -1 (the serving deadline in force when the read in flight
+  //   started)
+  var readDeadline: int
+  // - read = empty (what the read in flight saw in the store, once it has read it)
+  var read: Stored
+  // - readDone: bool = false (whether the read in flight has read the store yet)
+  var readDone: bool
 
   pure def isSetting(p: Phase): bool = match p {
     | Setting(_) => true
@@ -171,6 +184,10 @@ module memoizeAsync {
 
   val nextTokenAfterSettle: int = if (CLAIM_TOKEN_BEFORE_SET) nextToken else nextToken + 1
 
+  // The serving deadline in force now: the record's, or with no record on file, none
+  // at all unless the key is refused (then already past).
+  val servingDeadline = if (rec.token != 0) rec.expiresAt else if (refused) -1 else NO_DEADLINE
+
   action init = all {
     now' = 0,
     store' = EMPTY,
@@ -186,33 +203,60 @@ module memoizeAsync {
     servedExpired' = 0,
     earlyEvictions' = 0,
     refused' = false,
+    readDeadline' = -1,
+    read' = EMPTY,
+    readDone' = false,
   }
 
   // - call
   //   - Guard: phase is Idle and nextToken <= MAX_WRITES
-  //   - Effect: phase = Getting (the code awaits `cache.get`)
+  //   - Effect: phase = Getting (the code awaits `cache.get`); readDeadline = the serving
+  //     deadline in force now: rec.expiresAt, or with no record NO_DEADLINE (-1 when the
+  //     key is refused); the read has not read the store yet
   action call = all {
     phase == Idle,
     nextToken <= MAX_WRITES,
     phase' = Getting,
+    readDeadline' = servingDeadline,
+    read' = EMPTY,
+    readDone' = false,
     now' = now, store' = store, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
     servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
   }
 
+  // - get reads
+  //   - Guard: phase is Getting and the read has not read the store yet
+  //   - Effect: read = store; it has read the store
+  action getReads = all {
+    phase == Getting,
+    not(readDone),
+    read' = store,
+    readDone' = true,
+    now' = now, store' = store, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt,
+    rec' = rec, wait' = wait, nextToken' = nextToken, timers' = timers, deletes' = deletes,
+    landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions,
+    refused' = refused, readDeadline' = readDeadline,
+  }
+
   // - get resolves
-  //   - Guard: phase is Getting
-  //   - Effect: a RealValue in the store is a hit when there is no record and the key
-  //     is not refused, or now < rec.expiresAt, or not GATE_READS; then phase = Idle
-  //     (counted in servedExpired if the entry's set was issued TTL or more ago).
-  //     Anything else is a miss, phase = Computing
+  //   - Guard: phase is Getting and the read has read the store
+  //   - Effect: a RealValue the read saw is a hit when now is before the deadline:
+  //     readDeadline when SNAPSHOT_READ_DEADLINE, otherwise the serving deadline in force
+  //     now; or always when not GATE_READS. Then phase = Idle (counted in servedExpired
+  //     if that entry's set was issued TTL or more ago). Anything else is a miss, phase =
+  //     Computing. The read is over: readDeadline = -1, read = empty, not read
   action getResolves = {
-    val gateOpen = (rec.token == 0 and not(refused)) or now < rec.expiresAt or not(GATE_READS)
-    val hit = store.entry == RealValue and gateOpen
+    val deadline = if (SNAPSHOT_READ_DEADLINE) readDeadline else servingDeadline
+    val hit = read.entry == RealValue and (now < deadline or not(GATE_READS))
     all {
       phase == Getting,
+      readDone,
       phase' = if (hit) Idle else Computing,
-      servedExpired' = if (hit and now >= store.at + TTL) servedExpired + 1 else servedExpired,
+      servedExpired' = if (hit and now >= read.at + TTL) servedExpired + 1 else servedExpired,
+      readDeadline' = -1,
+      read' = EMPTY,
+      readDone' = false,
       now' = now, store' = store, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
       nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
       earlyEvictions' = earlyEvictions, refused' = refused,
@@ -237,6 +281,7 @@ module memoizeAsync {
       setIssuedAt' = if (waits) -1 else now,
       now' = now, store' = store, timers' = timers, deletes' = deletes,
       landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+      readDeadline' = readDeadline, read' = read, readDone' = readDone,
     }
   }
 
@@ -249,6 +294,7 @@ module memoizeAsync {
     now' = now, store' = store, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
     servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+    readDeadline' = readDeadline, read' = read, readDone' = readDone,
   }
 
   // - set applies
@@ -262,6 +308,7 @@ module memoizeAsync {
     now' = now, setIssuedAt' = setIssuedAt, phase' = phase, rec' = rec, wait' = wait, nextToken' = nextToken,
     timers' = timers, deletes' = deletes, landings' = landings,
     servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+    readDeadline' = readDeadline, read' = read, readDone' = readDone,
   }
 
   // - set resolves
@@ -285,6 +332,7 @@ module memoizeAsync {
       setApplied' = false,
       now' = now, store' = store, wait' = wait, deletes' = deletes, landings' = landings,
       servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+      readDeadline' = readDeadline, read' = read, readDone' = readDone,
     }
   }
 
@@ -314,6 +362,7 @@ module memoizeAsync {
     setApplied' = false,
     now' = now, wait' = wait, deletes' = deletes,
     servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+    readDeadline' = readDeadline, read' = read, readDone' = readDone,
   }
 
   // - a rejected write lands
@@ -327,6 +376,7 @@ module memoizeAsync {
     now' = now, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes,
     servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+    readDeadline' = readDeadline, read' = read, readDone' = readDone,
   }
 
   // - store evicts on its own
@@ -338,6 +388,7 @@ module memoizeAsync {
     now' = now, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
     nextToken' = nextToken, timers' = timers, deletes' = deletes, landings' = landings,
     servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+    readDeadline' = readDeadline, read' = read, readDone' = readDone,
   }
 
   // - delete applies d
@@ -354,6 +405,7 @@ module memoizeAsync {
       deletes' = deletes.exclude(Set(d)).union(Set(d.with("applied", true))),
       earlyEvictions' = if (early) earlyEvictions + 1 else earlyEvictions,
       refused' = refused,
+      readDeadline' = readDeadline, read' = read, readDone' = readDone,
       now' = now, phase' = phase, setApplied' = setApplied, setIssuedAt' = setIssuedAt, rec' = rec, wait' = wait,
       nextToken' = nextToken, timers' = timers, landings' = landings,
       servedExpired' = servedExpired,
@@ -380,6 +432,7 @@ module memoizeAsync {
       else if (released and CLAIM_TOKEN_BEFORE_SET) rec.with("issuedAt", now)
       else rec,
       refused' = if (mine and not(sweeps) and rec.owesSweep) true else refused,
+      readDeadline' = readDeadline, read' = read, readDone' = readDone,
       timers' = if (sweeps) timers.union(Set({ token: rec.token, due: now + SWEEP, attempt: 0 })) else timers,
       phase' = if (released) Setting(written(phase)) else phase,
       wait' = if (released) NO_WAIT else wait,
@@ -415,6 +468,7 @@ module memoizeAsync {
       setIssuedAt' = if (released) now else setIssuedAt,
       now' = now, store' = store, setApplied' = setApplied, nextToken' = nextToken,
       landings' = landings, servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+      readDeadline' = readDeadline, read' = read, readDone' = readDone,
     }
   }
 
@@ -443,11 +497,13 @@ module memoizeAsync {
       landings' = landings.filter(l => l.until >= later),
       store' = store, setApplied' = setApplied, nextToken' = nextToken,
       servedExpired' = servedExpired, earlyEvictions' = earlyEvictions, refused' = refused,
+      readDeadline' = readDeadline, read' = read, readDone' = readDone,
     }
   }
 
   action step = any {
     call,
+    getReads,
     getResolves,
     nondet r = oneOf(Set(NullValue, RealValue))
     methodResolves(r),
@@ -503,9 +559,21 @@ module memoizeAsync {
   val safety = neverServeExpired and noEarlyEviction and noImmortalEntry and noStrandedRecord
 
   // - refused read in flight: refused, rec.token != 0, rec.expiresAt < 0, the store holds a
-  //   RealValue, phase = Getting (noRefusedReadInFlight is its negation)
+  //   RealValue, phase = Getting, the read has not read the store (noRefusedReadInFlight
+  //   is its negation)
   val noRefusedReadInFlight = not(
     refused and rec.token != 0 and rec.expiresAt < 0 and store.entry == RealValue and phase == Getting
+      and not(readDone)
+  )
+
+  // - freed read in flight: the read has read a RealValue, the record it started under was
+  //   freed since (rec.token == 0, the key is not refused, so there is no deadline now),
+  //   and the deadline in force when it started has passed: phase = Getting, the read has
+  //   read the store, read holds a RealValue, now >= readDeadline (noFreedReadInFlight is
+  //   its negation)
+  val noFreedReadInFlight = not(
+    phase == Getting and readDone and read.entry == RealValue and rec.token == 0 and not(refused)
+      and now >= readDeadline
   )
 }
 
@@ -520,6 +588,7 @@ module fixed {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -534,6 +603,7 @@ module original {
     INHERIT_SWEEP = false,
     ORDER_WRITES_AFTER_DELETES = false,
     HOLD_DEADLINE_FOR_LATE_WRITES = false,
+    SNAPSHOT_READ_DEADLINE = false,
   ).*
 }
 
@@ -551,6 +621,7 @@ module claimLate {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -565,6 +636,7 @@ module noArmOnFailure {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -579,6 +651,7 @@ module noGate {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -593,6 +666,7 @@ module noRetry {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -607,6 +681,7 @@ module noSweep {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -622,6 +697,7 @@ module noInherit {
     INHERIT_SWEEP = false,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -636,6 +712,7 @@ module noOrdering {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = false,
     HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = true,
   ).*
 }
 
@@ -651,5 +728,23 @@ module noHold {
     INHERIT_SWEEP = true,
     ORDER_WRITES_AFTER_DELETES = true,
     HOLD_DEADLINE_FOR_LATE_WRITES = false,
+    SNAPSHOT_READ_DEADLINE = true,
+  ).*
+}
+
+// No read snapshot: a read is judged by the deadline in force when it resolves. A read
+// that saw a fresh entry and resolves after the eviction freed its record is served
+// with no deadline, past the entry's TTL.
+module noSnapshot {
+  import memoizeAsync(
+    CLAIM_TOKEN_BEFORE_SET = true,
+    ARM_EVICTION_ON_SET_FAILURE = true,
+    GATE_READS = true,
+    RETRY_FAILED_DELETES = true,
+    SWEEP_FAILED_WRITES = true,
+    INHERIT_SWEEP = true,
+    ORDER_WRITES_AFTER_DELETES = true,
+    HOLD_DEADLINE_FOR_LATE_WRITES = true,
+    SNAPSHOT_READ_DEADLINE = false,
   ).*
 }

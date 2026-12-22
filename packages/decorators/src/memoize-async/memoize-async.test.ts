@@ -534,4 +534,34 @@ describe("memoizeAsyncFn TTL with an async cache that misbehaves", () => {
 
 		expect(calls).toBe(2);
 	});
+
+	test("a TTL of 0 or less never reads or writes the cache, yet shares one computation", async () => {
+		// Arrange: a shared store another client prefilled.
+		const store = new Map<string, string>([["k", "prefilled"]]);
+		const cache = asyncCache(store);
+		const get = vi.spyOn(cache, "get");
+		const set = vi.spyOn(cache, "set");
+		let calls = 0;
+
+		for (const expirationTimeMs of [0, -1]) {
+			const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+				cache,
+				expirationTimeMs,
+				keyResolver: () => "k",
+			});
+
+			// Act: two concurrent calls.
+			const [first, second] = await Promise.all([fn(), fn()]);
+
+			// Assert: one computation, shared.
+			expect(first).toBe(`v${calls}`);
+			expect(second).toBe(first);
+		}
+
+		// Assert: nothing was read, and nothing reached the store for others to see.
+		expect(calls).toBe(2);
+		expect(get).not.toHaveBeenCalled();
+		expect(set).not.toHaveBeenCalled();
+		expect(store.get("k")).toBe("prefilled");
+	});
 });

@@ -45,6 +45,8 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  * - A resolved value of `null`/`undefined` is treated as a miss on the next read
  *   (the cache lookup gates on `!= null`), so such results are recomputed rather
  *   than served from cache.
+ * - An `expirationTimeMs` of 0 or less caches nothing: the cache is neither read
+ *   nor written, and concurrent calls still share one computation.
  * - With `expirationTimeMs`, a cached entry is served only while the write that
  *   stored it is younger than the TTL, counted from just before its `set` was
  *   issued. This holds even when the cache misbehaves: a `delete` that fails or
@@ -175,9 +177,16 @@ export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unkno
 	if (ttl !== undefined) {
 		assertFiniteTtl(ttl);
 	}
-	// Expiry bookkeeping exists only with a TTL; without one, entries never expire.
+	// A TTL of 0 or less caches nothing: the cache is neither read (an entry another
+	// client wrote would otherwise be served) nor written (it would be visible to other
+	// clients of a shared store until its eviction ran). Concurrent calls still share one
+	// computation.
+	const cachesNothing = ttl !== undefined && ttl <= 0;
+	// Expiry bookkeeping exists only with a positive TTL; without one, entries never expire.
 	const ledger =
-		ttl === undefined ? undefined : new ExpiryLedger(resolvedConfig.cache, ttl, policy);
+		ttl === undefined || cachesNothing
+			? undefined
+			: new ExpiryLedger(resolvedConfig.cache, ttl, policy);
 
 	return async function (this: unknown, ...args: A): Promise<D> {
 		const { keyResolver: rawKeyResolver } = resolvedConfig;
@@ -199,6 +208,8 @@ export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unkno
 		}
 
 		const prom = (async (): Promise<D> => {
+			if (cachesNothing) return originalMethod.apply(this, args);
+
 			// Single authoritative read. Awaiting `has()` and then `get()` separately
 			// races with expiry/eviction: a TTL `delete` (scheduled below) or a
 			// concurrent delete can run *between* the two awaits, turning a confirmed
