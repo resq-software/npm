@@ -123,9 +123,20 @@ export const parseResponse = Effect.fnUntraced(function* (
 				if (Option.isSome(textOption)) {
 					// The body arrived and is not JSON.
 					const text = textOption.value;
-					const contentType = Option.map(
-						HttpHeaders.get(response.headers, "content-type"),
-						(value) => messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
+					const rawContentType = HttpHeaders.get(response.headers, "content-type");
+					const contentType = Option.map(rawContentType, (value) =>
+						messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
+					);
+					// A header that is blank once cleaned is no content type. Decide that
+					// before capping: the cap appends "...", which is not blank.
+					const contentTypeField = Option.getOrUndefined(
+						Option.map(
+							Option.filter(
+								rawContentType,
+								(value) => messageExcerpt(value, Number.POSITIVE_INFINITY).trim() !== "",
+							),
+							(value) => messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
+						),
 					);
 					const snippet = messageExcerpt(text, Math.min(MESSAGE_SNIPPET_CHARS, maxBodyChars));
 					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${Option.getOrElse(contentType, () => "unknown")}, Body: ${snippet}`;
@@ -139,10 +150,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 							{
 								traceId,
 								kind: "parse",
-								// A blank header is no content type: leave the field out.
-								contentType: Option.getOrUndefined(
-									Option.filter(contentType, (value) => value.trim() !== ""),
-								),
+								contentType: contentTypeField,
 							},
 						),
 					);

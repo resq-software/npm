@@ -861,6 +861,26 @@ describe("retry decision characterisation", () => {
 			expect(error.message).toContain("Content-Type: , Body:");
 		});
 
+		it.each([200, 201, 500])(
+			"a parse failure with a content type of %i non-breaking spaces leaves it out",
+			async (length) => {
+				// Blank once cleaned, at any length: the cap's "..." must not count.
+				const scenario: Scenario = {
+					...only("a 2xx body that is not JSON"),
+					handler: (req) =>
+						respond(req, "<html>", {
+							status: 200,
+							headers: { "content-type": "\u00a0".repeat(length) },
+						}),
+				};
+				const { error } = await run(scenario, "retryNone");
+				expect(error.kind).toBe("parse");
+				expect(error instanceof FetcherError ? error.contentType : "not a FetcherError").toBe(
+					undefined,
+				);
+			},
+		);
+
 		it("a deadline that ends a stalled body reports the deadline, not the timeout", async () => {
 			const scenario: Scenario = {
 				...only("a stalled 2xx body"),
