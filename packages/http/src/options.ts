@@ -149,6 +149,39 @@ export const resolveValidationMode = (options: {
 	return { ok: false, message: `${expected}, got { errors: ${showValue(errors)} }` };
 };
 
+/** How a request body is sent: `FetcherOptions.bodyType` with its default applied. */
+export type BodyType = "json" | "text" | "form" | "raw" | "urlencoded";
+
+const BODY_TYPES: ReadonlyArray<string> = ["json", "text", "form", "raw", "urlencoded"];
+
+/**
+ * Checks the `bodyType` option and reads it once, inside a guard: a getter that
+ * throws is an invalid option rather than a defect, and one that answers
+ * differently later cannot change how the body is sent.
+ *
+ * @param options - The call's options; a missing `bodyType` means `"json"`.
+ * @returns The body type, or a message naming the option, what it accepts and
+ *   what it got.
+ */
+export const resolveBodyType = (options: {
+	readonly bodyType?: unknown;
+}):
+	| { readonly ok: true; readonly bodyType: BodyType }
+	| { readonly ok: false; readonly message: string } => {
+	const expected =
+		'Invalid option "bodyType": expected "json", "text", "form", "raw" or "urlencoded"';
+	let value: unknown;
+	try {
+		value = options.bodyType;
+	} catch {
+		return { ok: false, message: `${expected}, got a value that cannot be read` };
+	}
+	if (value === undefined) return { ok: true, bodyType: "json" };
+	return typeof value === "string" && BODY_TYPES.includes(value)
+		? { ok: true, bodyType: value as BodyType }
+		: { ok: false, message: `${expected}, got ${showValue(value)}` };
+};
+
 /**
  * Checks the `retryJitter` option.
  *

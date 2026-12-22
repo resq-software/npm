@@ -58,7 +58,7 @@ Core HTTP function. All convenience methods delegate to this.
 | `method` | `HttpMethod` | `"GET"` | HTTP method |
 | `options` | `FetcherOptions<T>` | `{}` | Request options |
 | `params` | `QueryParams` | -- | Query parameters |
-| `body` | `RequestBody` | -- | Request body (POST/PUT/PATCH only) |
+| `body` | `RequestBody` (`RawBody` with `bodyType: "raw"`, `UrlEncodedBody` with `"urlencoded"`) | -- | Request body (POST/PUT/PATCH only) |
 
 Returns `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`.
 
@@ -94,7 +94,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
 | `signal` | `AbortSignal` | -- | Cancels the call when it fires (see [Cancellation](#cancellation)) |
-| `bodyType` | `"json" \| "text" \| "form"` | `"json"` | Request body encoding (see [Request bodies](#request-bodies)). `"form"` requires a `FormData` body (fails fast otherwise) |
+| `bodyType` | `"json" \| "text" \| "form" \| "raw" \| "urlencoded"` | `"json"` | Request body encoding (see [Request bodies](#request-bodies)). A body the type does not send fails fast |
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
@@ -135,8 +135,11 @@ A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both m
 
 - `bodyType: "json"` (the default) sends `JSON.stringify(body)` as `application/json`.
 - `bodyType: "text"` sends `JSON.stringify` of an object or array, or `String(...)` of a primitive, as `text/plain`.
-- A `FormData` body is sent as multipart whatever `bodyType` says. Any `Content-Type` from `headers` or `originHeaders` is dropped for it: only the runtime knows the multipart boundary, and it adds `multipart/form-data; boundary=…` only when no content type is set.
-- A body that cannot be serialised (a cycle, a `BigInt`, a value with no JSON form) fails the call before anything is sent, with a `FetcherError` whose message is `Failed to serialize request body as JSON` (or `as text`) and whose `cause` is the original error. The message never quotes the body. The failure is `rejected` (reason `body-encoding`), so never retried, reports `attempt: 1` and is passed to `onError`, as is a `bodyType: "form"` call without a `FormData` body (reason `body-type-mismatch`).
+- `bodyType: "raw"` sends a `RawBody` as it is. A string goes as `text/plain`. An `ArrayBuffer`, typed array or `DataView` goes as `application/octet-stream`, and only the bytes a view covers are sent. A `Blob` or `File` goes with its own type, or `application/octet-stream` when it has none. Bytes are copied when the call runs, so every attempt sends the same ones even if the buffer changes later. A `Blob` is handed to the HTTP client as it is: `FetchHttpClient` and `BunHttpClient` stream it, while a client that cannot send a `Blob` needs the bytes instead.
+- `bodyType: "urlencoded"` sends a `UrlEncodedBody` as `application/x-www-form-urlencoded`. A `URLSearchParams` is sent as its own text. A flat record follows the `params` rules: `null` and `undefined` values are left out, an array repeats its key for each item it holds (holes and non-index properties are skipped, and the array is read by index, never through its iterator), and other values go through `String(...)`. It must be a plain object (or have a `null` prototype), and its values strings, numbers, booleans or arrays of them. The form is encoded when the call runs, so later changes are not sent.
+- `post`, `put`, `patch` and `fetcher` take a `RawBody` or `UrlEncodedBody` only with the `bodyType` that sends it, so in TypeScript bytes, a `Blob` or a `URLSearchParams` cannot reach the JSON encoder by mistake. A JSON-shaped value that the chosen type cannot send still type-checks and fails at run time, as a `bodyType: "form"` call without a `FormData` always has.
+- A `FormData` body is sent as multipart whatever `bodyType` says. Any `Content-Type` from `headers` or `originHeaders` is dropped for it: only the runtime knows the multipart boundary, and it adds `multipart/form-data; boundary=…` only when no content type is set. For every other body, a `Content-Type` in `headers` replaces the one the body type sets.
+- A body that cannot be serialised or read fails the call before anything is sent: a cycle, a `BigInt`, a value with no JSON form, a detached `ArrayBuffer`, or a record whose getter throws. The `FetcherError` has a fixed message, such as `Failed to serialize request body as JSON` (or `as text`), `Failed to read request body bytes` or `Failed to encode request body as a URL-encoded form`, and its `cause` is the original error. The message never quotes the body. The failure is `rejected` (reason `body-encoding`), so it is never retried, reports `attempt: 1` and is passed to `onError`. The same holds for a body that the `bodyType` does not send (reason `body-type-mismatch`), such as `"form"` without a `FormData`, or `"raw"` with a plain object. Any other `bodyType` value fails pre-flight with `invalid-option`, on every call (a `GET` too), including a getter that throws. The option is read once.
 
 ### Redirects
 

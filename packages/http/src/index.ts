@@ -63,9 +63,11 @@ export type {
 	HttpMethod,
 	JsonValue,
 	QueryParams,
+	RawBody,
 	RequestBody,
 	RetryContext,
 	RetryEvent,
+	UrlEncodedBody,
 	ValidationOptions,
 } from "./types.js";
 export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";

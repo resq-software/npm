@@ -438,24 +438,34 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * Encoding for a request body on `POST`/`PUT`/`PATCH`. `"json"` (default)
-	 * sends `JSON.stringify` of the body as `application/json`; `"text"` sends
-	 * `JSON.stringify` of objects or `String(...)` of primitives as `text/plain`;
-	 * `"form"` **requires** a {@link FormData} body and fails with
-	 * {@link FetcherError} otherwise. A `null` or `undefined` body means no body.
+	 * Encoding for a request body on `POST`/`PUT`/`PATCH`. A `null` or
+	 * `undefined` body means no body.
 	 *
-	 * A body that cannot be serialised (a cycle, a `BigInt`, a value with no JSON
-	 * form) fails the call before anything is sent with a final
-	 * {@link FetcherError}: `"Failed to serialize request body as JSON"` (or
-	 * `"as text"`), with the original error as `cause` and nothing of the body in
-	 * the message.
+	 * - `"json"` (default) sends `JSON.stringify` of the body as `application/json`.
+	 * - `"text"` sends `JSON.stringify` of objects or `String(...)` of primitives
+	 *   as `text/plain`.
+	 * - `"form"` **requires** a {@link FormData} body.
+	 * - `"raw"` sends a {@link RawBody} as it is: a string as `text/plain`, bytes
+	 *   as `application/octet-stream`, a `Blob` with its own type (or
+	 *   `application/octet-stream`). Bytes are copied when the call runs, so every
+	 *   attempt sends the same ones.
+	 * - `"urlencoded"` sends a {@link UrlEncodedBody} as
+	 *   `application/x-www-form-urlencoded`, read when the call runs.
+	 *
+	 * A body that does not fit its `bodyType` fails the call before anything is
+	 * sent (`body-type-mismatch`), as does one that cannot be serialised or read
+	 * (`body-encoding`: a cycle, a `BigInt`, a detached buffer, a getter that
+	 * throws), with the original error as `cause` and nothing of the body in the
+	 * message. Any other value of this option fails pre-flight
+	 * (`invalid-option`).
 	 *
 	 * A {@link FormData} body is always sent as multipart regardless of this
 	 * field, and any `Content-Type` set through {@link headers} or
 	 * {@link originHeaders} is dropped for it, so the runtime can add the
-	 * multipart boundary.
+	 * multipart boundary. For every other body, a `Content-Type` from
+	 * {@link headers} replaces the one the body type sets.
 	 */
-	bodyType?: "json" | "text" | "form";
+	bodyType?: "json" | "text" | "form" | "raw" | "urlencoded";
 	/**
 	 * Optional list of allowed hosts (e.g. `['api.example.com']` or `['*.example.com']`).
 	 * If provided, requests to other hosts fail with FetcherError.
@@ -512,11 +522,34 @@ export type JsonValue =
  * Represents a type-safe request body for HTTP methods that support a body.
  *
  * Either a JSON-serialisable value (encoded via `bodyType: "json"`/`"text"`) or
- * a {@link FormData} instance (encoded via `bodyType: "form"`). These are the
- * two shapes the request builder actually supports; other transport payloads
- * are intentionally excluded so the type never lies about what will be sent.
+ * a {@link FormData} instance (encoded via `bodyType: "form"`). Bytes, `Blob`s
+ * and `URLSearchParams` are typed separately ({@link RawBody},
+ * {@link UrlEncodedBody}) and accepted only with the `bodyType` that sends
+ * them, so they can never be JSON-encoded by mistake. A JSON-shaped value
+ * type-checks with any `bodyType`; one that `"form"`, `"raw"` or
+ * `"urlencoded"` cannot send fails before anything is sent.
  */
 export type RequestBody = JsonValue | FormData;
+/**
+ * A body `bodyType: "raw"` sends as it is: a string (`text/plain`), an
+ * `ArrayBuffer`, typed array or `DataView` (`application/octet-stream`, only the
+ * bytes the view covers), or a `Blob` or `File` (its own type, or
+ * `application/octet-stream`). Each can be sent again on a retry, unlike a
+ * stream.
+ *
+ * Bytes are copied when the call runs, so changing the buffer afterwards does
+ * not change what a later attempt sends. A `Blob` is handed to the HTTP client
+ * as it is: fetch-based clients (`FetchHttpClient`, `BunHttpClient`) stream it.
+ */
+export type RawBody = string | ArrayBuffer | ArrayBufferView | Blob;
+/**
+ * A body `bodyType: "urlencoded"` sends as `application/x-www-form-urlencoded`:
+ * a `URLSearchParams`, or a flat record encoded like {@link QueryParams}
+ * (`null` and `undefined` values left out, an array repeating its key for each
+ * item it holds, other values through `String(...)`). It is read when the call
+ * runs.
+ */
+export type UrlEncodedBody = URLSearchParams | QueryParams;
 /**
  * HTTP headers as a flat map of string names to single string values. Multi-value
  * headers are not modelled here — pass a pre-joined string. Header-name case is

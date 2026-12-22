@@ -23,11 +23,19 @@
  */
 
 import { assertNever } from "@resq-systems/types";
-import { HttpClientRequest } from "effect/http";
+import { HttpBody, HttpClientRequest } from "effect/http";
 import type { FetcherErrorReason } from "./errors.js";
-import type { FetcherOptions, HttpMethod, RequestBody } from "./types.js";
+import type { BodyType } from "./options.js";
+import type { HttpMethod, RawBody, RequestBody, UrlEncodedBody } from "./types.js";
 
 //#region Types
+
+/**
+ * Any body a call can carry; which ones are accepted depends on `bodyType`.
+ *
+ * @internal
+ */
+export type EncodableBody = RequestBody | RawBody | UrlEncodedBody;
 
 /**
  * A request with its body attached, or why the body could not be encoded.
@@ -57,8 +65,8 @@ export type EncodedRequest =
 export const encodeRequest = (
 	method: HttpMethod,
 	url: string,
-	body: RequestBody | undefined,
-	bodyType: NonNullable<FetcherOptions["bodyType"]>,
+	body: EncodableBody | undefined,
+	bodyType: BodyType,
 ): EncodedRequest => {
 	const request = buildRequest(method, url);
 	return body != null && (method === "POST" || method === "PUT" || method === "PATCH")
@@ -98,17 +106,22 @@ const serializeJson = (
  */
 const encodeBody = (
 	req: HttpClientRequest.HttpClientRequest,
-	body: RequestBody,
-	bodyType: NonNullable<FetcherOptions["bodyType"]>,
+	body: EncodableBody,
+	bodyType: BodyType,
 ): EncodedRequest => {
 	// Real FormData: safe to encode as multipart, regardless of bodyType.
-	if (body instanceof FormData) {
+	if (isFormData(body)) {
 		return { _tag: "Encoded", request: HttpClientRequest.bodyFormData(body)(req) };
 	}
-	// `body` is now narrowed to JsonValue. The remaining discriminant is `bodyType`;
-	// an exhaustive switch makes adding a future body type a compile error (via
-	// assertNever) rather than a silent JSON fallback.
+	// The remaining discriminant is `bodyType`; an exhaustive switch makes adding a
+	// future body type a compile error (via assertNever) rather than a silent JSON
+	// fallback. `body` is checked at run time by each case: the overloads keep a
+	// typed caller honest, but a JavaScript caller can pass anything.
 	switch (bodyType) {
+		case "raw":
+			return encodeRaw(req, body);
+		case "urlencoded":
+			return encodeUrlEncoded(req, body);
 		case "form":
 			// bodyType 'form' was requested but the body is not FormData. Fail fast
 			// rather than send a malformed body.
@@ -149,6 +162,251 @@ const encodeBody = (
 		default:
 			return assertNever(bodyType);
 	}
+};
+
+/** `application/x-www-form-urlencoded`, the content type of a URL-encoded body. */
+const FORM_URLENCODED = "application/x-www-form-urlencoded";
+
+const RAW_MISMATCH =
+	"bodyType 'raw' requires a string, ArrayBuffer, typed array, DataView or Blob body";
+const URLENCODED_MISMATCH =
+	"bodyType 'urlencoded' requires a URLSearchParams or a record of strings, numbers, booleans or arrays of them";
+
+/** Whether `body` is a `FormData`; `false` for a revoked `Proxy`, which throws even here. */
+const isFormData = (body: unknown): body is FormData => {
+	try {
+		return body instanceof FormData;
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * The getter `proto` defines for `key`, called on `target`. These are the
+ * built-in accessors, so a subclass or an own property of the body cannot
+ * change what is read, and each throws for a value of the wrong kind.
+ */
+const readIntrinsic = (proto: object, key: PropertyKey, target: object): unknown => {
+	const get = Object.getOwnPropertyDescriptor(proto, key)?.get;
+	if (get === undefined) throw new TypeError(`No built-in accessor for ${String(key)}`);
+	return Reflect.apply(get, target, []);
+};
+
+/** Whether the built-in accessor `proto` defines for `key` accepts `target` (its brand check). */
+const passesBrandCheck = (proto: object, key: PropertyKey, target: object): boolean => {
+	try {
+		readIntrinsic(proto, key, target);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+/** A fresh copy of `length` bytes of `buffer` from `offset`; throws for a detached buffer. */
+const copyBytes = (buffer: ArrayBufferLike, offset: number, length: number): Uint8Array => {
+	const copy = new Uint8Array(length);
+	copy.set(new Uint8Array(buffer, offset, length));
+	return copy;
+};
+
+/**
+ * Throws for a typed array that is out of bounds (its resizable buffer shrank
+ * below the range it covers) or detached. Its accessors report a length of 0
+ * there instead of throwing, which would send an empty body; the built-in
+ * `keys` method validates the view first, like every typed-array method.
+ */
+const assertTypedArrayReadable = (typedArrayPrototype: object, view: ArrayBufferView): void => {
+	const keys: unknown = Object.getOwnPropertyDescriptor(typedArrayPrototype, "keys")?.value;
+	if (typeof keys !== "function") throw new TypeError("No built-in typed array keys method");
+	Reflect.apply(keys, view, []);
+};
+
+/**
+ * A copy of the bytes a typed array or `DataView` covers. The buffer, offset and
+ * length come from the built-in accessors: a typed array's from
+ * `%TypedArray%.prototype` (whose `Symbol.toStringTag` getter answers
+ * `undefined` for anything else), a `DataView`'s from `DataView.prototype`,
+ * whose `byteLength` already throws for a view it cannot read.
+ */
+const copyView = (view: ArrayBufferView): Uint8Array => {
+	const typedArrayPrototype: object = Object.getPrototypeOf(Uint8Array.prototype);
+	const isTypedArray = readIntrinsic(typedArrayPrototype, Symbol.toStringTag, view) !== undefined;
+	if (isTypedArray) assertTypedArrayReadable(typedArrayPrototype, view);
+	const proto = isTypedArray ? typedArrayPrototype : DataView.prototype;
+	return copyBytes(
+		readIntrinsic(proto, "buffer", view) as ArrayBufferLike,
+		readIntrinsic(proto, "byteOffset", view) as number,
+		readIntrinsic(proto, "byteLength", view) as number,
+	);
+};
+
+/**
+ * A raw body as it will be sent, read when the call runs: text, a copy of its
+ * bytes, or a `Blob` with the type and size its own accessors report. `Mismatch`
+ * for a value `bodyType: "raw"` does not send; a read that throws (a detached
+ * buffer) propagates to {@link encodeRaw}.
+ */
+const readRaw = (
+	body: unknown,
+):
+	| { readonly _tag: "Text"; readonly text: string }
+	| { readonly _tag: "Bytes"; readonly bytes: Uint8Array }
+	| { readonly _tag: "Blob"; readonly blob: Blob; readonly type: string; readonly size: number }
+	| { readonly _tag: "Mismatch" } => {
+	if (typeof body === "string") return { _tag: "Text", text: body };
+	if (typeof body !== "object" || body === null) return { _tag: "Mismatch" };
+	if (ArrayBuffer.isView(body)) return { _tag: "Bytes", bytes: copyView(body) };
+	// The `byteLength` accessor throws for anything but an ArrayBuffer (a
+	// SharedArrayBuffer included) and answers 0 for a detached one, which
+	// `copyBytes` then refuses.
+	if (passesBrandCheck(ArrayBuffer.prototype, "byteLength", body)) {
+		const length = readIntrinsic(ArrayBuffer.prototype, "byteLength", body) as number;
+		return { _tag: "Bytes", bytes: copyBytes(body as ArrayBuffer, 0, length) };
+	}
+	if (typeof Blob === "function" && passesBrandCheck(Blob.prototype, "size", body)) {
+		return {
+			_tag: "Blob",
+			blob: body as Blob,
+			type: readIntrinsic(Blob.prototype, "type", body) as string,
+			size: readIntrinsic(Blob.prototype, "size", body) as number,
+		};
+	}
+	return { _tag: "Mismatch" };
+};
+
+/**
+ * Attaches a `bodyType: "raw"` body: a string as `text/plain`, bytes as
+ * `application/octet-stream`, a `Blob` with its own type (or
+ * `application/octet-stream`) and its size as the content length. Bytes are a
+ * copy taken now, so every attempt sends the same ones; a `Blob` cannot change.
+ */
+const encodeRaw = (req: HttpClientRequest.HttpClientRequest, body: unknown): EncodedRequest => {
+	let raw: ReturnType<typeof readRaw>;
+	try {
+		raw = readRaw(body);
+	} catch (cause) {
+		return {
+			_tag: "Refused",
+			reason: "body-encoding",
+			message: "Failed to read request body bytes",
+			cause,
+		};
+	}
+	switch (raw._tag) {
+		case "Text":
+			return { _tag: "Encoded", request: HttpClientRequest.bodyText(raw.text)(req) };
+		case "Bytes":
+			return { _tag: "Encoded", request: HttpClientRequest.bodyUint8Array(raw.bytes)(req) };
+		case "Blob":
+			return {
+				_tag: "Encoded",
+				request: HttpClientRequest.setBody(
+					HttpBody.raw(raw.blob, {
+						contentType: raw.type === "" ? "application/octet-stream" : raw.type,
+						contentLength: raw.size,
+					}),
+				)(req),
+			};
+		case "Mismatch":
+			return { _tag: "Refused", reason: "body-type-mismatch", message: RAW_MISMATCH };
+		default:
+			return assertNever(raw);
+	}
+};
+
+/** A canonical array index (`"0"`, `"7"`, not `"07"` or `"foo"`). */
+const ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
+
+/**
+ * The items an array holds, in index order. Read through `Object.keys`, so a
+ * sparse array costs only its items (walking `length` indexes of
+ * `new Array(2 ** 32 - 1)` takes about a minute) and an overridden
+ * `Symbol.iterator` is never called. Holes and non-index properties are left
+ * out, as the {@link QueryParams} rules leave out missing values.
+ */
+const arrayItems = (array: ReadonlyArray<unknown>): ReadonlyArray<unknown> =>
+	Object.keys(array)
+		.filter((key) => ARRAY_INDEX.test(key) && Number(key) < 2 ** 32 - 1)
+		.map((key) => array[Number(key)]);
+
+/** A scalar a form field can hold, as text; `undefined` for anything else. */
+const formValue = (value: unknown): string | undefined =>
+	typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+		? String(value)
+		: undefined;
+
+/**
+ * Whether `value` is a plain record: its prototype is `null` or a root
+ * prototype (`Object.prototype` of any realm). A class instance, an array, a
+ * `Map`, a `Date` or a `Blob` is not.
+ */
+const isPlainRecord = (value: object): boolean => {
+	const proto: unknown = Object.getPrototypeOf(value);
+	return proto === null || (typeof proto === "object" && Object.getPrototypeOf(proto) === null);
+};
+
+/**
+ * The form a `bodyType: "urlencoded"` body encodes to, read now: a
+ * `URLSearchParams` as its own text, a plain record field by field with the
+ * {@link QueryParams} rules. `undefined` for a value it does not encode; a read
+ * that throws (a getter, a revoked `Proxy`) propagates to
+ * {@link encodeUrlEncoded}.
+ */
+const readUrlEncoded = (body: unknown): string | undefined => {
+	if (typeof body !== "object" || body === null) return undefined;
+	// The built-in `toString` throws for anything but a URLSearchParams, so it is
+	// both the check and the read.
+	try {
+		return Reflect.apply(URLSearchParams.prototype.toString, body, []) as string;
+	} catch {
+		// Not a URLSearchParams: try it as a record.
+	}
+	if (!isPlainRecord(body)) return undefined;
+	const form = new URLSearchParams();
+	const record = body as Readonly<Record<string, unknown>>;
+	for (const key of Object.keys(record)) {
+		const value = record[key];
+		if (value == null) continue;
+		if (!Array.isArray(value)) {
+			const text = formValue(value);
+			if (text === undefined) return undefined;
+			form.append(key, text);
+			continue;
+		}
+		for (const item of arrayItems(value)) {
+			if (item == null) continue;
+			const text = formValue(item);
+			if (text === undefined) return undefined;
+			form.append(key, text);
+		}
+	}
+	return form.toString();
+};
+
+/**
+ * Attaches a `bodyType: "urlencoded"` body as
+ * `application/x-www-form-urlencoded` text, encoded now so every attempt sends
+ * the same form. A read that throws is refused with a fixed message: the
+ * error's own can quote the body.
+ */
+const encodeUrlEncoded = (
+	req: HttpClientRequest.HttpClientRequest,
+	body: unknown,
+): EncodedRequest => {
+	let text: string | undefined;
+	try {
+		text = readUrlEncoded(body);
+	} catch (cause) {
+		return {
+			_tag: "Refused",
+			reason: "body-encoding",
+			message: "Failed to encode request body as a URL-encoded form",
+			cause,
+		};
+	}
+	return text === undefined
+		? { _tag: "Refused", reason: "body-type-mismatch", message: URLENCODED_MISMATCH }
+		: { _tag: "Encoded", request: HttpClientRequest.bodyText(text, FORM_URLENCODED)(req) };
 };
 
 /**
