@@ -134,6 +134,104 @@ describe("memoizeAsyncFn TTL with null results", () => {
 	});
 });
 
+// Both found by the Quint model in quint/memoize-async.md; the replay test
+// (memoize-async.quint.test.ts) checks them across generated runs, these pin the
+// shortest counterexamples.
+describe("memoizeAsyncFn TTL with an async cache", () => {
+	let now = 0;
+	beforeEach(() => {
+		now = 0;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	async function flushMicrotasks(): Promise<void> {
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+	}
+
+	test("a stale eviction falling due while an async set is in flight does not delete the entry being written", async () => {
+		// Arrange: the store applies each write at once; once `holdSets` is on, the set's
+		// promise stays pending until released, like a slow Redis round trip.
+		const store = new Map<string, string | null>();
+		let holdSets = false;
+		let releaseSet: (() => void) | undefined;
+		const cache: AsyncCache<string | null> = {
+			get: async (k) => store.get(k) ?? null,
+			set: (k, v) => {
+				store.set(k, v);
+				if (!holdSets) return Promise.resolve();
+				return new Promise<void>((resolve) => {
+					releaseSet = resolve;
+				});
+			},
+			delete: async (k) => {
+				store.delete(k);
+			},
+			has: async (k) => store.has(k),
+		};
+		const results: Array<string | null> = [null, "REAL"];
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => results[calls++] ?? null, {
+			cache,
+			expirationTimeMs: 10,
+			keyResolver: () => "k",
+		});
+
+		// Act: null written at t=0, its eviction due at t=10. At t=9 a recompute writes
+		// REAL; the write lands but its set has not settled when t=10 arrives.
+		await fn();
+		now = 9;
+		holdSets = true;
+		const second = fn();
+		await flushMicrotasks();
+		expect(store.get("k")).toBe("REAL");
+		now = 10;
+		vi.advanceTimersToNextTimer();
+
+		// Assert: the stale eviction left REAL alone, and it is served without recomputing.
+		expect(store.get("k")).toBe("REAL");
+		releaseSet?.();
+		await expect(second).resolves.toBe("REAL");
+		await expect(fn()).resolves.toBe("REAL");
+		expect(calls).toBe(2);
+	});
+
+	test("a set that applies the write and then rejects still schedules the entry's eviction", async () => {
+		// Arrange: a store that applies the write, then reports failure (a timeout after
+		// the command ran).
+		const store = new Map<string, string>();
+		const cache: AsyncCache<string> = {
+			get: async (k) => store.get(k) ?? null,
+			set: async (k, v) => {
+				store.set(k, v);
+				throw new Error("set timed out after applying");
+			},
+			delete: async (k) => {
+				store.delete(k);
+			},
+			has: async (k) => store.has(k),
+		};
+		const fn = memoizeAsyncFn(async () => "REAL", {
+			cache,
+			expirationTimeMs: 10,
+			keyResolver: () => "k",
+		});
+
+		// Act: the call rejects with the set's error, but the entry is in the store.
+		await expect(fn()).rejects.toThrow("set timed out after applying");
+		expect(store.get("k")).toBe("REAL");
+		now = 10;
+		vi.advanceTimersToNextTimer();
+
+		// Assert: the entry still expires on schedule instead of living forever.
+		expect(store.has("k")).toBe(false);
+	});
+});
+
 describe("memoizeAsyncFn TTL expiry survives a throwing cache.delete", () => {
 	let now = 0;
 	beforeEach(() => {
