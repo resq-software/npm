@@ -214,6 +214,14 @@ class Api {
 }
 ```
 
+With a TTL, an entry is served only while the write that stored it is younger than the TTL, counted from just before its `set` was issued, even when an async cache (Redis and the like) misbehaves:
+
+- A `delete` that fails, or has not settled after 10 s, is retried with jittered backoff (250 ms, doubling to 30 s, 20 attempts) and logged with `console.error` on the first failure, every tenth, and when it gives up. The entry is refused in the meantime, and after giving up until the key is written again. Retries don't keep the process alive.
+- A `set` that rejects gets a second sweep 30 s after its eviction, in case the write still reaches the store.
+- A new write waits (up to 10 s) for a `delete` of the same key still in flight, so that delete cannot remove it. A `delete` that reported failure but still reaches the store later can remove the newer entry early; that costs a recompute, never a stale value.
+
+A TTL of 0 or less caches nothing (concurrent calls still share one computation). The expiry records live in memory, so entries another process wrote, or this one before a restart, are not covered.
+
 Also exported: `memoizeAsyncFn(method, configOrTTL?)`.
 
 ### `@observe` / `@observe(callback)`

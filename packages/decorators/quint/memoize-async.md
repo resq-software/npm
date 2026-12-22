@@ -14,59 +14,97 @@
   limitations under the License.
 -->
 
-# `memoizeAsync` with an async cache and a TTL — model
+# `memoizeAsync` with an async cache and a TTL: model
 
 This is the plain-text model of `memoizeAsyncFn` (`src/memoize-async/memoize-async.fn.ts`)
-for one cache key, an asynchronous cache (`AsyncCache`, e.g. Redis) and a TTL. The
+and its expiry bookkeeping (`src/memoize-async/expiry-ledger.ts`) for one cache key, an
+asynchronous cache (`AsyncCache`, e.g. Redis) that can misbehave, and a TTL. The
 checkable version is `memoize-async.qnt`, next to this file; every part of it carries
 the line of this text it comes from. Review this file; the Quint file is generated from
 it and checked by the tools.
 
 The replay test (`src/memoize-async/memoize-async.quint.test.ts`) generates runs of the
 model with a fixed seed and plays each one, step by step, against the real
-`memoizeAsyncFn`, checking after every step that the code is in the state the model
-predicts and that the rules below hold for the real cache.
+`memoizeAsyncFn` with model-sized timings, checking after every step that the code is in
+the state the model predicts and that the rules below hold for the real cache.
 
 ## Why it exists
 
-The function's contract says a write supersedes any earlier pending eviction for the
-same key, so a stale TTL timer never removes a newer entry early. With an async cache
-that did not hold: the write token that marks the latest entry was taken only *after*
-`await cache.set(...)` settled, so an earlier eviction timer firing while the set was
-still in flight still matched, and deleted the value that had just been written. A
-second gap sat next to it: a `set` that applied the write but then rejected (a Redis
-timeout after the command ran) scheduled no eviction at all, so the entry never
-expired. Both are reachable only when a key is recomputed while an older eviction is
-still pending — after a `null` result (which is never served from cache) or after the
-store dropped an entry on its own (LRU, `maxmemory`, another process).
+The function's contract says an entry is served only while the write that stored it is
+younger than the TTL, and a stale eviction never removes a newer entry early. With an
+async cache that held only while the cache behaved. Five ways it broke are now fixed:
 
-The original ordering is kept as the `original` instance of the model so the check
-keeps its teeth: `quint verify` must find both violations there and none in `fixed`.
+- The write token that marks the latest entry was taken only after `await cache.set(...)`
+  settled, so an earlier eviction timer firing while the set was in flight still matched
+  and deleted the value just written.
+- A `set` that applied the write but then rejected (a Redis timeout after the command
+  ran) scheduled no eviction at all, so the entry never expired.
+- A `delete` that failed was neither awaited nor retried, and the write token was gone,
+  so the entry stayed in the store and was served forever.
+- A `set` that rejected but reached the store later (the command ran after the client
+  gave up) could arrive after its eviction and never expire.
+- An eviction's `delete` still in flight when the next write of the key landed could
+  remove that newer entry; meanwhile a `get` could still read the expired value.
+
+Each fix has its own switch below. One instance of the model turns them all on and must
+keep every rule; for each switch, one instance turns only that fix off and must break the
+rule the fix is for, so no fix can stop mattering without the check noticing.
 
 ## Constants
 
 - TTL = 3 ms
-- MAX_TIME = 8 ms (the clock stops here)
+- RETRY = 1 ms (delay before retrying a failed delete; the code backs off from 250 ms)
+- MAX_ATTEMPTS = 2 (delete attempts per eviction before it is given up; the code uses 20)
+- SWEEP = 2 ms (delay of the second sweep after a failed write's eviction; the code uses 30 s)
+- ORDER_WAIT = 2 ms (longest a write waits for an in-flight delete; the code uses 10 s)
+- LAND_WINDOW = 4 ms (a rejected write that has not reached the store can still land up to
+  this long after its set rejected, and never later)
+- MAX_TIME = 10 ms (the clock stops here)
 - MAX_WRITES = 3 (calls stop starting once this many write tokens were taken)
-- CLAIM_TOKEN_BEFORE_SET: the write token is taken before the set is awaited
-  (`fixed`) or after it settles (`original`)
-- ARM_EVICTION_ON_SET_FAILURE: a rejected set still schedules its eviction (`fixed`)
-  or schedules nothing (`original`)
+- CLAIM_TOKEN_BEFORE_SET: the write token is taken before the set is awaited, or only
+  once it settles
+- ARM_EVICTION_ON_SET_FAILURE: a rejected set still schedules its eviction
+- GATE_READS: a hit is refused once the latest write's serving deadline has passed
+- RETRY_FAILED_DELETES: a failed delete is retried (and given up after MAX_ATTEMPTS), or
+  the write is forgotten as the old code did
+- SWEEP_FAILED_WRITES: a write whose set rejected gets a second sweep SWEEP after its
+  first eviction succeeds
+- INHERIT_SWEEP: a new write of the key takes over a second sweep the previous one still
+  owes
+- ORDER_WRITES_AFTER_DELETES: a new write waits for the previous write's in-flight delete
 
 ## Variables
 
 - now: 0..MAX_TIME = 0 (the fake clock, in ms)
-- store: Absent | NullValue | RealValue = Absent (what the async cache really holds)
-- storedAt: int = -1 (when the entry in the store was written; -1 when Absent)
-- phase: Idle | Getting | Computing | Setting(entry) = Idle (where the one in-flight
-  computation is; concurrent callers share it, so they add no state)
+- store = empty (what the async cache really holds):
+  - entry: Absent | NullValue | RealValue
+  - at: when the entry arrived (-1 when Absent)
+  - unknown: whether that write's set rejected (it applied before rejecting, or landed
+    late), so its outcome was unknown to the code
+- phase: Idle | Getting | Computing | Waiting(entry) | Setting(entry) = Idle (where the
+  one in-flight computation is; concurrent callers share it, so they add no state)
 - setApplied: bool = false (whether the in-flight set has reached the store yet)
-- writeToken: int = 0 (the latest write token; 0 = none)
-- pendingToken: int = 0 (the token of the write in flight; 0 = none)
+- rec = none (the code's record of the latest write of the key):
+  - token: the write's token (0 = no record)
+  - claimedAt: when the write claimed the key
+  - expiresAt: from when a hit is refused
+  - owesSweep: a set of this key rejected and its write may still land, so a second
+    sweep is owed
+  - stage: Live (first eviction not yet confirmed) | Sweeping (second sweep pending) |
+    Abandoned (eviction given up)
+- wait = none (on: the token whose delete the write waits for; until: when it stops
+  waiting)
 - nextToken: int = 1
-- timers: set of (token, deadline) = {} (scheduled evictions)
-- earlyEvictions: int = 0 (history: evictions by this memoizer that removed a
-  non-null entry younger than TTL)
+- timers: set of (token, due, attempt) = {} (scheduled deletes: the first eviction,
+  retries, second sweeps)
+- deletes: set of (token, attempt, applied, overdue) = {} (deletes in flight; overdue: a
+  write stopped waiting for it)
+- landings: set of (token, entry, until) = {} (rejected writes that have not reached the
+  store but still may, up to `until`)
+- servedExpired: int = 0 (history: hits served whose entry had been in the store for the
+  TTL or longer)
+- earlyEvictions: int = 0 (history: deletes that removed a non-null entry younger than the
+  TTL whose outcome was known, and were not overdue)
 
 ## Actions
 
@@ -75,74 +113,121 @@ keeps its teeth: `quint verify` must find both violations there and none in `fix
   - Effect: phase = Getting (the code awaits `cache.get`)
 - get resolves
   - Guard: phase is Getting
-  - Effect: a RealValue in the store is a hit, phase = Idle; anything else is a miss,
-    phase = Computing (the method runs)
+  - Effect: a RealValue in the store is a hit when there is no record, or now <
+    rec.expiresAt, or not GATE_READS; then phase = Idle (counted in servedExpired if the
+    entry arrived TTL or more ago). Anything else is a miss, phase = Computing
 - method resolves r (r is NullValue or RealValue)
   - Guard: phase is Computing
-  - Effect: phase = Setting(r), setApplied = false; when CLAIM_TOKEN_BEFORE_SET,
-    writeToken = pendingToken = nextToken and nextToken + 1
+  - Effect: when CLAIM_TOKEN_BEFORE_SET, the write claims the key: rec = a Live record
+    with token nextToken (nextToken + 1), claimedAt = now, expiresAt = now + TTL but no
+    later than the previous record's, and owesSweep carried over from the previous record
+    when INHERIT_SWEEP. If ORDER_WRITES_AFTER_DELETES and a delete of the previous
+    record's token is in flight, phase = Waiting(r) on it until now + ORDER_WAIT;
+    otherwise phase = Setting(r). setApplied = false
 - method rejects
   - Guard: phase is Computing
   - Effect: phase = Idle (nothing is written; a rejection is never cached)
 - set applies
   - Guard: phase is Setting(r) and not setApplied
-  - Effect: store = r, storedAt = now, setApplied = true
+  - Effect: store = r, arrived now, outcome known; setApplied = true
 - set resolves
   - Guard: phase is Setting(r) and setApplied
-  - Effect: the eviction for this write is scheduled at now + TTL — under the token
-    claimed earlier (CLAIM_TOKEN_BEFORE_SET) or under a fresh one taken now — and
-    phase = Idle
+  - Effect: (claiming the key now if not CLAIM_TOKEN_BEFORE_SET) rec.expiresAt =
+    rec.claimedAt + TTL, the first eviction is scheduled at now + TTL, phase = Idle
 - set rejects
   - Guard: phase is Setting(r) (applied or not)
-  - Effect: phase = Idle; when ARM_EVICTION_ON_SET_FAILURE the eviction is scheduled as
-    for a resolved set, otherwise nothing is scheduled
+  - Effect: (claiming the key now if not CLAIM_TOKEN_BEFORE_SET) rec.owesSweep = true;
+    when ARM_EVICTION_ON_SET_FAILURE the first eviction is scheduled at now + TTL. If the
+    write had applied and its entry is still in the store, the entry's outcome becomes
+    unknown; if it had not applied, it joins landings until now + LAND_WINDOW.
+    phase = Idle
+- a rejected write lands
+  - Guard: a landing exists and now <= its until
+  - Effect: store = its entry, arrived now, outcome unknown; it leaves
+    landings
 - store evicts on its own
   - Guard: store is not Absent
-  - Effect: store = Absent, storedAt = -1 (tokens and timers are untouched)
+  - Effect: store = empty (records, timers and deletes are untouched). This also covers a
+    delete that reported failure (or that the code timed out) but still reaches the store
+    later. It can remove a newer entry before its TTL, which no rule counts: the cache
+    interface cannot tell such a delete apart, and the cost is a recompute, never a
+    stale value
+- delete applies d
+  - Guard: d is in flight and not applied
+  - Effect: store = empty, d is applied; counted in earlyEvictions if it removed a
+    RealValue that arrived less than TTL ago, whose outcome was known, and d is not overdue
+- delete resolves d
+  - Guard: d is in flight and applied
+  - Effect: d leaves the in-flight set. If d is the record's: when SWEEP_FAILED_WRITES and
+    the record is Live and owes a sweep, it becomes Sweeping and the second sweep is
+    scheduled at now + SWEEP; otherwise the record is freed. A write waiting on d stops
+    waiting: phase = Setting(r)
+- delete rejects d
+  - Guard: d is in flight (applied or not)
+  - Effect: d leaves the in-flight set. If d is the record's: without RETRY_FAILED_DELETES
+    the record is freed; with it, a retry is scheduled at now + RETRY with attempt + 1, or
+    the record becomes Abandoned once MAX_ATTEMPTS attempts have failed. A write waiting
+    on d stops waiting: phase = Setting(r)
 - tick
   - Guard: now < MAX_TIME
-  - Effect: now + 1; every timer whose deadline is now due fires and is removed; one
-    whose token is still writeToken deletes the entry (store = Absent, storedAt = -1,
-    writeToken = 0), and counts as an early eviction if it removed a RealValue written
-    less than TTL ago
+  - Effect: now + 1; every timer whose due time is now reached is removed, and one whose
+    token is still the record's starts that delete (in flight, not applied, with its
+    attempt). A write still waiting at its until stops waiting (phase = Setting(r)) and
+    the delete it waited for becomes overdue. Landings whose until has passed can no
+    longer land
 
 ## Properties
 
 ### Invariants
 
-- no early eviction: earlyEvictions == 0 (only a non-null entry counts; a null one is
-  never served, so evicting it early costs nothing)
-- no immortal entry: while the store holds an entry, an eviction for the latest write
-  is scheduled or about to be (a timer for writeToken exists, or a set is in flight)
+- never serve expired: servedExpired == 0
+- no early eviction: earlyEvictions == 0 (only a non-null entry with a known outcome
+  counts; a null one is never served, and removing an entry whose write or delete had an
+  unknown outcome costs one recompute, which nothing can avoid)
+- no immortal entry: while the store holds an entry, a write is in flight, or the record
+  has a timer or a delete in flight, or its eviction was given up (Abandoned; it is then
+  refused by the gate, so never served)
+- no stranded record: a record that is not Abandoned, while no write is in flight, has a
+  timer or a delete in flight (so it is freed in the end, and the code's per-key memory
+  stays bounded by the keys in use)
+- safety: all four
 
-Neither rule bounds how *late* an entry goes: an eviction that exists but fires long
-after the TTL satisfies both. The TTL's length is checked by the replay test instead,
-which compares the clock and the store with the model at every step.
+Neither rule bounds how *late* an entry goes: an eviction that exists but runs long after
+the TTL satisfies them. The TTL's length is checked by the replay test instead. At every
+step it compares what the code exposes with the model: the clock, whether the store holds
+an entry, the phase of the call, whether the write has applied, whether a timer is
+pending, and the deletes in flight; and every read's hit or miss against the model's
+serving deadline. It does not see the ledger's records directly.
 
 ## Considerations
 
 - One key is enough: keys never share state in the code except the timer scheduler,
-  which orders evictions by deadline and fires every due one together.
-- Values are not modeled beyond null versus non-null, which is all the code branches on.
+  which orders evictions by deadline and fires every due one together, and the cap on
+  abandoned records (not modelled; past it the oldest given-up key is dropped into a
+  fixed-size filter that keeps refusing it, and that can also refuse a few keys it never
+  held, which costs a recompute).
+- Values are not modelled beyond null versus non-null, which is all the code branches on.
 - A tick fires every due timer at once, as the fake timers in the replay test do.
+- A `delete` that throws synchronously is a delete that fails before it applies. The
+  code rethrows it from the first attempt of a TTL eviction after arming the retry; that
+  surfaces as an uncaught error and changes no state the model tracks.
+- The timings are model-sized; the replay test runs the code with the same ones, and the
+  production timings differ only in scale.
 
-### What the model assumes about the cache
+### What the model leaves out
 
-The rules hold for a cache that keeps the `AsyncCache` contract as written. The model
-leaves out three ways a real store can break it; each would let the code violate a
-rule, and none is handled by the code today:
-
-- `delete` fails. The eviction drops its write token before it calls `delete`, and
-  never awaits or retries it, so a `delete` that rejects (or throws) leaves the entry
-  with no eviction: an immortal entry. The model applies `delete` at once and always.
-- A rejected `set` lands later. The model ends a write when its `set` settles: if it
-  rejects, the write either reached the store before that or never does. A write that
-  reaches the store *after* reporting failure (a timeout, then the command runs) can
-  be evicted early by the eviction armed at the rejection, or arrive after it and
-  never expire.
-- A `delete` still in flight when a newer write lands. Evictions are not awaited, so a
-  slow `delete` from an old eviction can arrive after the next write and remove it
-  early. The model applies `delete` atomically within the tick that fires it.
-
-Covering these needs a decision about what the code should do (retry a failed
-`delete`, restore the token, await evictions), not just a bigger model.
+- A rejected write that lands more than LAND_WINDOW after its set rejected. The second
+  sweep runs at least TTL + SWEEP after the rejection (later when the first delete is
+  retried or a newer write took the sweep over), so LAND_WINDOW must stay below
+  TTL + SWEEP; in the code that window is 30 s plus the TTL. A write landing later than
+  that, after its record was freed, is neither evicted nor refused.
+- Another process writing the key, or this one after a restart. The expiry records live in
+  memory, so neither the gate nor the evictions cover entries this process did not write
+  in its lifetime.
+- The cap on abandoned records (see above).
+- The deadline on each delete attempt. The code counts a delete still unsettled after
+  10 s as failed (retrying it and ignoring its late outcome), so a hung delete is retried
+  and given up like a rejected one. The model has no deadline, and the replay turns the
+  code's off: a delete stays in flight until the model settles it, and the next write
+  stops waiting after ORDER_WAIT, which is the same state the code's deadline leads to.
+- A delete that reported failure but still lands later (see "store evicts on its own").

@@ -25,10 +25,11 @@
  * Models live next to the package they describe (`packages/<pkg>/quint/*.qnt`), with
  * the plain-text model they were generated from beside them. Each entry in CHECKS
  * names a model, the instance to check (`--main`), an invariant, and whether it must
- * hold or must be violated. A model keeps the code's pre-fix behaviour as a second
- * instance whose check is expected to FAIL: if that check ever passes, the model has
- * lost the ability to see the bug it was written for, which a passing `fixed` check
- * alone would never reveal.
+ * hold or must be violated. A model keeps the code's pre-fix behaviour as further
+ * instances whose checks are expected to FAIL, one per fix where a model has several
+ * (each instance turns that one fix off and must break the rule the fix is for): if
+ * such a check ever passes, the model has lost the ability to see the bug it was
+ * written for, which a passing `fixed` check alone would never reveal.
  *
  * `quint verify --backend tlc` explores every reachable state of these (finite)
  * models, unlike `quint run`, which samples. It needs Java 17+.
@@ -109,26 +110,34 @@ const VERIFY_TIMEOUT_MS = 15 * MINUTE_MS;
  * @property {"holds" | "violated"} expect - The result the check must produce.
  */
 
+const MEMOIZE_ASYNC = "packages/decorators/quint/memoize-async.qnt";
+
 /** @type {readonly Check[]} */
 const CHECKS = [
+	{ model: MEMOIZE_ASYNC, main: "fixed", invariant: "safety", expect: "holds" },
+	// The code before any fix breaks three of the four rules...
+	{ model: MEMOIZE_ASYNC, main: "original", invariant: "neverServeExpired", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "original", invariant: "noEarlyEviction", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "original", invariant: "noImmortalEntry", expect: "violated" },
+	// ...and each fix, turned off alone, breaks the rule it is for.
+	{ model: MEMOIZE_ASYNC, main: "claimLate", invariant: "noEarlyEviction", expect: "violated" },
 	{
-		model: "packages/decorators/quint/memoize-async.qnt",
-		main: "fixed",
-		invariant: "safety",
-		expect: "holds",
-	},
-	{
-		model: "packages/decorators/quint/memoize-async.qnt",
-		main: "original",
-		invariant: "noEarlyEviction",
-		expect: "violated",
-	},
-	{
-		model: "packages/decorators/quint/memoize-async.qnt",
-		main: "original",
+		model: MEMOIZE_ASYNC,
+		main: "noArmOnFailure",
 		invariant: "noImmortalEntry",
 		expect: "violated",
 	},
+	{
+		model: MEMOIZE_ASYNC,
+		main: "noArmOnFailure",
+		invariant: "noStrandedRecord",
+		expect: "violated",
+	},
+	{ model: MEMOIZE_ASYNC, main: "noGate", invariant: "neverServeExpired", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "noRetry", invariant: "noImmortalEntry", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "noSweep", invariant: "noImmortalEntry", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "noInherit", invariant: "noImmortalEntry", expect: "violated" },
+	{ model: MEMOIZE_ASYNC, main: "noOrdering", invariant: "noEarlyEviction", expect: "violated" },
 ];
 
 /**

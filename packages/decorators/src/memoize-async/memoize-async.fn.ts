@@ -23,15 +23,10 @@
  * @module @resq-systems/decorators/memoize-async/memoize-async.fn
  */
 
-import {
-	assertFiniteTtl,
-	containRejection,
-	defaultMemoKey,
-	isFunction,
-	TaskExec,
-} from "../_utils.js";
+import { assertFiniteTtl, defaultMemoKey, isFunction } from "../_utils.js";
 import type { AsyncMethod } from "../types.js";
 import type { KeyResolver } from "../memoize/memoize.types.js";
+import { DEFAULT_EVICTION_POLICY, type EvictionPolicy, ExpiryLedger } from "./expiry-ledger.js";
 import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
 
 /**
@@ -50,18 +45,29 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  * - A resolved value of `null`/`undefined` is treated as a miss on the next read
  *   (the cache lookup gates on `!= null`), so such results are recomputed rather
  *   than served from cache.
- * - `TaskExec` schedules a timer to evict each entry after `expirationTimeMs`
- *   (a clock/timer effect); the TTL runs from the moment the cache write settles.
- *   A write supersedes any earlier pending eviction for the same key — it claims
- *   the key before the cache is written, so an eviction that falls due while an
- *   async `set` is still in flight is already stale — and a stale timer never
- *   removes a newer entry early. The eviction is scheduled even when the `set`
- *   rejects, since a store can apply a write and still report failure; otherwise
- *   that entry would never expire. Both properties are model-checked for a cache
- *   that keeps the `AsyncCache` contract: see `quint/memoize-async.md` in this
- *   package, which also lists the store failures they do not cover (a `delete`
- *   that fails, a rejected write that lands later, a slow `delete` overtaken by a
- *   newer write).
+ * - With `expirationTimeMs`, a cached entry is served only while the write that
+ *   stored it is younger than the TTL, counted from just before its `set` was
+ *   issued. This holds even when the cache misbehaves: a `delete` that fails or
+ *   never lands, a `set` that rejects but reaches the store later, or an eviction
+ *   timer that runs late. A refused entry is treated as a miss and recomputed.
+ * - Each write is evicted one TTL after its `set` settles (a clock/timer effect),
+ *   whether the `set` resolved or rejected. A failed `delete` (rejected, thrown, or
+ *   still unsettled after 10 s) is retried with jittered exponential backoff (250 ms
+ *   doubling to 30 s, 20 attempts) and reported on the first failure, every tenth,
+ *   and when given up; a given-up entry stays refused until its key is written
+ *   again. Retries and second sweeps don't keep the process alive. A write whose
+ *   `set` rejected gets a second sweep 30 s after its eviction, in case it lands
+ *   late. A new write of a key waits (up to 10 s) for a `delete` of that key still
+ *   in flight, so that delete cannot remove the newer entry, and a stale timer never
+ *   removes it either. A `delete` that reported failure (or timed out) but still
+ *   reaches the store later can remove a newer entry early: the cache interface
+ *   cannot tell, and the cost is one recompute, never a stale value. Only the TTL
+ *   eviction's first attempt rethrows a `delete` that throws synchronously; the
+ *   scheduler still evicts every other due entry first.
+ * - These rules are model-checked: see `quint/memoize-async.md` in this package,
+ *   which also states what they do not cover. Expiry state lives in this process:
+ *   another process, or this one after a restart, can still read an entry the
+ *   store kept.
  * - Cancellation is not supported (no `AbortSignal`); failure is always a
  *   rejected promise, never a resolved error-shaped value.
  *
@@ -121,15 +127,28 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 	originalMethod: AsyncMethod<D, A>,
 	input?: AsyncMemoizeConfig<T, D> | number,
 ): AsyncMethod<D, A> {
+	return memoizeAsyncWithPolicy(originalMethod, input, DEFAULT_EVICTION_POLICY);
+}
+
+/**
+ * {@link memoizeAsyncFn} with an explicit eviction policy. Internal: not exported
+ * from the package; the model replay test uses it to run model-sized timings.
+ *
+ * @param originalMethod - The async method whose results are cached.
+ * @param input - A TTL in milliseconds, an {@link AsyncMemoizeConfig}, or `undefined`.
+ * @param policy - Retry, sweep and ordering timings for evictions.
+ * @throws {RangeError} When the TTL is `NaN` or infinite.
+ * @returns The memoized async method.
+ */
+export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unknown[] = unknown[]>(
+	originalMethod: AsyncMethod<D, A>,
+	input: AsyncMemoizeConfig<T, D> | number | undefined,
+	policy: EvictionPolicy,
+): AsyncMethod<D, A> {
 	const defaultConfig: AsyncMemoizeConfig<T, D> = {
 		cache: new Map<string, D>(),
 	};
-	const runner = new TaskExec();
 	const promCache = new Map<string, Promise<D>>();
-	// Latest write token per key: an eviction timer only deletes the entry it was
-	// scheduled for, never a newer one written after it (e.g. a real value that
-	// replaced an earlier null result whose timer has not fired yet).
-	const writeTokens = new Map<string, symbol>();
 	let resolvedConfig = {
 		...defaultConfig,
 	} as AsyncMemoizeConfig<T, D>;
@@ -143,9 +162,13 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 		};
 	}
 
-	if (resolvedConfig.expirationTimeMs !== undefined) {
-		assertFiniteTtl(resolvedConfig.expirationTimeMs);
+	const ttl = resolvedConfig.expirationTimeMs;
+	if (ttl !== undefined) {
+		assertFiniteTtl(ttl);
 	}
+	// Expiry bookkeeping exists only with a TTL; without one, entries never expire.
+	const ledger =
+		ttl === undefined ? undefined : new ExpiryLedger(resolvedConfig.cache, ttl, policy);
 
 	return async function (this: unknown, ...args: A): Promise<D> {
 		const { keyResolver: rawKeyResolver } = resolvedConfig;
@@ -175,38 +198,37 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 			// for an absent key by contract, so one read is both race-free and
 			// sufficient to distinguish hit from miss.
 			const cached = await resolvedConfig.cache?.get(key);
-			if (cached != null) {
+			// The expiry check runs after the read resolves: an entry whose write is past
+			// its TTL is a miss even if its eviction failed or has not run yet.
+			if (cached != null && (ledger === undefined || ledger.servable(key))) {
 				return cached as D;
 			}
 
 			const data = await originalMethod.apply(this, args);
 
+			if (ledger === undefined) {
+				await resolvedConfig.cache?.set(key, data);
+				return data;
+			}
+
 			// Claim the key *before* writing it. With an async cache the set below can
 			// still be in flight when the eviction scheduled for an earlier write falls
 			// due (after a `null` result, or after the store dropped the entry on its
 			// own); that eviction must already see it is stale, or it deletes the value
-			// this call is writing. Taking the token only once the set settled left
-			// exactly that window open.
-			const ttl = resolvedConfig.expirationTimeMs;
-			const token = ttl === undefined ? undefined : Symbol(key);
-			if (token !== undefined) writeTokens.set(key, token);
+			// this call is writing. If that earlier eviction's `delete` is in flight, the
+			// set waits for it, so the old delete cannot land on top of the new entry.
+			const claim = ledger.claim(key);
+			if (claim.wait !== undefined) await claim.wait;
 
+			let stored = false;
 			try {
 				await resolvedConfig.cache?.set(key, data);
+				stored = true;
 			} finally {
-				// Scheduled whether or not the set settled cleanly: a store can apply a
-				// write and still reject (a timeout after the command ran), and without
-				// an eviction that entry would never expire.
-				if (token !== undefined && ttl !== undefined) {
-					runner.exec(() => {
-						if (writeTokens.get(key) !== token) return;
-						writeTokens.delete(key);
-						// An async cache's `delete` may reject; nothing awaits the eviction,
-						// so report the failure instead of leaving an unhandled rejection. A
-						// synchronous throw still propagates to the scheduler's drain.
-						containRejection(resolvedConfig.cache?.delete(key));
-					}, ttl);
-				}
+				// Settled whether or not the set resolved: a store can apply a write and
+				// still reject (a timeout after the command ran), or apply it later, and
+				// without an eviction that entry would never expire.
+				ledger.settle(key, claim, stored);
 			}
 
 			return data;
