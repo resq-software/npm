@@ -34,6 +34,7 @@ import {
 	UrlParams,
 } from "effect/http";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import type { ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
 import {
 	clientForMode,
@@ -77,6 +78,8 @@ export interface AttemptPlan<T> {
 	/** Most bytes of a non-2xx body to read for the error; the rest is cancelled. */
 	readonly maxErrorBodyBytes: number;
 	readonly schema: SyncSchema<T> | undefined;
+	/** How the schema reports a rejected body: the first issue, or all of them. */
+	readonly validationErrors: ValidationMode;
 	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
 	readonly safeUrl: string;
@@ -212,7 +215,15 @@ export const runAttempt = <T>(
 
 		const traceId = yield* resolveTraceId(receivedHeaders);
 
-		return yield* validateResponse(rawData, attempt, safeUrl, plan.schema, plan.onError, traceId);
+		return yield* validateResponse(
+			rawData,
+			attempt,
+			safeUrl,
+			plan.schema,
+			plan.onError,
+			traceId,
+			plan.validationErrors,
+		);
 	});
 
 //#endregion

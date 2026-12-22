@@ -89,6 +89,58 @@ export const findInvalidNumericOption = (
 /** Longest string value quoted in full in an invalid-option message. */
 const MAX_SHOWN_STRING = 32;
 
+/** Whether `value` is an array; `false` for a revoked `Proxy`, which throws even here. */
+const isArraySafely = (value: unknown): boolean => {
+	try {
+		return Array.isArray(value);
+	} catch {
+		return false;
+	}
+};
+
+/** A value as an invalid-option message shows it: strings quoted and cut, others by type. */
+const showValue = (value: unknown): string =>
+	typeof value === "string"
+		? `${JSON.stringify(value.slice(0, MAX_SHOWN_STRING))}${value.length > MAX_SHOWN_STRING ? "..." : ""}`
+		: value === null
+			? "null"
+			: isArraySafely(value)
+				? "array"
+				: typeof value;
+
+/** How a schema reports a rejected body: the first issue, or all of them. */
+export type ValidationMode = "first" | "all";
+
+/**
+ * Checks the `validation` option and reads its mode once, so a getter that
+ * throws or answers differently later cannot change the mode after the check.
+ *
+ * @param value - The option as passed; `undefined` means "use the default".
+ * @returns The mode (`"first"` when the option or its `errors` is absent), or a
+ *   message naming the option, what it accepts and what it got.
+ */
+export const resolveValidationMode = (
+	value: unknown,
+):
+	| { readonly ok: true; readonly mode: ValidationMode }
+	| { readonly ok: false; readonly message: string } => {
+	const expected = 'Invalid option "validation": expected { errors?: "first" | "all" }';
+	if (value === undefined) return { ok: true, mode: "first" };
+	if (typeof value !== "object" || value === null || isArraySafely(value)) {
+		return { ok: false, message: `${expected}, got ${showValue(value)}` };
+	}
+	let errors: unknown;
+	try {
+		// A getter can throw, and so does every read of a revoked `Proxy`.
+		errors = (value as { readonly errors?: unknown }).errors;
+	} catch {
+		return { ok: false, message: `${expected}, got an object whose errors cannot be read` };
+	}
+	if (errors === undefined) return { ok: true, mode: "first" };
+	if (errors === "first" || errors === "all") return { ok: true, mode: errors };
+	return { ok: false, message: `${expected}, got { errors: ${showValue(errors)} }` };
+};
+
 /**
  * Checks the `retryJitter` option.
  *

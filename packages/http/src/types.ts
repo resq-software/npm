@@ -123,6 +123,18 @@ export interface RetryEvent {
 export type FetcherHookResult = void | PromiseLike<unknown> | Effect.Effect<unknown, unknown>;
 
 /**
+ * How a schema reports a response body it rejects; see
+ * {@link FetcherOptions.validation}.
+ */
+export interface ValidationOptions {
+	/**
+	 * `"first"` (the default) stops at the first problem; `"all"` collects every
+	 * issue, up to the limits of {@link FetcherValidationError.issues}.
+	 */
+	readonly errors?: "first" | "all";
+}
+
+/**
  * Configuration for a single {@link fetcher} call (and the verb helpers built on
  * it). Every field is optional; the defaults listed per member apply when it is
  * omitted.
@@ -403,6 +415,17 @@ export interface FetcherOptions<T = unknown> {
 	 * body is returned unchecked as `T`.
 	 */
 	schema?: SyncSchema<T>;
+	/**
+	 * How {@link schema} reports a body it rejects. With `errors: "first"` (the
+	 * default) decoding stops at the first problem, so a large failing body costs
+	 * little (a union none of whose members accepts the value still reports one
+	 * issue per member). With `"all"` it collects every issue into
+	 * {@link FetcherValidationError.issues} (64 at most); Effect builds all of
+	 * them first, so the cost grows with the body, and `problems` is capped at
+	 * 8 KiB. Has no effect without a schema. Any other value fails pre-flight
+	 * (`invalid-option`). See {@link ValidationOptions}.
+	 */
+	validation?: ValidationOptions;
 	/**
 	 * Cancels the call when it fires, wherever the call is: before the first
 	 * send (nothing is sent), with the headers pending, while the body arrives,

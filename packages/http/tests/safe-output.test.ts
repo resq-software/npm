@@ -89,6 +89,10 @@ const SAFE_FIELDS = new Set([
 	"timeoutMs",
 	"deadlineMs",
 	"contentType",
+	// A validation error's structured issues, which carry no part of the body
+	// (tests/validation-issues.test.ts).
+	"issues",
+	"issuesTruncated",
 ]);
 
 /** Checks the shape every safe object must have, and that `secret` appears nowhere in it. */
@@ -428,6 +432,15 @@ describe("toSafeJSON", () => {
 				url: TARGET,
 				attempt: 1,
 				traceId: error.traceId,
+				issues: [
+					{
+						path: ["id"],
+						code: "invalid_type",
+						expected: "number",
+						summary: "The value has the wrong type",
+					},
+				],
+				issuesTruncated: false,
 			});
 			// The error itself still holds the body the safe object leaves out.
 			expect(error.responseData).toEqual({ id: SECRET });
@@ -445,6 +458,8 @@ describe("toSafeJSON", () => {
 				kind: "validation",
 				message: "Response validation failed",
 				url: TARGET,
+				issues: [],
+				issuesTruncated: false,
 			});
 		});
 	});

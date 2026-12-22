@@ -89,6 +89,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
 | `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
+| `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
@@ -97,7 +98,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
-Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`, or an `onAttemptError` or `onRetry` that is not a function. So does an `idempotencyKey` that is neither `true` nor a usable string, or that differs from an `Idempotency-Key` set by hand (see [Idempotency keys](#idempotency-keys)).
+Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`, or an `onAttemptError` or `onRetry` that is not a function. So does an `idempotencyKey` that is neither `true` nor a usable string, or that differs from an `Idempotency-Key` set by hand (see [Idempotency keys](#idempotency-keys)). So does a `validation` that is not an object whose `errors`, if set, is `"first"` or `"all"`.
 
 The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply to absolute URLs and to relative paths that resolve to another origin than the base (in a browser, `//evil.com/x`, `/\evil.com/x` or `" https://evil.com"` all do). A plain relative path on the base origin is not checked, so `fetcher("/api/...")` is never blocked. The check is repeated on the URL the client actually sends, so a custom client that rewrites requests (`prependUrl`, a gateway) cannot move one past the lists. Outside browsers, every redirect hop is checked too (see [Redirects](#redirects)).
 
@@ -383,12 +384,45 @@ Thrown when response data fails schema validation.
 | `kind` | `"validation"` | Always `validation`, so a `switch` on `kind` covers both classes |
 | `message` | `string` | Error description |
 | `url` | `string` | Request URL (redacted) |
-| `problems` | `string` | Schema validation errors |
+| `issues` | `readonly ValidationIssue[]` | What the schema rejected, safe to log (see [Validation issues](#validation-issues)) |
+| `issuesTruncated` | `boolean` | Whether `issues` stopped at a limit and left part of the schema's report out |
+| `problems` | `string` | Effect's own text for the failure. It can quote keys from the body and custom filter messages, so log `issues` instead. Capped at 8,192 characters with `validation: { errors: "all" }` |
 | `responseData` | `unknown` | Raw response data |
 | `attempt` | `number?` | Retry attempt number |
 | `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
 
-`toSafeJSON()` returns a `FetcherValidationErrorSafeJSON`: the failure without `problems` or `responseData`.
+`toSafeJSON()` returns a `FetcherValidationErrorSafeJSON`: the failure with `issues` and `issuesTruncated`, and without `problems` or `responseData`.
+
+#### Validation issues
+
+`issues` lists what the schema rejected in a form that is safe to log. It never holds an input value or a message a custom filter built, and any key the schema does not declare (a record key, an excess key, a key or number a custom check built from a value) shows as `"[key]"`. Each issue is a `ValidationIssue`:
+
+| Field | Description |
+|-------|-------------|
+| `path` | The declared property names, and indexes into array and tuple schemas, that lead to the problem; `[]` for the body itself |
+| `code` | `invalid_type`, `invalid_value`, `check_failed`, `missing_key`, `unexpected_key`, `forbidden`, `one_of` or `truncated` (`ValidationIssueCode`) |
+| `expected` | What the schema expected, taken from the schema: its `identifier` annotation, a type such as `number`, a union's members, or a check's own description (`a value with a length of at least 3`). At most 200 characters; left out when the schema gives none |
+| `summary` | A fixed sentence for the code |
+
+```ts
+import { get } from "@resq-systems/http";
+import { Effect, Schema } from "effect";
+
+const Order = Schema.Struct({ id: Schema.Number, lines: Schema.Array(Schema.Struct({ qty: Schema.Number })) });
+
+const program = get("/api/orders/7", { schema: Order, validation: { errors: "all" } }).pipe(
+  Effect.tapErrorTag("FetcherValidationError", (error) =>
+    // [{ path: ["lines", 2, "qty"], code: "invalid_type", expected: "number", summary: "The value has the wrong type" }]
+    Effect.logWarning("order rejected", error.issues),
+  ),
+);
+```
+
+By default (`validation: { errors: "first" }`) decoding stops at the first problem, so a large failing body costs little. `issues` then holds what Effect reports for that problem: usually one issue, or one per member when no member of a union accepts the value. `"all"` collects every issue. Effect builds all of them before the package keeps 64, so the cost grows with the body (50,000 issues for a 50,000-element array), and `problems` is capped at 8,192 characters.
+
+Building `issues` is bounded however large or deep the failure: at most 64 issues, no node deeper than 32 in Effect's issue tree (about two per level of nesting), and at most 8,192 nodes visited. `issuesTruncated` is `true` when one of these limits stopped it. If none of the other issues was reached by then, `issues` holds a single `truncated` issue at the path where the walk was first cut.
+
+`issues` is empty when the schema throws instead of reporting a problem (a filter or transformation that throws). `problems` then holds what it threw, so check `issues.length` before reading `issues[0]`.
 
 #### Logging errors
 
@@ -401,7 +435,7 @@ program.pipe(
 ```
 
 - A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received` and `source` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause` and `abortReason` are left out.
-- A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt` and `traceId`.
+- A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt`, `traceId`, `issues` and `issuesTruncated`.
 - Fields an error does not have are left out rather than set to `undefined`.
 - A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.
 
