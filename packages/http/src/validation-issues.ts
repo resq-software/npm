@@ -70,10 +70,11 @@ export type ValidationIssueCode =
  */
 export interface ValidationIssue {
 	/**
-	 * Where the problem is: property names the schema declares, indexes into
-	 * array and tuple schemas, and `"[key]"` for any other key (a record key, an
-	 * excess key, a key a custom check built from a value), which may come from
-	 * the response. Empty for the body itself.
+	 * Where the problem is: property names the schema declares, indexes the
+	 * decoder reported into array and tuple schemas, and `"[key]"` for any other
+	 * key (a record key, an excess key, any number in a custom check's own path),
+	 * which may come from the response. Empty for the body itself; at most 64
+	 * segments.
 	 */
 	readonly path: ReadonlyArray<string | number>;
 	readonly code: ValidationIssueCode;
@@ -112,6 +113,11 @@ interface NodeFrame {
 	readonly scope: SchemaAST.AST | undefined;
 	/** The nearest enclosing check, which an `InvalidValue` below it failed. */
 	readonly filter: SchemaAST.Filter<unknown> | undefined;
+	/**
+	 * Whether the node is part of a check's own report (below a `Filter`), whose
+	 * path keys the check chose and may have built from the response.
+	 */
+	readonly custom: boolean;
 }
 
 /**
@@ -126,6 +132,7 @@ interface ChildrenFrame {
 	readonly path: ReadonlyArray<string | number>;
 	readonly scope: SchemaAST.AST | undefined;
 	readonly filter: SchemaAST.Filter<unknown> | undefined;
+	readonly custom: boolean;
 }
 
 type Frame = NodeFrame | ChildrenFrame;
@@ -307,19 +314,27 @@ const resolveSuspended = (ast: SchemaAST.AST | undefined): SchemaAST.AST | undef
 /**
  * One `Pointer` key as it may be shown, and the schema of the value it leads
  * to. A key is shown when `scope` declares it: a property of a struct, or an
- * index into an array or tuple schema. Any other key may have come from the
- * response (a record key, or a number a custom check built from a value) and
- * shows as `[key]`.
+ * index into an array or tuple schema that the decoder itself reported. Any
+ * other key may have come from the response (a record key, or a number a custom
+ * check built from a value) and shows as `[key]`.
+ *
+ * @param custom - Whether the key is part of a check's own report. Its numbers
+ *   show as `[key]` even where the schema has a place for them: a check can
+ *   build one from the value (an id, a count), and nothing tells it apart from
+ *   a position.
  */
 const resolveKey = (
 	scope: SchemaAST.AST | undefined,
 	key: PropertyKey,
+	custom: boolean,
 ): { readonly segment: string | number; readonly scope: SchemaAST.AST | undefined } => {
 	const resolved = resolveSuspended(scope);
 	if (typeof key === "number") {
-		// An index is shown only when the schema has a place for it: a declared tuple
-		// element, or any index when there is a rest (every array schema has one).
-		return resolved?._tag === "Arrays" &&
+		// An index is shown only when the decoder reported it and the schema has a
+		// place for it: a declared tuple element, or any index when there is a rest
+		// (every array schema has one).
+		return !custom &&
+			resolved?._tag === "Arrays" &&
 			Number.isSafeInteger(key) &&
 			key >= 0 &&
 			(key < resolved.elements.length || resolved.rest.length > 0)
@@ -339,11 +354,12 @@ const extendPath = (
 	path: ReadonlyArray<string | number>,
 	keys: ReadonlyArray<PropertyKey>,
 	scope: SchemaAST.AST | undefined,
+	custom: boolean,
 ): { readonly path: ReadonlyArray<string | number>; readonly scope: SchemaAST.AST | undefined } => {
 	const segments: Array<string | number> = [...path];
 	let current = scope;
 	for (const key of keys) {
-		const next = resolveKey(current, key);
+		const next = resolveKey(current, key, custom);
 		segments.push(next.segment);
 		current = next.scope;
 	}
@@ -422,7 +438,15 @@ const leafIssue = (frame: NodeFrame): ValidationIssue | undefined => {
 export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValidationIssues => {
 	const issues: ValidationIssue[] = [];
 	const stack: Frame[] = [
-		{ kind: "node", issue: root, depth: 1, path: [], scope: undefined, filter: undefined },
+		{
+			kind: "node",
+			issue: root,
+			depth: 1,
+			path: [],
+			scope: undefined,
+			filter: undefined,
+			custom: false,
+		},
 	];
 	let visited = 0;
 	let truncated = false;
@@ -457,7 +481,7 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 			issues.push(leaf);
 			continue;
 		}
-		const { issue, path, scope, filter } = frame;
+		const { issue, path, scope, filter, custom } = frame;
 		const depth = frame.depth + 1;
 		switch (issue._tag) {
 			case "Pointer": {
@@ -467,7 +491,7 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 					cut(path);
 					break;
 				}
-				const next = extendPath(path, issue.path, scope);
+				const next = extendPath(path, issue.path, scope, custom);
 				stack.push({
 					kind: "node",
 					issue: issue.issue,
@@ -475,6 +499,7 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 					path: next.path,
 					scope: next.scope,
 					filter,
+					custom,
 				});
 				break;
 			}
@@ -488,13 +513,31 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 					path,
 					scope: issue.ast,
 					filter,
+					custom,
 				});
 				break;
 			case "Encoding":
-				stack.push({ kind: "node", issue: issue.issue, depth, path, scope: issue.ast, filter });
+				stack.push({
+					kind: "node",
+					issue: issue.issue,
+					depth,
+					path,
+					scope: issue.ast,
+					filter,
+					custom,
+				});
 				break;
 			case "Filter":
-				stack.push({ kind: "node", issue: issue.issue, depth, path, scope, filter: issue.filter });
+				// Everything below is what the check returned, so its numbers are its own.
+				stack.push({
+					kind: "node",
+					issue: issue.issue,
+					depth,
+					path,
+					scope,
+					filter: issue.filter,
+					custom: true,
+				});
 				break;
 		}
 	}
@@ -508,30 +551,64 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 //#region Copy
 
 /**
- * One issue handed to the error's constructor, reduced to its documented
- * fields: an issue built by hand can carry others (an input value, say) that
- * `toSafeJSON()` would otherwise log. A path segment that is not a string or a
- * number shows as `[key]`.
+ * One path segment of an issue handed to the error's constructor: a string, or
+ * an index (a non-negative safe integer). Anything else shows as `[key]`.
  */
-const copyIssue = (issue: ValidationIssue): ValidationIssue => {
-	const path = Array.isArray(issue.path)
-		? issue.path.map((segment: unknown) =>
-				typeof segment === "string" || typeof segment === "number" ? segment : UNDECLARED_KEY,
-			)
-		: [];
-	return Object.freeze({
-		path: Object.freeze(path),
-		code: issue.code,
-		...(typeof issue.expected === "string" ? { expected: issue.expected } : {}),
-		summary: issue.summary,
-	});
+const copySegment = (segment: unknown): string | number =>
+	typeof segment === "string" ||
+	(typeof segment === "number" && Number.isSafeInteger(segment) && segment >= 0)
+		? segment
+		: UNDECLARED_KEY;
+
+/**
+ * An `expected` handed to the error's constructor, held to the collector's
+ * bounds. Text within them is only cleaned, so an issue the collector built
+ * (already capped) is copied unchanged.
+ */
+const copyExpected = (text: string): string =>
+	text.length <= MAX_EXPECTED_CHARS ? messageExcerpt(text, MAX_EXPECTED_CHARS) : capExpected(text);
+
+/**
+ * One issue handed to the error's constructor, held to the bounds the collector
+ * keeps: only the documented fields (an issue built by hand can carry others,
+ * an input value say, that `toSafeJSON()` would otherwise log), a known `code`
+ * with its fixed `summary`, `expected` capped, and at most
+ * {@link MAX_PATH_SEGMENTS} path segments. `undefined` for an entry that is not
+ * an issue (not an object, an unknown code, a field that cannot be read); `cut`
+ * when its path was shortened.
+ */
+const copyIssue = (
+	entry: unknown,
+): { readonly issue: ValidationIssue; readonly cut: boolean } | undefined => {
+	if (typeof entry !== "object" || entry === null) return undefined;
+	try {
+		const { path, code, expected } = entry as Readonly<Record<string, unknown>>;
+		if (typeof code !== "string" || !Object.hasOwn(SUMMARIES, code)) return undefined;
+		const known = code as ValidationIssueCode;
+		const segments: ReadonlyArray<unknown> = Array.isArray(path)
+			? path.slice(0, MAX_PATH_SEGMENTS + 1)
+			: [];
+		return {
+			issue: Object.freeze({
+				path: Object.freeze(segments.slice(0, MAX_PATH_SEGMENTS).map(copySegment)),
+				code: known,
+				...(typeof expected === "string" ? { expected: copyExpected(expected) } : {}),
+				summary: SUMMARIES[known],
+			}),
+			cut: segments.length > MAX_PATH_SEGMENTS,
+		};
+	} catch {
+		// A getter that throws, or a revoked `Proxy`.
+		return undefined;
+	}
 };
 
 /**
  * The issues a {@link FetcherValidationError} keeps from its constructor's
  * metadata: at most {@link MAX_VALIDATION_ISSUES}, each copied by
  * {@link copyIssue}, frozen. `truncated` is `true` when `givenTruncated` is, or
- * when entries past the limit were left out.
+ * when anything was left out: entries past the limit, entries that are not
+ * issues, or path segments past the limit.
  *
  * @internal
  */
@@ -539,16 +616,20 @@ export const copyValidationIssues = (
 	given: ReadonlyArray<ValidationIssue> | undefined,
 	givenTruncated: boolean | undefined,
 ): CollectedValidationIssues => {
-	const list: ReadonlyArray<unknown> = Array.isArray(given) ? given : [];
-	const issues = list
-		.slice(0, MAX_VALIDATION_ISSUES)
-		.flatMap((entry) =>
-			typeof entry === "object" && entry !== null ? [copyIssue(entry as ValidationIssue)] : [],
-		);
-	return Object.freeze({
-		issues: Object.freeze(issues),
-		truncated: givenTruncated === true || list.length > MAX_VALIDATION_ISSUES,
-	});
+	let list: ReadonlyArray<unknown>;
+	try {
+		list = Array.isArray(given) ? given.slice(0, MAX_VALIDATION_ISSUES + 1) : [];
+	} catch {
+		return Object.freeze({ issues: Object.freeze([]), truncated: true });
+	}
+	let truncated = givenTruncated === true || list.length > MAX_VALIDATION_ISSUES;
+	const issues: ValidationIssue[] = [];
+	for (const entry of list.slice(0, MAX_VALIDATION_ISSUES)) {
+		const copied = copyIssue(entry);
+		if (copied === undefined || copied.cut) truncated = true;
+		if (copied !== undefined) issues.push(copied.issue);
+	}
+	return Object.freeze({ issues: Object.freeze(issues), truncated });
 };
 
 //#endregion

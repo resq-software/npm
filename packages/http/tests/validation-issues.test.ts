@@ -951,7 +951,7 @@ describe("collectValidationIssues: bounded work", () => {
 		expect(keys.reads()).toBe(0);
 	});
 
-	it("shows a number past a tuple's declared elements as [key]", () => {
+	it("shows a number a check reported as [key], even where the schema has a place for it", () => {
 		const pairWith = (index: number) =>
 			Schema.Struct({
 				pair: Schema.Tuple([Schema.String, Schema.String]).check(
@@ -969,10 +969,53 @@ describe("collectValidationIssues: bounded work", () => {
 		const within = collectValidationIssues(issueTree(pairWith(1), { pair: ["ab", "cd"] }));
 		const rest = collectValidationIssues(issueTree(withRest, { pair: ["ab", "cd"] }));
 
+		// A check can build a number from the value (an id, a count): nothing tells
+		// it apart from a position, so none is shown.
 		expect(past.issues).toEqual([issue(["pair", "[key]"], "check_failed")]);
 		expect(atLength.issues).toEqual([issue(["pair", "[key]"], "check_failed")]);
-		expect(within.issues).toEqual([issue(["pair", 1], "check_failed")]);
-		expect(rest.issues).toEqual([issue(["pair", 6], "check_failed")]);
+		expect(within.issues).toEqual([issue(["pair", "[key]"], "check_failed")]);
+		expect(rest.issues).toEqual([issue(["pair", "[key]"], "check_failed")]);
+	});
+
+	it("keeps an index the decoder reported, inside and outside a check", () => {
+		const Lines = Schema.Struct({
+			lines: Schema.Array(
+				Schema.String.check(Schema.makeFilter((line: string) => line.length > 1)),
+			).check(Schema.makeFilter((lines: ReadonlyArray<string>) => lines.length > 0)),
+		});
+		const Pair = Schema.Struct({
+			pair: Schema.Tuple([Schema.String, Schema.Number]),
+		});
+
+		const element = collectValidationIssues(issueTree(Lines, { lines: ["ab", "c"] }));
+		const typed = collectValidationIssues(issueTree(Pair, { pair: ["ab", "x"] }));
+
+		expect(element.issues).toEqual([issue(["lines", 1], "check_failed")]);
+		expect(typed.issues).toEqual([issue(["pair", 1], "invalid_type", "number")]);
+	});
+
+	it("shows a number a check reported under an array's index as [key]", () => {
+		const Grid = Schema.Struct({
+			rows: Schema.Array(
+				Schema.Array(Schema.Number).check(
+					Schema.makeFilter((row: ReadonlyArray<number>) => ({
+						path: [row[0] ?? 0],
+						issue: "bad",
+					})),
+				),
+			),
+		});
+
+		const result = collectValidationIssues(
+			issueTree(Grid, {
+				rows: [
+					[1, 2],
+					[0, 3],
+				],
+			}),
+		);
+
+		expect(result.issues).toEqual([issue(["rows", 0, "[key]"], "check_failed")]);
 	});
 });
 
@@ -1111,6 +1154,84 @@ describe("FetcherValidationError: issues", () => {
 		expect(JSON.stringify(error.toSafeJSON())).not.toContain(SECRET);
 	});
 
+	it("holds issues passed to the constructor to the collector's bounds", () => {
+		const forged = {
+			path: ["id"],
+			code: "missing_key" as const,
+			summary: `Customer ${SECRET} is missing`,
+		};
+		const verbose = {
+			path: [],
+			code: "invalid_type" as const,
+			expected: `${"E".repeat(300)}\n${SECRET}`,
+			summary: SUMMARY.invalid_type,
+		};
+		const deep = {
+			path: Array.from({ length: 100 }, (_, index) => `k${index}`),
+			code: "invalid_value" as const,
+			summary: SUMMARY.invalid_value,
+		};
+		const odd = {
+			path: [-1, 1.5, Number.NaN, 2 ** 60, 3, "x"],
+			code: "invalid_value" as const,
+			summary: SUMMARY.invalid_value,
+		};
+
+		const error = new FetcherValidationError("bad", URL, "problems", null, 1, {
+			issues: [forged, verbose, deep, odd],
+		});
+		const [first, second, third, fourth] = error.issues;
+
+		expect(first).toEqual(issue(["id"], "missing_key"));
+		expect(second?.expected).toHaveLength(200);
+		expect(second?.expected?.endsWith("...")).toBe(true);
+		expect(third?.path).toHaveLength(64);
+		expect(third?.path[63]).toBe("k63");
+		expect(fourth?.path).toEqual(["[key]", "[key]", "[key]", "[key]", 3, "x"]);
+		expect(error.issuesTruncated).toBe(true);
+		expect(error.toSafeJSON().issuesTruncated).toBe(true);
+		expect(JSON.stringify(error.toSafeJSON())).not.toContain(SECRET);
+	});
+
+	it("copies an issue the collector built unchanged, without marking anything left out", () => {
+		const Order = Schema.Struct({ id: Schema.Number, name: Schema.String });
+		const collected = collectValidationIssues(
+			issueTree(Order, { id: "7", name: 1 }, { errors: "all" }),
+		);
+
+		const error = new FetcherValidationError("bad", URL, "problems", null, 1, {
+			issues: collected.issues,
+		});
+
+		expect(error.issues).toEqual(collected.issues);
+		expect(error.issuesTruncated).toBe(false);
+	});
+
+	it("drops entries passed to the constructor that are not issues, and says so", () => {
+		const throwing = {
+			get path(): ReadonlyArray<string> {
+				throw new Error(SECRET);
+			},
+			code: "missing_key" as const,
+			summary: SUMMARY.missing_key,
+		};
+		const unknownCode = { path: ["id"], code: "leaked", summary: SECRET };
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const given = [
+			throwing,
+			unknownCode,
+			proxy,
+			{ path: ["id"], code: "missing_key" as const, summary: SUMMARY.missing_key },
+		] as unknown as ReadonlyArray<ValidationIssue>;
+
+		const error = new FetcherValidationError("bad", URL, "problems", null, 1, { issues: given });
+
+		expect(error.issues).toEqual([issue(["id"], "missing_key")]);
+		expect(error.issuesTruncated).toBe(true);
+		expect(JSON.stringify(error.toSafeJSON())).not.toContain(SECRET);
+	});
+
 	it("skips entries that are not objects among issues passed to the constructor", () => {
 		const given = [
 			null,
@@ -1121,6 +1242,7 @@ describe("FetcherValidationError: issues", () => {
 		const error = new FetcherValidationError("bad", URL, "problems", null, 1, { issues: given });
 
 		expect(error.issues).toEqual([issue(["id"], "missing_key")]);
+		expect(error.issuesTruncated).toBe(true);
 	});
 
 	it("keeps 3.x code that builds a safe JSON object compiling", () => {

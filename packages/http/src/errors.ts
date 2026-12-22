@@ -273,14 +273,17 @@ export class FetcherValidationError extends Error {
 	 * no member of a union accepts the value. With `"all"`, every issue up to the
 	 * limits. Empty when the schema threw instead of reporting (then `problems`
 	 * holds what it threw) and on an error built without issues. Issues passed to
-	 * the constructor are copied with only these four fields and capped at 64 too.
-	 * Frozen.
+	 * the constructor are held to the same bounds: copied with only these four
+	 * fields, an unknown `code` dropped, `summary` replaced by the code's fixed
+	 * sentence, `expected` capped at 200 characters, at most 64 path segments and
+	 * 64 issues. Frozen.
 	 */
 	public readonly issues: ReadonlyArray<ValidationIssue>;
 	/**
 	 * Whether {@link issues} stopped at a limit (64 issues, 32 issue-tree nodes
 	 * deep, 8,192 nodes, 64 path segments) and left part of the schema's report
-	 * out. Also `true` for an error built with more than 64 issues.
+	 * out. Also `true` for an error built with issues the constructor had to cut
+	 * or drop (more than 64, a longer path, an entry that is not an issue).
 	 */
 	public readonly issuesTruncated: boolean;
 

@@ -395,11 +395,11 @@ Thrown when response data fails schema validation.
 
 #### Validation issues
 
-`issues` lists what the schema rejected in a form that is safe to log. It never holds an input value or a message a custom filter built, and any key the schema does not declare (a record key, an excess key, a key or number a custom check built from a value) shows as `"[key]"`. Each issue is a `ValidationIssue`:
+`issues` lists what the schema rejected in a form that is safe to log. It never holds an input value or a message a custom filter built, and any key the schema does not declare (a record key, an excess key, a key a custom check built from a value) shows as `"[key]"`. So does every number in a custom check's own path: a check can build one from the value (an id, a count), and nothing tells it apart from a position. Each issue is a `ValidationIssue`:
 
 | Field | Description |
 |-------|-------------|
-| `path` | The declared property names, and indexes into array and tuple schemas, that lead to the problem; `[]` for the body itself |
+| `path` | The declared property names, and the indexes the decoder reported into array and tuple schemas, that lead to the problem; `[]` for the body itself. At most 64 segments |
 | `code` | `invalid_type`, `invalid_value`, `check_failed`, `missing_key`, `unexpected_key`, `forbidden`, `one_of` or `truncated` (`ValidationIssueCode`) |
 | `expected` | What the schema expected, taken from the schema: its `identifier` annotation, a type such as `number`, a union's members, or a check's own description (`a value with a length of at least 3`). At most 200 characters; left out when the schema gives none |
 | `summary` | A fixed sentence for the code |
