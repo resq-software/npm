@@ -35,8 +35,9 @@
  * - `parse`: a 2xx body arrived and is not valid JSON.
  * - `rejected`: refused before anything was sent, or at a redirect hop; never
  *   retried. See `reason`.
- * - `too-large` and `aborted`: reserved for the response-size limits and the
- *   `signal` option of upcoming releases; nothing reports them yet.
+ * - `aborted`: the caller's `signal` fired; never retried. See `abortReason`.
+ * - `too-large`: reserved for the response-size limits of an upcoming release;
+ *   nothing reports it yet.
  *
  * {@link FetcherValidationError} reports `validation`.
  */
@@ -48,7 +49,8 @@ export type FetcherErrorKind =
  * minor releases, so treat an unknown one like its kind.
  *
  * Rejected before a send:
- * - `invalid-option`: a numeric option or an `originHeaders` key is invalid.
+ * - `invalid-option`: a numeric option, an `originHeaders` key or the
+ *   `signal` is invalid.
  * - `invalid-url`, `invalid-base-url`: the URL or `baseUrl` cannot be used.
  * - `host-blocked`, `host-not-allowed`: the host lists refused the target.
  * - `scheme-not-allowed`: the target is not http(s) where that matters.
@@ -108,6 +110,8 @@ export interface FetcherErrorMetadata {
 	readonly timeoutMs?: number | undefined;
 	/** On a `deadline` failure, the `deadline` that elapsed, in milliseconds. */
 	readonly deadlineMs?: number | undefined;
+	/** On an `aborted` failure, the signal's `reason`, of any type. */
+	readonly abortReason?: unknown;
 	/** On a `parse` failure, the response's `Content-Type`, cleaned and capped. */
 	readonly contentType?: string | undefined;
 }
@@ -204,7 +208,8 @@ export class FetcherValidationError extends Error {
  *   a `rejected` redirect that was not followed (its `3xx`). A deadline error
  *   carries the status of the last failed attempt. Absent when no response
  *   arrived: pre-flight rejections, refused hops, transport failures, and
- *   timeouts before the headers or of a `2xx` body.
+ *   timeouts before the headers or of a `2xx` body. Absent on an `aborted`
+ *   failure.
  * @property responseData - Best-effort capture of the response body
  *   (parsed when possible, otherwise the raw text). **May contain sensitive
  *   upstream data**: it is not redacted, so do not log or forward it blindly. For
@@ -220,6 +225,9 @@ export class FetcherValidationError extends Error {
  *   {@link FetcherErrorReason}); absent for the other kinds.
  * @property timeoutMs - On a `timeout` failure, the `timeout` that elapsed.
  * @property deadlineMs - On a `deadline` failure, the `deadline` that elapsed.
+ * @property abortReason - On an `aborted` failure, the signal's `reason` (by
+ *   default the runtime's `AbortError`), of any type. It is the caller's own
+ *   value, so it is kept as given.
  * @property contentType - On a `parse` failure, the response's `Content-Type`
  *   (cleaned of control characters and capped), when it had one.
  */
@@ -232,6 +240,7 @@ export class FetcherError extends Error {
 	public readonly retryAfterMs?: number;
 	public readonly timeoutMs?: number;
 	public readonly deadlineMs?: number;
+	public readonly abortReason?: unknown;
 	public readonly contentType?: string;
 
 	constructor(
@@ -259,6 +268,9 @@ export class FetcherError extends Error {
 		}
 		if (metadata?.deadlineMs !== undefined) {
 			this.deadlineMs = metadata.deadlineMs;
+		}
+		if (metadata?.abortReason !== undefined) {
+			this.abortReason = metadata.abortReason;
 		}
 		if (metadata?.contentType !== undefined) {
 			this.contentType = metadata.contentType;

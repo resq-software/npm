@@ -16,13 +16,13 @@ bun --filter @resq-systems/http test
 - `execute.ts` — runs a pre-flighted call: builds the request, runs the attempts with retries (`attempt.ts`, `retry.ts`), the deadline error, the final `onError` and the sanitised span.
 - `attempt.ts` — one attempt: redirects, the per-attempt timeout, parsing and validation, and the `kind`/`reason` of each failure it can end with. `request-body.ts` — builds the request and encodes its body, or says why the body was refused.
 - `preflight.ts` — checks made before any I/O: numeric options, origin-header keys, base URL, request target, host lists and URL scheme.
-- `retry.ts` — the retry loop (`runWithRetries`), `decideRetry` (the built-in rule by error `kind`, then `retryOn`) and `Retry-After` parsing. `response.ts` — non-2xx errors, JSON parsing and schema validation.
+- `retry.ts` — the retry loop (`runWithRetries`, bounded by the deadline and the caller's `signal`), `decideRetry` (the built-in rule by error `kind`, then `retryOn`) and `Retry-After` parsing. `response.ts` — non-2xx errors, JSON parsing and schema validation.
 - `redirect-policy.ts` — which redirect mode a request uses, the per-hop check and origin-scoped headers, and why a redirect went unfollowed.
 - `types.ts` — `FetcherOptions` and the other public types. `errors.ts` — `FetcherError`, `FetcherValidationError`, the `kind`/`reason` unions and their guards. `schemas.ts` — the envelope schema builders.
 - `tracing.ts` — trace IDs and the body-free client span. `runtime.ts` — browser/worker detection.
 - `url.ts` — base-URL resolution, query appending, request-target resolution (parsed exactly as the HttpClient will), host allow/block matching and origin-scoped header matching.
 - `redirect.ts` — checked redirects: `redirect: "manual"` plus `HttpClient.followRedirects` over a client whose send step checks and decorates every hop.
-- `options.ts` — numeric option validation. `error-text.ts` — caps and cleans upstream text kept on errors, and redacts URLs in error messages.
+- `options.ts` — numeric option and `signal` validation. `error-text.ts` — caps and cleans upstream text kept on errors, and redacts URLs in error messages.
 - `observability.ts` — header & URL redaction layers and URL scrubbing helpers; query and fragment redaction defaults are case-insensitive patterns (entry `./observability`).
 - `security.ts` — framework-agnostic security helpers (entry `./security`).
 - Core barrel (entry `.`).

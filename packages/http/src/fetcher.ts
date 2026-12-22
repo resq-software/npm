@@ -110,8 +110,8 @@ export function fetcher<T = unknown>(
  * a cold description: building it performs no I/O and reads nothing
  * (no environment, globals or `baseUrl` function), and each `runFork`/
  * `runPromise` resolves and executes an independent request, so the
- * same effect value may be run concurrently. Cancellation follows Effect
- * fiber interruption; `options.signal` is **not** honoured (see
+ * same effect value may be run concurrently. Cancel by interrupting the
+ * fiber, or with `options.signal`, which fails the call as `aborted` (see
  * {@link FetcherOptions.signal}). The `timeout` applies per attempt, so
  * a retried call can outlive a single `timeout` window. As side
  * effects, a run performs network I/O, reads the runtime environment
