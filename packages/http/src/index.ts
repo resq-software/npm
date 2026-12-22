@@ -53,6 +53,7 @@ export type {
 } from "./errors.js";
 export { FetcherError, FetcherValidationError } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+export { DEFAULT_RETRY_STATUSES } from "./retry.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
 	AttemptErrorContext,

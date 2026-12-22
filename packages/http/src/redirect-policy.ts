@@ -27,6 +27,7 @@
 import { Option } from "effect";
 import { Headers as HttpHeaders, HttpClientRequest, type HttpClientResponse } from "effect/http";
 import type { FetcherErrorReason } from "./errors.js";
+import { IDEMPOTENCY_KEY_HEADER } from "./idempotency.js";
 import { hasHostLists, type PreflightOptions } from "./preflight.js";
 import {
 	isRedirectStatus,
@@ -45,19 +46,22 @@ import {
 } from "./url.js";
 
 /**
- * Chooses how redirects are handled. Origin-scoped headers and host lists need
- * every hop checked, which only works where a manual redirect exposes its
- * target: outside browsers and workers. In a page, a request with origin headers
- * refuses redirects; one with only host lists keeps the browser's own following.
+ * Chooses how redirects are handled. Origin-scoped headers, host lists and an
+ * idempotency key need every hop checked, which only works where a manual
+ * redirect exposes its target: outside browsers and workers. In a page, a request
+ * with origin headers refuses redirects; one with only host lists or a key keeps
+ * the browser's own following (a key is not a credential, so it may go with
+ * every hop there).
  *
  * @internal
  */
 export const redirectModeFor = (
 	originEntries: CompiledOriginHeaders,
 	hostLists: boolean,
+	idempotencyKey = false,
 ): RedirectMode => {
 	if (originEntries.length > 0) return hasPageContext() ? "refuse" : "follow";
-	return hostLists && !hasPageContext() ? "follow" : "transport";
+	return (hostLists || idempotencyKey) && !hasPageContext() ? "follow" : "transport";
 };
 
 /**
@@ -73,32 +77,64 @@ export const redirectModeFor = (
  * trusted. Hops to a scheme other
  * than http(s) are refused, as `fetch` refuses them.
  *
+ * An idempotency key goes on the first request and on every hop to that
+ * request's origin: the origin the client actually sends to, after any rewrite.
+ * Each hop is built from the request as it was before this hook ran, so a key
+ * set here never carries over to a hop by itself. A key the request already
+ * carries does: one from `FetchHttpClient.RequestInit` (merged onto the request
+ * before it is sent) or from a custom client's preprocessing. With the option
+ * set it is the call's only key, so such a key is removed from every request
+ * before the option's key and the hop's origin headers are applied.
+ *
  * @internal
  */
 export const makePrepare = (
 	target: RequestTarget,
 	originEntries: CompiledOriginHeaders,
 	options: PreflightOptions,
+	idempotencyKey?: string,
 ): PrepareRequest | undefined => {
 	const checkHosts = hasHostLists(options);
-	if (originEntries.length === 0 && !checkHosts) return undefined;
+	if (originEntries.length === 0 && !checkHosts && idempotencyKey === undefined) {
+		return undefined;
+	}
 	// Only a real trusted origin (the base URL's, or the page's) is exempt. On a
 	// server with `baseUrl: ""` the relative URL was parsed against a placeholder
 	// origin that nobody trusts, so every request, the first included, is checked.
 	const exemptOrigin = target.checkHosts ? undefined : target.trustedOrigin;
 	let sent = 0;
+	let keyOrigin: string | undefined;
+	const withKey = (request: HttpClientRequest.HttpClientRequest) =>
+		idempotencyKey === undefined
+			? request
+			: HttpClientRequest.setHeader(request, IDEMPOTENCY_KEY_HEADER, idempotencyKey);
+	// Calls without the option keep whatever key the request carries, as before.
+	const withoutInheritedKey = (request: HttpClientRequest.HttpClientRequest) =>
+		idempotencyKey === undefined
+			? request
+			: HttpClientRequest.removeHeader(request, IDEMPOTENCY_KEY_HEADER);
 	return (request) => {
 		sent++;
 		const url = resolveLikeTransport(request.url);
-		if (url === undefined) return request;
+		// A first request the transport cannot resolve still goes to the one origin
+		// the key is for; an unresolvable later hop gets no key at all.
+		if (url === undefined) {
+			if (idempotencyKey === undefined) return request;
+			return sent === 1
+				? withMultipartBoundary(withKey(request))
+				: withMultipartBoundary(withoutInheritedKey(request));
+		}
 		if (url.origin !== exemptOrigin) {
 			const refusal = refuseTarget(url, sent > 1, options);
 			if (refusal !== undefined) return refusal;
 		}
+		if (sent === 1) keyOrigin = url.origin;
 		const scoped = headersForOrigin(originEntries, url.origin);
-		return scoped === undefined
-			? request
-			: withMultipartBoundary(HttpClientRequest.setHeaders(request, scoped));
+		if (scoped === undefined && idempotencyKey === undefined) return request;
+		const base = withoutInheritedKey(request);
+		const withScoped = scoped === undefined ? base : HttpClientRequest.setHeaders(base, scoped);
+		const keyed = idempotencyKey !== undefined && url.origin === keyOrigin;
+		return withMultipartBoundary(keyed ? withKey(withScoped) : withScoped);
 	};
 };
 

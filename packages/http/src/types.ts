@@ -347,6 +347,40 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	originHeaders?: OriginHeaders;
 	/**
+	 * Sends an `Idempotency-Key` header so a server can tell a retried request
+	 * from a new one and apply it once. A string is sent as given; `true` makes a
+	 * new v4 UUID (from `crypto.randomUUID`, or `crypto.getRandomValues` where
+	 * that is missing).
+	 *
+	 * The call has one key, made when the effect runs: it is the same on every
+	 * retry and on redirect hops to the first request's origin, and running the
+	 * same effect again makes a new one (for `true`). A hop to another origin goes
+	 * without it. Outside browsers and workers the fetcher follows redirects
+	 * itself to do so; in a browser page or worker the browser follows them and
+	 * the key goes with every hop, as the page's own headers do. With the option
+	 * set it is the call's only key: an `Idempotency-Key` from
+	 * `FetchHttpClient.RequestInit` or added by a custom client is replaced on the
+	 * first origin and removed from hops to any other.
+	 *
+	 * Before anything is sent, a call fails with `invalid-option` for a value
+	 * other than `true` or a non-empty string of printable ASCII with no space at
+	 * either end, for `true` where neither source of randomness exists, and for a
+	 * key that differs from an `Idempotency-Key` set by hand in {@link headers} or
+	 * {@link originHeaders} (`true` always would). A matching key in {@link headers}
+	 * is sent once, scoped like the option's; a matching one in {@link originHeaders}
+	 * still goes to the origin it names. A key set only in {@link headers}, without
+	 * this option, is sent as it is today, to every hop. A same-origin hop keeps
+	 * the key whatever its method (a `GET` after a `303` included).
+	 *
+	 * The key alone does not change which requests are retried: in 3.x a `POST`
+	 * is retried like any method once {@link retries} is set. Servers that follow
+	 * the IETF draft (`draft-ietf-httpapi-idempotency-key-header`) expect a
+	 * structured-field string: the key in double quotes, with `\` and `"` inside
+	 * escaped. A string key is sent exactly as given, so it can carry that form;
+	 * the UUID made for `true` is sent unquoted.
+	 */
+	idempotencyKey?: string | true;
+	/**
 	 * Where relative paths resolve: an absolute `http(s)` URL, or a function called
 	 * each time the request runs. Replaces the default (no prefix in a browser or
 	 * web worker; otherwise `VITE_SITE_URL`, `SITE_URL`, then

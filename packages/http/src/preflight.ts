@@ -26,6 +26,7 @@
 import { Effect } from "effect";
 import { UrlParams } from "effect/http";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import {
 	findInvalidHook,
@@ -76,6 +77,8 @@ export type PreflightOptions = Pick<
 	| "signal"
 	| "onAttemptError"
 	| "onRetry"
+	| "headers"
+	| "idempotencyKey"
 >;
 
 /**
@@ -88,6 +91,8 @@ export type Preflight =
 			readonly _tag: "Ready";
 			readonly target: RequestTarget;
 			readonly originEntries: CompiledOriginHeaders;
+			/** The call's `Idempotency-Key`, made for this run, when the option is set. */
+			readonly idempotencyKey: string | undefined;
 	  }
 	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
@@ -144,7 +149,8 @@ export const runPreflight = (
 		findInvalidJitter(options.retryJitter) ??
 		findInvalidSignal(options.signal) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
-		findInvalidHook("onRetry", options.onRetry);
+		findInvalidHook("onRetry", options.onRetry) ??
+		findInvalidIdempotencyKey(options.idempotencyKey, options.headers, options.originHeaders);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
 	}
@@ -203,7 +209,19 @@ export const runPreflight = (
 		}
 	}
 
-	return { _tag: "Ready", target, originEntries: origins.entries };
+	// Made last, once every check has passed, and once per run: running the same
+	// effect again makes a new key for `idempotencyKey: true`.
+	const idempotency = resolveIdempotencyKey(options.idempotencyKey);
+	if (!idempotency.ok) {
+		return rejectPreflight(idempotency.message, safeUrl, "invalid-option");
+	}
+
+	return {
+		_tag: "Ready",
+		target,
+		originEntries: origins.entries,
+		idempotencyKey: idempotency.key,
+	};
 };
 
 /**

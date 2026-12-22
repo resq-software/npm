@@ -64,6 +64,8 @@ export interface AttemptPlan<T> {
 	readonly request: HttpClientRequest.HttpClientRequest;
 	readonly target: RequestTarget;
 	readonly originEntries: CompiledOriginHeaders;
+	/** The call's `Idempotency-Key`, sent on each request to the first request's origin. */
+	readonly idempotencyKey: string | undefined;
 	/** The call's options, for the per-hop host and origin-header checks. */
 	readonly options: PreflightOptions;
 	readonly redirectMode: RedirectMode;
@@ -133,7 +135,7 @@ export const runAttempt = <T>(
 				plan.client,
 				redirectMode,
 				maxRedirects,
-				makePrepare(plan.target, plan.originEntries, plan.options),
+				makePrepare(plan.target, plan.originEntries, plan.options, plan.idempotencyKey),
 			),
 		);
 
