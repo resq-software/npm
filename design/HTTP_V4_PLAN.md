@@ -16,13 +16,15 @@
 
 # `@resq-systems/http` 4.0 — Plan
 
-Status: **proposed**, 2026-12-21
+Status: **in progress**, updated 2026-12-22 (proposed 2026-12-21)
 Applies to: `@resq-systems/http`
 
-Nothing here is implemented. The plan covers the road from 3.2 to 4.0: fixes that
-can ship now, additions for 3.x minors, and the breaking changes that need a major
-release. Statements about today's behaviour were checked against the code at
-`5cbd8fb`, most of them with experiments against local servers.
+The 3.2.x fixes shipped in 3.2.1 (#425). Nothing from 3.3 on is implemented yet.
+The plan covers the road from 3.2 to 4.0: fixes that can ship now, additions for
+3.x minors, and the breaking changes that need a major release. Statements about
+today's behaviour were checked against the code at `5cbd8fb`, most of them with
+experiments against local servers; where 3.2.1 changed that behaviour, the text
+says so.
 
 ## What the package is for
 
@@ -85,7 +87,9 @@ The `future` flags, all removed in 4.0:
 
 ## 3.2.x — fixes
 
-These change no documented behaviour, so they ship as patches.
+**Shipped in 3.2.1 (#425).** These change no documented behaviour, so they shipped
+as a patch, each with its regression test. Two documentation points landed
+differently from what is written below; the notes in item 9 say how.
 
 1. **The package's span ends with the decoded body.** `withSanitizedSpan` sanitises
    only the error channel, so a custom tracer's `span.end` receives an
@@ -129,10 +133,15 @@ These change no documented behaviour, so they ship as patches.
      - a client built with `withCircuitBreaker`, or with `withRateLimiter` without
        `failsWith: "HttpClientError"`, carries the combinator's error in its type,
        so it does not satisfy the `HttpClient` service without a cast (3.3 adds a
-       typed helper). With `failsWith: "HttpClientError"` the limiter's failures
-       arrive as a `TransportError` whose `cause` is the `RateLimiterError`. Until
+       typed helper). With `failsWith: "HttpClientError"` Effect fails with a
+       `TransportError` whose `cause` is the `RateLimiterError`, but the fetcher
+       reports every client failure, that one included, as a `FetcherError` with
+       no `status` and no `cause`: a transport failure keeps only a scrubbed
+       message, because the raw error's message holds the unredacted URL. So a
+       combinator's error cannot be told apart from a network failure. Until
        `strictRetry` or 4.0 these errors are retried unless `retryOn` refuses
-       them;
+       them (3.2.1 documents it this way; an earlier draft of this plan said the
+       `cause` survived, which it does not);
      - a client-level breaker sees only response headers, so a body that stalls
        never counts against it. The breaker recipe wraps the whole call in
        `breaker.execute` with a classifier over the fetcher's errors (failures:
@@ -148,7 +157,8 @@ These change no documented behaviour, so they ship as patches.
        client-level `mapRequest` (an `x-api-key`, say), go to every hop, so
        per-origin credentials belong in `originHeaders`.
    - Effect's own `HttpClient` span ends with the raw `HttpClientResponse`
-     (unredacted URL and headers); see the 3.3 tracing option.
+     (unredacted URL and headers); see the 3.3 tracing option. 3.2.1 documents
+     the warning; the pointer to the tracing option is added when 3.3 ships it.
 
 ## 3.3 — safety additions
 
@@ -255,7 +265,10 @@ option or a `future` flag.
   combinator's error in its type, so it cannot be provided as the `HttpClient`
   service without a cast. The helper provides it and keeps the combinator's error
   recognisable (§4), including a `RateLimiterError` that arrives as the `cause` of
-  a `TransportError` under `failsWith: "HttpClientError"`.
+  a `TransportError` under `failsWith: "HttpClientError"`. Today the fetcher drops
+  that `cause` with the rest of the raw error (3.2.x item 9), so the
+  classification happens before the transport message is scrubbed, and only the
+  classification is kept, never the raw error.
 - **The `future` flags** in the table above.
 
 ## 3.4 — responses and clients
@@ -585,8 +598,8 @@ The idempotency key works like this:
 
 ### 4. Retry only failures that can recover
 
-**Today.** The built-in rule retries everything except a non-`429` `4xx` (so `408` is
-not retried) and a schema failure. That includes `501 Not Implemented`, `505`, `511`
+**Today.** The built-in rule retries everything except a `3xx` (since 3.2.1), a
+non-`429` `4xx` (so `408` is not retried) and a schema failure. That includes `501 Not Implemented`, `505`, `511`
 and a malformed `2xx` body, which fails the same way on every attempt. A timeout
 that carries a non-`429` `4xx` status (an error body that stalled) is deliberately
 not retried. `Retry-After` is read on `429` and `503` only, and the wait is the
@@ -763,7 +776,9 @@ onto the base (`<base>/file:///etc/passwd`).
   characterisation tests below and before the §2 error work, which touches the same
   sites.
 - **One redaction helper** for pre-flight, execution, transport scrubbing and span
-  attributes (3.2.x item 2).
+  attributes (3.2.x item 2). Done in 3.2.1: one name list
+  (`currentQueryRedactionNames`) feeds one redactor (`redactUrlWithPatterns`) at
+  every site.
 - **One internal response path** that every verb maps over (3.4), so the metadata
   APIs, `withResponse`, endpoints and the plain verbs cannot diverge.
 - **Retry decisions from `kind`.** Replace the `finalFailures` `WeakSet`, which marks
@@ -863,7 +878,7 @@ Also unchanged in 4.0:
 
 | Release | Contents |
 |---|---|
-| 3.2.x | characterisation tests first, then the fixes above in place, each with its regression test; no code moves |
+| 3.2.x | shipped in 3.2.1 (#425): the fixes above in place, each with its regression test; no code moved |
 | 3.3 | first the behaviour-preserving `executeFetch` split and the `kind`-based retry decision, guarded by those tests; then the safety additions and the `future` flags |
 | 3.4 | `FetcherResponse`, `responseType`, headers on status errors, `makeFetcher`, `request()`, `onAttempt` and `onSettled`, the retry budget and origin limit, `/testing` |
 | 3.5 | `withResponse` and `getStream` |
