@@ -19,7 +19,10 @@
 Status: **in progress**, updated 2026-12-22 (proposed 2026-12-21)
 Applies to: `@resq-systems/http`
 
-The 3.2.x fixes shipped in 3.2.1 (#425). Nothing from 3.3 on is implemented yet.
+The 3.2.x fixes shipped in 3.2.1 (#425). 3.3 is under way on master and not yet
+released: cancellation (#435), `bodyExcerpt` and `toSafeJSON` (#436), bounded
+body reading (#438), backoff shaping (#440) and the retry hooks (#441). Nothing
+from 3.4 on is implemented yet.
 The plan covers the road from 3.2 to 4.0: fixes that can ship now, additions for
 3.x minors, and the breaking changes that need a major release. Statements about
 today's behaviour were checked against the code at `5cbd8fb`, most of them with
@@ -238,19 +241,29 @@ option or a `future` flag.
   `Retry-After`, and `maxRetryAfter` keeps its meaning (a longer `Retry-After`
   ends the retries).
 - **Callbacks.** `onAttemptError(error, { attempt, retriesLeft, willRetry })` fires
-  once per failed attempt of any kind; `willRetry` is computed after the retry
-  decision, the deadline check and the retry budget (3.4), so it is never wrong. `onRetry({ attempt, nextAttempt, delayMs,
-  error })` fires before each backoff sleep. Rules for these and every later hook:
+  once per failed attempt of any kind. It runs after the retry decision (`retryOn`
+  included), the deadline check and the retry budget (3.4), so `willRetry: false`
+  is final; `willRetry: true` can still be cut short by the deadline or the signal
+  during the hooks or the sleep. `onRetry({ attempt, nextAttempt, delayMs,
+  error })` fires before each backoff sleep. Neither fires for a call that never
+  sends (a pre-flight rejection or a refused body), nor for an attempt that the
+  deadline or the signal cuts off. Rules for these and every later hook:
   - hooks observe; they cannot change the request, URL, method, body or headers. A
     rewrite after pre-flight could slip past the host lists, and a header added by
     a hook would go to every hop, cross-origin ones included. Request shaping stays
     with `headers`, `originHeaders`, `baseUrl` and a client-level `mapRequest`;
-  - a hook may return nothing or an `Effect<void>` that needs no services; services
-    are captured when the hook is created, so the call's requirement stays
-    `HttpClient`;
+  - a hook may return nothing, a promise, or an Effect that needs no services
+    (`FetcherHookResult`), and the call waits for it. Services are captured when
+    the hook is created, so the call's requirement stays `HttpClient`. A promise is
+    awaited and its rejection isolated like a throw, because an `async` callback's
+    rejection would otherwise go unhandled (today's `onError` footgun). Any other
+    return value is a type error, so a one-expression hook whose expression has a
+    value needs braces;
   - hooks run inside the package span and count against `deadline`, not `timeout`;
   - a failure, defect or exception in a new hook is caught, recorded on the span by
-    hook name only, and never changes the call's outcome; interruption always
+    hook name only (attribute `resq.http.hook_failed`, the last hook to fail, plus
+    one `resq.http.hook_failed` event per failure), and never changes the call's
+    outcome; a tracer that throws while recording is ignored too; interruption always
     propagates. `onError` and `retryOn` keep today's behaviour, where a throw
     propagates, until 4.0 or `future.terminalOnError` (§7);
   - errors handed to hooks have redacted URLs, but until 4.0, or until
@@ -703,8 +716,9 @@ failures never reach it.
 pre-flight rejections included. Per-attempt visibility is `onAttemptError` and
 `onRetry` (3.3). The order is fixed: `onAttempt`, then `onAttemptError`, then
 `onRetry` or `onError`, then `onSettled`. Within one attempt the order is: the
-`originLimit` permit, `onAttempt`, the send, `onAttemptError`, the retry decision,
-the deadline and budget checks, `onRetry`, the sleep. A rejection before any send
+`originLimit` permit, `onAttempt`, the send, the retry decision, the deadline and
+budget checks, `onAttemptError`, `onRetry`, the sleep. The decision comes before
+`onAttemptError` so that `willRetry` is exact (shipped this way in 3.3). A rejection before any send
 (pre-flight, `concurrency-limited`) fires only `onError` and `onSettled`, with the
 attempt that was about to start (`1` for pre-flight).
 
