@@ -178,7 +178,11 @@ const waitFor = (promise: Promise<void>, ms: number): Promise<void> =>
 		promise.then(finish, finish);
 	});
 
-/** Report an eviction failure without ever throwing. The cache key is not logged: it may hold user data. */
+/**
+ * Report an eviction failure without ever throwing. The message never includes the cache
+ * key, which may hold user data; the cache's own error is passed along as it is, so a
+ * cache that puts keys in its errors has them logged.
+ */
 const reportEvictionFailure = (message: string, error: unknown): void => {
 	try {
 		console.error(`[decorators] memoizeAsync: ${message}`, error);

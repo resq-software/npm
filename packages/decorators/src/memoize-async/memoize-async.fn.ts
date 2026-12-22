@@ -79,6 +79,13 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  *   which also states what they do not cover. Expiry state lives in this process:
  *   another process, or this one after a restart, can still read an entry the
  *   store kept.
+ * - Each memoizer must own its keys in the store. An entry another memoizer,
+ *   process or client wrote under the same key is served without an expiry record,
+ *   and this memoizer's evictions (retries and second sweeps included) can remove
+ *   it, costing that writer a recompute.
+ * - An eviction failure is reported with `console.error`. The message never
+ *   includes the key, but the cache's own error is passed along as it is, so a
+ *   cache that puts keys in its errors has them logged.
  * - Cancellation is not supported (no `AbortSignal`); failure is always a
  *   rejected promise, never a resolved error-shaped value.
  *
@@ -208,7 +215,13 @@ export function memoizeAsyncWithPolicy<T = unknown, D = unknown, A extends unkno
 		}
 
 		const prom = (async (): Promise<D> => {
-			if (cachesNothing) return originalMethod.apply(this, args);
+			if (cachesNothing) {
+				// Yield first, as the cache read does otherwise: the promise is registered
+				// before the method runs, so a same-key call the method makes synchronously
+				// shares this computation instead of starting another.
+				await Promise.resolve();
+				return originalMethod.apply(this, args);
+			}
 
 			// Single authoritative read. Awaiting `has()` and then `get()` separately
 			// races with expiry/eviction: a TTL `delete` (scheduled below) or a

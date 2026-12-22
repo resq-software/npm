@@ -295,7 +295,9 @@ directly.
   the unit tests cover it.
 - Another process writing the key, or this one after a restart. The expiry records live in
   memory, so neither the gate nor the evictions cover entries this process did not write
-  in its lifetime.
+  in its lifetime, and this process's evictions (retries and second sweeps included) can
+  remove an entry another writer stored under the same key. Each memoizer must own its
+  keys.
 - The cap on abandoned records (see above).
 - The cap on pending landings. The code keeps at most 32 rejected writes per key that may
   still land; past that it merges the two oldest into one that expires as early and may

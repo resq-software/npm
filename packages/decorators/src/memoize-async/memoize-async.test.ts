@@ -564,4 +564,25 @@ describe("memoizeAsyncFn TTL with an async cache that misbehaves", () => {
 		expect(set).not.toHaveBeenCalled();
 		expect(store.get("k")).toBe("prefilled");
 	});
+
+	test("a TTL of 0 or less shares the computation with a same-key call the method makes", async () => {
+		for (const expirationTimeMs of [0, -1]) {
+			// Arrange: the first computation calls the memoized function again, synchronously.
+			let calls = 0;
+			let reentrant: Promise<number> | undefined;
+			const fn: () => Promise<number> = memoizeAsyncFn(async () => {
+				const call = ++calls;
+				if (call === 1) reentrant = fn();
+				return call;
+			}, expirationTimeMs);
+
+			// Act
+			const first = await fn();
+
+			// Assert: the inner call joined the outer one instead of starting another.
+			expect(first).toBe(1);
+			await expect(reentrant).resolves.toBe(1);
+			expect(calls).toBe(1);
+		}
+	});
 });
