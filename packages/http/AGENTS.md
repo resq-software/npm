@@ -18,7 +18,7 @@ bun --filter @resq-systems/http test
 - `preflight.ts` — checks made before any I/O: numeric options, origin-header keys, base URL, request target, host lists and URL scheme.
 - `retry.ts` — the retry loop (`runWithRetries`, bounded by the deadline and the caller's `signal`), `decideRetry` (the built-in rule by error `kind`, then `retryOn`) and `Retry-After` parsing. `response.ts` — non-2xx errors, JSON parsing and schema validation.
 - `redirect-policy.ts` — which redirect mode a request uses, the per-hop check and origin-scoped headers, and why a redirect went unfollowed.
-- `types.ts` — `FetcherOptions` and the other public types. `errors.ts` — `FetcherError`, `FetcherValidationError`, the `kind`/`reason` unions and their guards. `schemas.ts` — the envelope schema builders.
+- `types.ts` — `FetcherOptions` and the other public types. `errors.ts` — `FetcherError`, `FetcherValidationError`, the `kind`/`reason` unions, their guards, and the body-free `toSafeJSON()` (status and parse messages rebuilt without the body, which stays on `bodyExcerpt`). `schemas.ts` — the envelope schema builders.
 - `tracing.ts` — trace IDs and the body-free client span. `runtime.ts` — browser/worker detection.
 - `url.ts` — base-URL resolution, query appending, request-target resolution (parsed exactly as the HttpClient will), host allow/block matching and origin-scoped header matching.
 - `redirect.ts` — checked redirects: `redirect: "manual"` plus `HttpClient.followRedirects` over a client whose send step checks and decorates every hop.

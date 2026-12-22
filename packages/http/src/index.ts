@@ -46,7 +46,9 @@ export type {
 	FetcherErrorKind,
 	FetcherErrorMetadata,
 	FetcherErrorReason,
+	FetcherErrorSafeJSON,
 	FetcherValidationErrorMetadata,
+	FetcherValidationErrorSafeJSON,
 } from "./errors.js";
 export { FetcherError, FetcherValidationError } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";

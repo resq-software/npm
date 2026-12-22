@@ -77,7 +77,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
 | `respectRetryAfter` | `boolean` | `true` | Honours `Retry-After` headers (seconds or HTTP-date) on `429`/`503` responses |
 | `maxRetryAfter` | `number` | `60000` | Longest `Retry-After` (ms) that is waited out; a longer one fails fast instead of sleeping |
-| `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in a non-2xx error message and in `responseData.responseText` of an unparseable 2xx body (`Infinity` keeps all) |
+| `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in a non-2xx error message, in `bodyExcerpt`, and in `responseData.responseText` of an unparseable 2xx body (`Infinity` keeps all) |
 | `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
@@ -141,7 +141,7 @@ Each retry starts the redirect chain again from the original URL. The hop limit 
 - **`retryOn` replaces that rule.** It receives `{ error, status, method, attempt, retryableByDefault, isBrowser }` and returns whether to retry, so it can narrow the default (`(c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)` stops retrying `429` in the browser) or widen it. It runs only while retries remain and cannot override `deadline`, `maxRetryAfter` or failures that are final by nature (a refused redirect).
 - A timeout that fires while a `429`/`503` body is still arriving keeps the response's `status` and `Retry-After`, so the next wait still honours it.
 - An aborted call (`signal`) is final: it is never retried and never reaches `retryOn`.
-- Set `deadline` to bound total wall-clock time across all attempts and retry waits. When the next wait (backoff or `Retry-After`) would end at or after the deadline, the fetcher fails right away rather than sleeping until it. The resulting `FetcherError` has the message `Request exceeded deadline`, carries the **last real failure's** `status`, `responseData` and `retryAfterMs`, and exposes that failure as `error.cause`. A first attempt that hangs is cut off at the deadline (`status` is then absent).
+- Set `deadline` to bound total wall-clock time across all attempts and retry waits. When the next wait (backoff or `Retry-After`) would end at or after the deadline, the fetcher fails right away rather than sleeping until it. The resulting `FetcherError` has the message `Request exceeded deadline`, carries the **last real failure's** `status`, `responseData`, `bodyExcerpt` and `retryAfterMs`, and exposes that failure as `error.cause`. A first attempt that hangs is cut off at the deadline (`status` is then absent).
 
 ### Cancellation
 
@@ -297,6 +297,12 @@ A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fe
 | `deadlineMs` | `number?` | On a `deadline` failure, the `deadline` that elapsed |
 | `abortReason` | `unknown` | On an `aborted` failure, the signal's `reason`, as given |
 | `contentType` | `string?` | On a `parse` failure, the response's `Content-Type` (cleaned and capped), when it had one |
+| `bodyExcerpt` | `string?` | On a `status` or `parse` failure, the body as text, cleaned of control characters and capped at `maxErrorBodyChars`, for JSON and non-JSON bodies alike (a `429` included, whose message leaves the body out). Absent when the body could not be read, and on other kinds except `deadline`, which carries the last failure's. **Upstream content, not redacted** |
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `toSafeJSON()` | `FetcherErrorSafeJSON` | The failure without body text, for logging (see [Logging errors](#logging-errors)) |
+| `toString()` | `string` | One line with the message, URL, status, attempt and trace ID. The message can quote the body |
 
 #### `FetcherValidationError`
 
@@ -313,6 +319,23 @@ Thrown when response data fails schema validation.
 | `attempt` | `number?` | Retry attempt number |
 | `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
 
+`toSafeJSON()` returns a `FetcherValidationErrorSafeJSON`: the failure without `problems` or `responseData`.
+
+#### Logging errors
+
+An error's `message`, `toString()`, `responseData` and `bodyExcerpt`, and `JSON.stringify(error)`, can all carry upstream body text: personal data, tokens or stack traces. Log `toSafeJSON()` instead. It returns a new plain object with no body text:
+
+```ts
+program.pipe(
+  Effect.tapError((error) => Effect.logError("request failed", error.toSafeJSON())),
+);
+```
+
+- A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs` and `contentType` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause` and `abortReason` are left out.
+- A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt` and `traceId`.
+- Fields an error does not have are left out rather than set to `undefined`.
+- A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.
+
 ### Observability & Redaction (`@resq-systems/http/observability`)
 
 - Every `fetcher` call emits a client span following the [OpenTelemetry HTTP client conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-client). The span name is the HTTP method (e.g. `GET`). Attributes: `http.request.method`, `url.full` (redacted), `url.scheme`, `server.address`, `server.port` (absolute URLs), `http.response.status_code`, `http.request.resend_count` (only once a retry happened) and, on failure, `error.type` (the status code as a string, otherwise the error tag, e.g. `FetcherError`). Package-specific markers live under `resq.http.*`: `resq.http.timeout`, `resq.http.aborted`, `resq.http.deadline_exceeded`, `resq.http.deadline_ms`, `resq.http.validation_failed`, `resq.http.retry_after_ms`.
@@ -320,7 +343,7 @@ Thrown when response data fails schema validation.
 - Effect's own `HttpClient` also opens a child span for the exchange; the fetcher gives it the same URL and header redaction rules for its attributes. Effect ends that span with the raw `HttpClientResponse` (or a `StatusCodeError` holding it), whose request carries the unredacted wire URL and headers, so a tracer that records span exits sees them.
 - **Default URL redaction** (error `url`/`message`, `url.full`, `httpRedactionLayer`) is case-insensitive and pattern-based, not a fixed name list. It covers any parameter whose name contains `token`, `secret`, `passw`, `pwd`, `apikey`/`api_key`/`api-key`, `auth` (`auth`, `authorization`, `oauth_*`), `credential`, `session`, `jwt`, `bearer`, `signature` or `private`, any name ending in `key` (`apiKey`, `licenseKey`, `signing_key`), plus the exact names `sig`, `code`, `sid`, `otp`, `state` and `challenge`. Only names are matched: a secret nested inside another value (a callback URL in `?next=`), a path parameter (`;jsessionid=`) or a pair with no name is not redacted, so add a pattern of your own for those. It is deliberately broad (an unrelated `?author=` is redacted too) because it only affects what is logged, traced or reported, never the request. Harmless parameters such as `page`, `sort` and `q` stay visible. Add your own with `redactedQueryParams` (strings match exactly, case-insensitively; `RegExp`s are tested against the name).
 - **Fragments**: `key=value` pairs in the URL fragment are redacted with the same rules (so an OAuth implicit-flow `#access_token=...` never leaks), including hash-routed `#/path?token=...`; a plain anchor such as `#section` is left as is. The fragment is never sent on the wire, so the fetcher leaves it out of the request it hands to the `HttpClient`, which also keeps it out of that client's own span. `redactAllUrlParams` redacts every fragment value as well.
-- **Error messages and `responseData` can contain the upstream response body.** For non-2xx responses the `FetcherError.message` embeds the response text (`HTTP 500: <body>`), JSON parse failures embed up to 200 characters of it, and `responseData` holds the parsed or raw body. These are not redacted; treat them as sensitive and avoid forwarding them to untrusted sinks. Error `url`s and transport-error messages are redacted.
+- **Error messages and `responseData` can contain the upstream response body.** For non-2xx responses the `FetcherError.message` embeds the response text (`HTTP 500: <body>`), JSON parse failures embed up to 200 characters of it, and `responseData` holds the parsed or raw body. These are not redacted, and neither is `bodyExcerpt`; treat them as sensitive and avoid forwarding them to untrusted sinks. Log `error.toSafeJSON()` instead (see [Logging errors](#logging-errors)). Error `url`s and transport-error messages are redacted.
 - `httpRedactionLayer` / `createHttpRedactionLayer(options?)`: Effect `Layer` extending `Headers.CurrentRedactedNames` and `UrlParams.CurrentRedactedNames` with common secret patterns. The fetcher reads `UrlParams.CurrentRedactedNames` once per call and adds the defaults and `redactedQueryParams`; that one list redacts the URL everywhere the call reports it: pre-flight rejections, attempt errors, transport messages and both spans.
 - `redactUrl(url, extraPatterns?)` / `redactAllUrlParams(url)` / `redactingEveryUrlParam(effect)`: Helpers to scrub credentials and query parameters from logs, spans, and errors without altering wire requests.
 
