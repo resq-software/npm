@@ -72,6 +72,8 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 |--------|------|---------|-------------|
 | `retries` | `number` | `0` | Retry count on failure (integer, or `Infinity` bounded by `deadline` / `retryOn`) |
 | `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff); must be finite |
+| `maxRetryDelay` | `number` | `Infinity` | Most milliseconds the computed backoff may reach; never applied to `Retry-After` |
+| `retryJitter` | `"none" \| "full"` | `"none"` | `"full"` waits a random share of the capped backoff, drawn from Effect's `Random` |
 | `retryOn` | `(context: RetryContext) => boolean` | -- | Replaces the built-in retry rule; receives its verdict as `retryableByDefault` (see [Retry Behavior](#retry-behavior)) |
 | `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers, body and redirects; `Infinity` for none |
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
@@ -92,7 +94,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
-Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent.
+Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`.
 
 The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply to absolute URLs and to relative paths that resolve to another origin than the base (in a browser, `//evil.com/x`, `/\evil.com/x` or `" https://evil.com"` all do). A plain relative path on the base origin is not checked, so `fetcher("/api/...")` is never blocked. The check is repeated on the URL the client actually sends, so a custom client that rewrites requests (`prependUrl`, a gateway) cannot move one past the lists. Outside browsers, every redirect hop is checked too (see [Redirects](#redirects)).
 
@@ -135,8 +137,9 @@ Each retry starts the redirect chain again from the original URL. The hop limit 
 
 ### Retry Behavior
 
-- Uses exponential backoff starting from `retryDelay`.
-- Honours server `Retry-After` headers (delta-seconds or HTTP-date) on `429` and `503` responses by default: the wait before a retry is `max(backoff, Retry-After)`.
+- Uses exponential backoff starting from `retryDelay`: `retryDelay × 2ⁿ` before retry `n + 1`.
+- **Shaping the backoff.** `maxRetryDelay` caps it, and `retryJitter: "full"` then waits a random share of the capped value, from `0` up to it, so clients that failed together do not retry together. The wait before retry `n + 1` is `share × min(maxRetryDelay, retryDelay × 2ⁿ)`, with `share` from `[0, 1)` (or `1` without jitter). Capping first keeps late retries spread out below the cap. The share comes from Effect's `Random` service, so tests can seed it with `Random.withSeed` or provide their own (a share outside `[0, 1]` is clamped into it, and one that is not a finite number counts as `1`), and one is drawn only when a retry's wait is computed (not for a failure that will not be retried).
+- Honours server `Retry-After` headers (delta-seconds or HTTP-date) on `429` and `503` responses by default: the wait before a retry is `max(backoff, Retry-After)`, where `backoff` is the shaped value. `Retry-After` itself is never capped or jittered.
 - **Long `Retry-After` fails fast.** When the server asks for longer than `maxRetryAfter` (default 60 s), the fetcher does not sleep and does not truncate the wait: it stops retrying immediately and fails with the real HTTP error (`status`, `responseData` and `retryAfterMs` intact). Opt out of `Retry-After` entirely with `respectRetryAfter: false` (pure exponential backoff).
 - **Retries by default**: 429 (rate limit), 5xx, network errors, timeouts, unparseable 2xx bodies.
 - **Never retries by default**: validation errors, 3xx, 4xx (except 429). A `3xx` reaches the error path only when it was not followed (a `304` or another `3xx` that is not a redirect, a redirect with no `Location`, or any `3xx` from a client that does not follow), and asking again returns the same answer. A redirect the fetcher refuses or cannot follow (past `maxRedirects`, an invalid `Location`, a refused host) is final and never reaches `retryOn`.

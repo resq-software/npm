@@ -90,6 +90,26 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	retryDelay?: number;
 	/**
+	 * How much of the computed backoff to wait. `"none"` (the default) waits all
+	 * of it. `"full"` waits a random share of it, from `0` up to the capped
+	 * backoff ("full jitter"), so clients that failed together do not retry
+	 * together. The share comes from Effect's `Random` service, so a test can
+	 * seed it with `Random.withSeed` or provide its own; a share outside `[0, 1]`
+	 * is clamped into it, and one that is not a finite number counts as `1`.
+	 *
+	 * A server's `Retry-After` is never jittered: the wait is at least that long.
+	 */
+	retryJitter?: "none" | "full";
+	/**
+	 * Most milliseconds the computed backoff may reach. The doubled
+	 * {@link retryDelay} is capped first and then jittered (see
+	 * {@link retryJitter}), so late retries stay spread out below the cap. A
+	 * server's `Retry-After` is never capped; {@link maxRetryAfter} still decides
+	 * whether it is waited out. A non-negative number, or `Infinity` (the
+	 * default) for no cap.
+	 */
+	maxRetryDelay?: number;
+	/**
 	 * Decides whether a failed attempt is retried, replacing the built-in rule
 	 * (whose verdict it receives as `retryableByDefault`, so it can narrow or widen
 	 * it). For example, to stop retrying `429` in the browser:
