@@ -115,7 +115,7 @@ A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both m
 - `bodyType: "json"` (the default) sends `JSON.stringify(body)` as `application/json`.
 - `bodyType: "text"` sends `JSON.stringify` of an object or array, or `String(...)` of a primitive, as `text/plain`.
 - A `FormData` body is sent as multipart whatever `bodyType` says. Any `Content-Type` from `headers` or `originHeaders` is dropped for it: only the runtime knows the multipart boundary, and it adds `multipart/form-data; boundary=…` only when no content type is set.
-- A body that cannot be serialised (a cycle, a `BigInt`, a value with no JSON form) fails the call before anything is sent, with a `FetcherError` whose message is `Failed to serialize request body as JSON` (or `as text`) and whose `cause` is the original error. The message never quotes the body. The failure is final (never retried), reports `attempt: 1` and is passed to `onError`, as is a `bodyType: "form"` call without a `FormData` body.
+- A body that cannot be serialised (a cycle, a `BigInt`, a value with no JSON form) fails the call before anything is sent, with a `FetcherError` whose message is `Failed to serialize request body as JSON` (or `as text`) and whose `cause` is the original error. The message never quotes the body. The failure is `rejected` (reason `body-encoding`), so never retried, reports `attempt: 1` and is passed to `onError`, as is a `bodyType: "form"` call without a `FormData` body (reason `body-type-mismatch`).
 
 ### Redirects
 
@@ -125,7 +125,7 @@ A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both m
 - Every hop is checked against the host lists before it is requested. A hop to the trusted origin (the base URL's, or the page's) of an unchecked relative request remains exempt, as that request was. With `baseUrl: ""` on a server there is no trusted origin, so every request is checked, the first one included.
 - Origin headers are added only to hops on a matching origin. `Authorization`, `Proxy-Authorization` and `Cookie` are dropped once a hop leaves the origin, and `303` (or `301`/`302` after a `POST`) switches to `GET` without the body, as `fetch` does. Headers in a provided `FetchHttpClient.RequestInit` are moved onto the first request (its own headers win on a clash), because the transport would otherwise add them to every hop; they are then dropped across origins like the rest.
 - A hop to a scheme other than `http`/`https` is refused, as `fetch` refuses it.
-- A refused hop, or one past `maxRedirects`, fails the call with a `FetcherError` that is never retried. The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
+- A refused hop, or one past `maxRedirects`, fails the call with a `rejected` `FetcherError` that is never retried; its `reason` says why (`redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location` or `redirect-limit`). The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
 
 Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists leaves redirects to the browser. Requests without these options are unchanged everywhere.
 
@@ -147,7 +147,7 @@ Each retry starts the redirect chain again from the original URL. The hop limit 
 The fetcher runs on whatever `HttpClient` you provide, so Effect's client combinators apply to every attempt. Some combinations need care:
 
 - **Let one layer own retries.** `Effect.retry` around the fetcher, or `HttpClient.retryTransient` on the client, multiplies with `retries`: `retries: 2` inside a three-try `retryTransient` sends up to 9 requests.
-- **Combinator errors and the service type.** A client built with `HttpClient.withCircuitBreaker`, or with `HttpClient.withRateLimiter` without `failsWith: "HttpClientError"`, carries the combinator's error in its type, so it does not satisfy the `HttpClient` service without a cast. Whatever the client fails with (a `RateLimiterError`, a `CircuitBreakerError`, or a `TransportError` from `failsWith: "HttpClientError"`) reaches you as a `FetcherError` without `status` and without the original error as `cause`, and the default rule retries it, against an open circuit too. Refuse it in `retryOn`, or keep the combinator off the client and wrap the call instead (below).
+- **Combinator errors and the service type.** A client built with `HttpClient.withCircuitBreaker`, or with `HttpClient.withRateLimiter` without `failsWith: "HttpClientError"`, carries the combinator's error in its type, so it does not satisfy the `HttpClient` service without a cast. Whatever the client fails with (a `RateLimiterError`, a `CircuitBreakerError`, or a `TransportError` from `failsWith: "HttpClientError"`) reaches you as a `FetcherError` of kind `transport` without `status` and without the original error as `cause`, and the default rule retries it, against an open circuit too. Anything but Effect's own `TransportError` has the reason `client-error`, so `retryOn: ({ error, retryableByDefault }) => retryableByDefault && !(error.kind === "transport" && error.reason === "client-error")` refuses it; or keep the combinator off the client and wrap the call instead (below).
 - **Circuit breakers belong around the call.** A client-level breaker sees only the response headers, so a body that stalls never counts against it. Wrap the whole call in `breaker.execute` from `effect/persistence` (experimental in Effect 4.2) with a classifier over the fetcher's errors:
 
   ```ts
@@ -155,10 +155,21 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
   import { Cause, Effect, Exit, Option } from "effect";
   import { CircuitBreaker } from "effect/persistence";
 
-  // Count outages; ignore other 4xx, validation failures and interruptions.
-  const isOutage = (error: FetcherError | FetcherValidationError) =>
-    error._tag === "FetcherError" &&
-    (error.status === undefined || error.status >= 500 || error.status === 408 || error.status === 429);
+  // Count outages; ignore other 4xx, validation failures, calls refused before a
+  // send (`rejected`), client-side errors and interruptions.
+  const isOutage = (error: FetcherError | FetcherValidationError): boolean => {
+    switch (error.kind) {
+      case "timeout":
+      case "deadline":
+        return true;
+      case "transport":
+        return error.reason !== "client-error";
+      case "status":
+        return error.status !== undefined && (error.status >= 500 || error.status === 408 || error.status === 429);
+      default:
+        return false;
+    }
+  };
 
   const program = Effect.gen(function* () {
     const breaker = yield* CircuitBreaker.make({ tripPolicy: CircuitBreaker.consecutive(5) });
@@ -175,7 +186,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
   }).pipe(Effect.provide(CircuitBreaker.layerStoreMemory()));
   ```
 
-  An open circuit fails the call with a `CircuitBreakerError`, so the call's error type gains it. A `FetcherError` without `status` is a transport failure, a timeout or a deadline, but also a pre-flight rejection (an invalid option or URL, a refused host, an unserialisable body), so a misconfigured call counts as an outage too.
+  An open circuit fails the call with a `CircuitBreakerError`, so the call's error type gains it. Classifying by `kind` keeps a misconfigured call (an invalid option or URL, a refused host or redirect, an unserialisable body: all `rejected`) from counting as an outage.
 - **Rate limiters.** `withRateLimiter` retries `429` itself, without limit unless `times` is set. Set `times: 0` and leave `429` to the fetcher's `Retry-After` rules. A limiter's wait counts against the per-attempt `timeout`.
 - **Request rewrites.** A client-level `mapRequest` that rewrites the URL is checked against `allowedHosts` / `blockedHosts` only when host lists are set.
 - **Cross-origin headers.** On a cross-origin redirect, `fetch` drops `Authorization` (Node's also `Proxy-Authorization` and `Cookie`) and Effect's redirect follower drops `Authorization`, `Proxy-Authorization`, `Cookie` and `baggage`. Any other header, whether from `headers` or from a client-level `mapRequest` (an `x-api-key`, say), goes to every hop. Per-origin credentials belong in `originHeaders`.
@@ -229,11 +240,24 @@ const ApiUser = createApiResponseSchema(UserSchema);
 
 ### Error Types
 
-Both error classes carry a literal `_tag` discriminant (`"FetcherError"` / `"FetcherValidationError"`) so callers can handle them with `Effect.catchTag` and `Effect.catchTags`.
+Both error classes carry a literal `_tag` discriminant (`"FetcherError"` / `"FetcherValidationError"`) so callers can handle them with `Effect.catchTag` and `Effect.catchTags`, and a `kind` that says what failed, so one `switch` handles both.
 
 #### `FetcherError`
 
-Thrown on network errors, timeouts, deadlines, and non-2xx responses.
+Thrown for every failure other than a schema rejection. Tell them apart by `kind`, and for `rejected` and `transport` failures by `reason`; message text is not a stable interface.
+
+| `kind` | When | `reason` | Retried by default |
+|---|---|---|---|
+| `status` | a non-2xx response | -- | unless it is a `3xx` or a `4xx` other than `429` |
+| `timeout` | an attempt's `timeout` elapsed; `status` is set when a non-2xx response's body stalled | -- | as `status` when a status is set, otherwise yes |
+| `deadline` | the call's `deadline` elapsed | -- | no (it ends the call) |
+| `transport` | the request or its body did not complete | `network` (Effect's `TransportError`), `body-read` (a `2xx` body could not be read), `client-error` (anything else the `HttpClient` failed with, such as a combinator's error) | yes |
+| `parse` | a `2xx` body arrived and is not valid JSON | -- | yes |
+| `rejected` | refused before a send, or at a redirect hop | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit` | never, and `retryOn` is not asked |
+
+`too-large` and `aborted` are reserved for upcoming response-size limits and `signal` support, and nothing reports them yet. More reasons may be added in minor releases.
+
+A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fetcher, say) reaches you unchanged, and the built-in rule classifies it by its own `kind`: a nested `deadline` or `rejected` failure is not retried. An error you construct without a `kind` gets the default above, so it is retried or not by its status, as before.
 
 | Property | Type | Description |
 |----------|------|-------------|
@@ -246,6 +270,11 @@ Thrown on network errors, timeouts, deadlines, and non-2xx responses.
 | `attempt` | `number?` | Attempt number, from `1`. Pre-flight and body-encoding failures report `1` |
 | `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
 | `retryAfterMs` | `number?` | Parsed `Retry-After` delay in ms on `429`/`503` responses |
+| `kind` | `FetcherErrorKind` | What failed (table above). An error you construct yourself defaults to `status` when given a status and to `transport` otherwise |
+| `reason` | `FetcherErrorReason?` | Why a `rejected` or `transport` failure happened (table above) |
+| `timeoutMs` | `number?` | On a `timeout` failure, the `timeout` that elapsed |
+| `deadlineMs` | `number?` | On a `deadline` failure, the `deadline` that elapsed |
+| `contentType` | `string?` | On a `parse` failure, the response's `Content-Type` (cleaned and capped), when it had one |
 
 #### `FetcherValidationError`
 
@@ -254,6 +283,7 @@ Thrown when response data fails schema validation.
 | Property | Type | Description |
 |----------|------|-------------|
 | `_tag` | `"FetcherValidationError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
+| `kind` | `"validation"` | Always `validation`, so a `switch` on `kind` covers both classes |
 | `message` | `string` | Error description |
 | `url` | `string` | Request URL (redacted) |
 | `problems` | `string` | Schema validation errors |

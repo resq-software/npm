@@ -1,0 +1,269 @@
+/**
+ * Copyright 2026 ResQ Systems, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @fileoverview Runs one attempt of a fetcher call: sends the request through
+ * the redirect policy within the per-attempt timeout, turns what comes back (a
+ * response, a refused or unfollowed redirect, a transport failure) into the
+ * parsed body or a {@link FetcherError}, then validates the body.
+ *
+ * @module @resq-systems/http/attempt
+ */
+
+import { Duration, Effect, pipe } from "effect";
+import {
+	Headers as HttpHeaders,
+	HttpClient,
+	HttpClientError,
+	type HttpClientRequest,
+	type HttpClientResponse,
+	UrlParams,
+} from "effect/http";
+import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import type { PreflightOptions } from "./preflight.js";
+import {
+	clientForMode,
+	executeWithRedirectMode,
+	heldResponseOf,
+	type RedirectMode,
+	redirectRefusalOf,
+	releaseBody,
+} from "./redirect.js";
+import { makePrepare, unfollowedRedirect } from "./redirect-policy.js";
+import { parseResponse, validateResponse } from "./response.js";
+import { type AttemptFailure, parseRetryAfterMs } from "./retry.js";
+import { currentTraceId, resolveTraceId } from "./tracing.js";
+import type { SyncSchema } from "./types.js";
+import type { CompiledOriginHeaders, RequestTarget } from "./url.js";
+
+//#region Types
+
+/**
+ * Everything an attempt needs, fixed for the whole call.
+ *
+ * @internal
+ */
+export interface AttemptPlan<T> {
+	/** The HttpClient from the context. */
+	readonly client: HttpClient.HttpClient;
+	/** The request to send, body and caller headers attached. */
+	readonly request: HttpClientRequest.HttpClientRequest;
+	readonly target: RequestTarget;
+	readonly originEntries: CompiledOriginHeaders;
+	/** The call's options, for the per-hop host and origin-header checks. */
+	readonly options: PreflightOptions;
+	readonly redirectMode: RedirectMode;
+	readonly maxRedirects: number;
+	readonly timeout: number;
+	readonly maxErrorBodyChars: number;
+	readonly schema: SyncSchema<T> | undefined;
+	readonly onError: ((error: unknown) => void) | undefined;
+	/** The redacted request URL every error reports. */
+	readonly safeUrl: string;
+	/** Redacts the request URL wherever a transport message quotes it. */
+	readonly scrub: (message: string) => string;
+	readonly redactedQueryNames: ReadonlyArray<string | RegExp>;
+	readonly redactedHeaderNames: ReadonlyArray<string | RegExp>;
+}
+
+/** What had arrived when an attempt timed out. */
+interface ReceivedHead {
+	readonly status: number | undefined;
+	readonly retryAfterMs: number | undefined;
+}
+
+//#endregion
+
+//#region Internal
+
+/**
+ * Runs attempt number `attempt` (1-based) of a call.
+ *
+ * @internal
+ */
+export const runAttempt = <T>(
+	plan: AttemptPlan<T>,
+	attempt: number,
+): Effect.Effect<T, AttemptFailure> =>
+	Effect.gen(function* () {
+		const { redirectMode, maxRedirects, safeUrl } = plan;
+		if (attempt > 1) {
+			yield* Effect.annotateCurrentSpan({ "http.request.resend_count": attempt - 1 });
+		}
+
+		/** A refused or unfollowed redirect: `rejected`, so never retried. */
+		const rejectAttempt = (
+			message: string,
+			reason: FetcherErrorReason,
+			status: number | undefined,
+			responseHeaders: HttpHeaders.Headers | undefined,
+		): Effect.Effect<never, FetcherError> =>
+			Effect.flatMap(resolveTraceId(responseHeaders), (traceId) =>
+				Effect.fail(
+					new FetcherError(message, safeUrl, status, undefined, attempt, {
+						traceId,
+						kind: "rejected",
+						reason,
+					}),
+				),
+			);
+
+		// A fresh client per attempt: the hop counter in `prepare` restarts. Its
+		// requests belong to the attempt's scope (see `Effect.scoped` below).
+		const sender = HttpClient.withScope(
+			clientForMode(
+				plan.client,
+				redirectMode,
+				maxRedirects,
+				makePrepare(plan.target, plan.originEntries, plan.options),
+			),
+		);
+
+		// The per-attempt timeout bounds headers AND body: a server that sends
+		// headers and then stalls the body must still fail the attempt.
+		let received: ReceivedHead = { status: undefined, retryAfterMs: undefined };
+		let receivedHeaders: HttpHeaders.Headers | undefined;
+		const rawData: unknown = yield* pipe(
+			pipe(
+				executeWithRedirectMode(sender, plan.request, redirectMode).pipe(
+					Effect.provideService(UrlParams.CurrentRedactedNames, plan.redactedQueryNames),
+					Effect.provideService(HttpHeaders.CurrentRedactedNames, plan.redactedHeaderNames),
+				),
+				Effect.catch(
+					(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherError> => {
+						// A FetcherError the client raised itself (a custom client that calls the
+						// fetcher, say) passes through unchanged, and the built-in rule classifies
+						// it by its own `kind`: a nested `deadline` or `rejected` failure is final.
+						if (error instanceof FetcherError) return Effect.fail(error);
+						// A 3xx that is not a redirect, carried past the follower.
+						const held = heldResponseOf(error);
+						if (held !== undefined) return Effect.succeed(held);
+						const refusal = redirectRefusalOf(error);
+						if (refusal !== undefined) {
+							return rejectAttempt(refusal.message, refusal.reason, undefined, undefined);
+						}
+
+						return Effect.flatMap(currentTraceId, (traceId) =>
+							Effect.fail(
+								new FetcherError(
+									plan.scrub(error instanceof Error ? error.message : String(error)),
+									safeUrl,
+									undefined,
+									undefined,
+									attempt,
+									{ traceId, kind: "transport", reason: transportReason(error) },
+								),
+							),
+						);
+					},
+				),
+				Effect.flatMap((response) =>
+					Effect.gen(function* () {
+						const unfollowed = unfollowedRedirect(response, redirectMode, maxRedirects);
+						if (unfollowed !== undefined) {
+							// Its body is never read: release the connection now.
+							yield* releaseBody(response);
+							return yield* rejectAttempt(
+								unfollowed.message,
+								unfollowed.reason,
+								response.status === 0 ? undefined : response.status,
+								response.headers,
+							);
+						}
+						receivedHeaders = response.headers;
+						const retryAfterMs = yield* parseRetryAfterMs(response);
+						if (response.status < 200 || response.status >= 300) {
+							received = { status: response.status, retryAfterMs };
+						}
+						return yield* parseResponse(
+							response,
+							safeUrl,
+							attempt,
+							retryAfterMs,
+							plan.maxErrorBodyChars,
+						);
+					}),
+				),
+				// When the attempt ends (parsed, failed or timed out), every response it
+				// received, redirect hops included, is released on any HttpClient
+				// backend, not only those whose bodies `releaseBody` can cancel.
+				Effect.scoped,
+			),
+			(eff) => withTimeout(eff, plan.timeout, safeUrl, attempt, () => received),
+		);
+
+		const traceId = yield* resolveTraceId(receivedHeaders);
+
+		return yield* validateResponse(rawData, attempt, safeUrl, plan.schema, plan.onError, traceId);
+	});
+
+//#endregion
+
+//#region Helpers
+
+/**
+ * Why the HttpClient failed: `network` for Effect's transport failure, and
+ * `client-error` for anything else, such as another `HttpClientError` reason a
+ * custom client raises or the error of a client combinator (a circuit breaker, a
+ * rate limiter).
+ */
+const transportReason = (
+	error: unknown,
+): Extract<FetcherErrorReason, "network" | "client-error"> =>
+	HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError"
+		? "network"
+		: "client-error";
+
+/**
+ * Wraps an Effect with a per-attempt timeout, converting timeout errors to
+ * FetcherError. An infinite `timeout` leaves the effect unbounded.
+ *
+ * @param received - What had arrived by the time the timeout fired: the status
+ *   of a non-2xx response whose body stalled, and its `Retry-After`.
+ */
+const withTimeout = <A, E, R>(
+	eff: Effect.Effect<A, E, R>,
+	timeout: number,
+	url: string,
+	attempt: number,
+	received: () => ReceivedHead,
+): Effect.Effect<A, FetcherError | E, R> =>
+	timeout === Number.POSITIVE_INFINITY
+		? eff
+		: Effect.timeoutOrElse(eff, {
+				duration: Duration.millis(timeout),
+				// Once headers arrived with a non-2xx status, keep it on the timeout error so the
+				// retry predicate still treats a stalled non-429 4xx body as non-retryable, and
+				// keep its Retry-After so a stalled 429/503 body still waits as asked.
+				// Header timeouts (no status) and 2xx stalls stay status-less and retryable.
+				orElse: () =>
+					Effect.gen(function* () {
+						const traceId = yield* currentTraceId;
+						const head = received();
+						yield* Effect.annotateCurrentSpan({ "resq.http.timeout": true });
+						return yield* Effect.fail(
+							new FetcherError("Request timed out", url, head.status, undefined, attempt, {
+								traceId,
+								retryAfterMs: head.retryAfterMs,
+								kind: "timeout",
+								timeoutMs: timeout,
+							}),
+						);
+					}),
+			});
+
+//#endregion

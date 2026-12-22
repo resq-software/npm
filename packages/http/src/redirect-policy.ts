@@ -26,6 +26,7 @@
 
 import { Option } from "effect";
 import { Headers as HttpHeaders, HttpClientRequest, type HttpClientResponse } from "effect/http";
+import type { FetcherErrorReason } from "./errors.js";
 import { hasHostLists, type PreflightOptions } from "./preflight.js";
 import {
 	isRedirectStatus,
@@ -126,19 +127,25 @@ const refuseTarget = (
 	options: PreflightOptions,
 ): RedirectRefusal | undefined => {
 	if (!isHttpProtocol(url.protocol)) {
-		return new RedirectRefusal(
-			isHop
-				? `Redirect to a '${url.protocol}' URL is not allowed`
-				: `URL scheme '${url.protocol}' is not allowed`,
-		);
+		return isHop
+			? new RedirectRefusal(
+					`Redirect to a '${url.protocol}' URL is not allowed`,
+					"redirect-refused",
+				)
+			: new RedirectRefusal(`URL scheme '${url.protocol}' is not allowed`, "scheme-not-allowed");
 	}
 	const verdict = checkHostPolicy(url.hostname, options.allowedHosts, options.blockedHosts);
 	if (verdict === undefined) return undefined;
 	const outcome = verdict === "blocked" ? "blocked" : "not allowed";
+	if (isHop) {
+		return new RedirectRefusal(
+			`Redirect to host '${url.hostname}' is ${outcome}`,
+			"redirect-refused",
+		);
+	}
 	return new RedirectRefusal(
-		isHop
-			? `Redirect to host '${url.hostname}' is ${outcome}`
-			: `Host '${url.hostname}' is ${outcome}`,
+		`Host '${url.hostname}' is ${outcome}`,
+		verdict === "blocked" ? "host-blocked" : "host-not-allowed",
 	);
 };
 
@@ -147,28 +154,52 @@ const refuseTarget = (
  * fetcher was responsible for following it: the hop limit was hit, the
  * `Location` was unusable, or the runtime hid the target.
  *
- * @returns The failure message, or `undefined` when `response` is not such a redirect.
+ * @returns The failure message and its reason, or `undefined` when `response`
+ *   is not such a redirect.
  * @internal
  */
 export const unfollowedRedirect = (
 	response: HttpClientResponse.HttpClientResponse,
 	mode: RedirectMode,
 	maxRedirects: number,
-): string | undefined => {
+): UnfollowedRedirect | undefined => {
 	if (mode === "transport") return undefined;
 	if (response.status === 0) {
-		return "Redirect not followed: the runtime hides where it leads, so it cannot be checked";
+		return {
+			message: "Redirect not followed: the runtime hides where it leads, so it cannot be checked",
+			reason: "redirect-unfollowable",
+		};
 	}
 	if (!isRedirectStatus(response.status)) return undefined;
 	const location = HttpHeaders.get(response.headers, "location");
 	if (Option.isNone(location)) return undefined;
 	if (mode === "refuse") {
-		return "Redirect not followed: origin-scoped headers are set and redirects cannot be checked here";
+		return {
+			message:
+				"Redirect not followed: origin-scoped headers are set and redirects cannot be checked here",
+			reason: "redirect-unfollowable",
+		};
 	}
 	return resolveLocation(location.value, response.request.url) === undefined
-		? "Redirect has an invalid Location header"
-		: `Redirect limit reached (maxRedirects: ${maxRedirects})`;
+		? { message: "Redirect has an invalid Location header", reason: "redirect-invalid-location" }
+		: {
+				message: `Redirect limit reached (maxRedirects: ${maxRedirects})`,
+				reason: "redirect-limit",
+			};
 };
+
+/**
+ * Why a redirect reached the fetcher unfollowed.
+ *
+ * @internal
+ */
+export interface UnfollowedRedirect {
+	readonly message: string;
+	readonly reason: Extract<
+		FetcherErrorReason,
+		"redirect-unfollowable" | "redirect-invalid-location" | "redirect-limit"
+	>;
+}
 
 const resolveLocation = (location: string, base: string): URL | undefined => {
 	try {
