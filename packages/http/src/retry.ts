@@ -125,12 +125,19 @@ export const asFinal = (error: FetcherError): FetcherError => {
 
 /**
  * The built-in retry rule: network errors, timeouts, `429`, `5xx` and
- * unparseable `2xx` bodies are retryable; other `4xx` and schema failures are not.
+ * unparseable `2xx` bodies are retryable; `3xx`, other `4xx` and schema
+ * failures are not.
+ *
+ * A `3xx` reaches the error path only when it was not followed (a `304`, a
+ * redirect without a usable `Location`, or a custom client that does not
+ * follow): asking again returns the same answer.
  */
 const isRetryableByDefault = (error: FetcherError | FetcherValidationError): boolean => {
 	if (isFetcherValidationError(error)) return false;
 	const { status } = error;
-	return !(status !== undefined && status !== 429 && status >= 400 && status < 500);
+	if (status === undefined) return true;
+	if (status >= 300 && status < 400) return false;
+	return !(status !== 429 && status >= 400 && status < 500);
 };
 
 /**

@@ -124,9 +124,10 @@ export class FetcherValidationError extends Error {
  *   (parsed when possible, otherwise the raw text). **May contain sensitive
  *   upstream data**: it is not redacted, so do not log or forward it blindly. For
  *   non-2xx responses the `message` also embeds the upstream body text.
- * @property cause - On a deadline error, the last attempt's failure.
- * @property attempt - Retry attempt number (1-indexed) at which the
- *   failure occurred.
+ * @property cause - On a deadline error, the last attempt's failure; on a
+ *   request-body serialisation failure, the serialisation error.
+ * @property attempt - Attempt number (1-indexed) at which the failure
+ *   occurred. Pre-flight and body-encoding failures report `1`.
  * @property traceId - Active trace ID or upstream `traceparent` trace ID when available.
  * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds on `429`/`503` responses.
  */
