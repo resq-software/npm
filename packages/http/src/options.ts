@@ -114,17 +114,25 @@ export type ValidationMode = "first" | "all";
 /**
  * Checks the `validation` option and reads its mode once, so a getter that
  * throws or answers differently later cannot change the mode after the check.
+ * The option itself is read here too, inside the same guard: a getter on
+ * `options.validation` that throws is an invalid option, not a defect.
  *
- * @param value - The option as passed; `undefined` means "use the default".
+ * @param options - The call's options; a missing `validation` means "use the default".
  * @returns The mode (`"first"` when the option or its `errors` is absent), or a
  *   message naming the option, what it accepts and what it got.
  */
-export const resolveValidationMode = (
-	value: unknown,
-):
+export const resolveValidationMode = (options: {
+	readonly validation?: unknown;
+}):
 	| { readonly ok: true; readonly mode: ValidationMode }
 	| { readonly ok: false; readonly message: string } => {
 	const expected = 'Invalid option "validation": expected { errors?: "first" | "all" }';
+	let value: unknown;
+	try {
+		value = options.validation;
+	} catch {
+		return { ok: false, message: `${expected}, got a value that cannot be read` };
+	}
 	if (value === undefined) return { ok: true, mode: "first" };
 	if (typeof value !== "object" || value === null || isArraySafely(value)) {
 		return { ok: false, message: `${expected}, got ${showValue(value)}` };

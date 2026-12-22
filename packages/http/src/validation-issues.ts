@@ -317,7 +317,12 @@ const resolveKey = (
 ): { readonly segment: string | number; readonly scope: SchemaAST.AST | undefined } => {
 	const resolved = resolveSuspended(scope);
 	if (typeof key === "number") {
-		return resolved?._tag === "Arrays" && Number.isSafeInteger(key) && key >= 0
+		// An index is shown only when the schema has a place for it: a declared tuple
+		// element, or any index when there is a rest (every array schema has one).
+		return resolved?._tag === "Arrays" &&
+			Number.isSafeInteger(key) &&
+			key >= 0 &&
+			(key < resolved.elements.length || resolved.rest.length > 0)
 			? { segment: key, scope: resolved.elements[key] ?? resolved.rest[0] }
 			: { segment: UNDECLARED_KEY, scope: undefined };
 	}
@@ -439,11 +444,13 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 			cut(frame.path);
 			break;
 		}
+		// A node cut at the depth limit counts too, so a wide node just past the limit
+		// cannot make the walk step through every child.
+		visited++;
 		if (frame.depth > MAX_ISSUE_DEPTH) {
 			cut(frame.path);
 			continue;
 		}
-		visited++;
 
 		const leaf = leafIssue(frame);
 		if (leaf !== undefined) {
@@ -454,11 +461,13 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 		const depth = frame.depth + 1;
 		switch (issue._tag) {
 			case "Pointer": {
-				const next = extendPath(path, issue.path, scope);
-				if (next.path.length > MAX_PATH_SEGMENTS) {
+				// Checked before any key is resolved: a custom check can return a path of
+				// any length, and each key becomes one segment.
+				if (path.length + issue.path.length > MAX_PATH_SEGMENTS) {
 					cut(path);
 					break;
 				}
+				const next = extendPath(path, issue.path, scope);
 				stack.push({
 					kind: "node",
 					issue: issue.issue,
@@ -492,6 +501,54 @@ export const collectValidationIssues = (root: SchemaIssue.Issue): CollectedValid
 
 	if (truncated && issues.length === 0) issues.push(makeIssue(cutAt ?? [], "truncated"));
 	return Object.freeze({ issues: Object.freeze(issues), truncated });
+};
+
+//#endregion
+
+//#region Copy
+
+/**
+ * One issue handed to the error's constructor, reduced to its documented
+ * fields: an issue built by hand can carry others (an input value, say) that
+ * `toSafeJSON()` would otherwise log. A path segment that is not a string or a
+ * number shows as `[key]`.
+ */
+const copyIssue = (issue: ValidationIssue): ValidationIssue => {
+	const path = Array.isArray(issue.path)
+		? issue.path.map((segment: unknown) =>
+				typeof segment === "string" || typeof segment === "number" ? segment : UNDECLARED_KEY,
+			)
+		: [];
+	return Object.freeze({
+		path: Object.freeze(path),
+		code: issue.code,
+		...(typeof issue.expected === "string" ? { expected: issue.expected } : {}),
+		summary: issue.summary,
+	});
+};
+
+/**
+ * The issues a {@link FetcherValidationError} keeps from its constructor's
+ * metadata: at most {@link MAX_VALIDATION_ISSUES}, each copied by
+ * {@link copyIssue}, frozen. `truncated` is `true` when `givenTruncated` is, or
+ * when entries past the limit were left out.
+ *
+ * @internal
+ */
+export const copyValidationIssues = (
+	given: ReadonlyArray<ValidationIssue> | undefined,
+	givenTruncated: boolean | undefined,
+): CollectedValidationIssues => {
+	const list: ReadonlyArray<unknown> = Array.isArray(given) ? given : [];
+	const issues = list
+		.slice(0, MAX_VALIDATION_ISSUES)
+		.flatMap((entry) =>
+			typeof entry === "object" && entry !== null ? [copyIssue(entry as ValidationIssue)] : [],
+		);
+	return Object.freeze({
+		issues: Object.freeze(issues),
+		truncated: givenTruncated === true || list.length > MAX_VALIDATION_ISSUES,
+	});
 };
 
 //#endregion

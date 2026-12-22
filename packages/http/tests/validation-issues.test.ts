@@ -31,6 +31,7 @@ import {
 	type FetcherError,
 	type FetcherOptions,
 	FetcherValidationError,
+	type FetcherValidationErrorSafeJSON,
 	fetcher,
 	type ValidationIssue,
 } from "../src/index.js";
@@ -465,28 +466,31 @@ describe("collectValidationIssues: exact limits", () => {
 	 * 264 branches cut at the depth limit cost 31 nodes each; with the root that
 	 * is 8,185 nodes. Then `fillers` one-node issues, then a two-node issue.
 	 */
+	// The root, then 255 dead branches of 32 nodes each (31 visited and the one cut
+	// at depth 33, which counts too): 8,161 nodes. Then `fillers` leaves, the
+	// pointer to [999] and its leaf: the leaf is the 8,192nd node with 29 fillers.
 	const budgetTree = (fillers: number): SchemaIssue.Issue =>
 		composite(Schema.Array(Schema.Number).ast, [
-			...Array.from({ length: 264 }, () => pointerChain(40, new SchemaIssue.InvalidType(NUMBER))),
+			...Array.from({ length: 255 }, () => pointerChain(40, new SchemaIssue.InvalidType(NUMBER))),
 			...Array.from({ length: fillers }, () => new SchemaIssue.InvalidType(Schema.String.ast)),
 			new SchemaIssue.Pointer([999], new SchemaIssue.InvalidType(NUMBER)),
 		]);
 
 	it("visits the 8,192nd node", () => {
-		const result = collectValidationIssues(budgetTree(5));
+		const result = collectValidationIssues(budgetTree(29));
 
 		expect(result.truncated).toBe(true);
 		expect(result.issues).toEqual([
-			...Array(5).fill(issue([], "invalid_type", "string")),
+			...Array(29).fill(issue([], "invalid_type", "string")),
 			issue([999], "invalid_type", "number"),
 		]);
 	});
 
 	it("stops before the 8,193rd node", () => {
-		const result = collectValidationIssues(budgetTree(6));
+		const result = collectValidationIssues(budgetTree(30));
 
 		expect(result.truncated).toBe(true);
-		expect(result.issues).toEqual(Array(6).fill(issue([], "invalid_type", "string")));
+		expect(result.issues).toEqual(Array(30).fill(issue([], "invalid_type", "string")));
 	});
 
 	it("keeps a path of 64 segments and cuts a longer one", () => {
@@ -904,6 +908,74 @@ describe("collectValidationIssues: cuts, scopes and schema kinds", () => {
 
 //#endregion
 
+describe("collectValidationIssues: bounded work", () => {
+	/** `items` behind a proxy that counts reads of its elements. */
+	const counted = <A>(items: ReadonlyArray<A>) => {
+		let reads = 0;
+		const proxy = new Proxy(items, {
+			get: (target, key, receiver) => {
+				if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+				return Reflect.get(target, key, receiver);
+			},
+		});
+		return { proxy, reads: (): number => reads };
+	};
+
+	it("counts nodes cut at the depth limit against the node budget", () => {
+		const children = counted(
+			Array.from({ length: 20_000 }, () => new SchemaIssue.InvalidType(NUMBER)),
+		);
+		const wide = new SchemaIssue.Composite(
+			Schema.Array(Schema.Number).ast,
+			children.proxy as unknown as readonly [SchemaIssue.Issue, ...SchemaIssue.Issue[]],
+		);
+
+		const result = collectValidationIssues(pointerChain(31, wide));
+
+		expect(result).toEqual({
+			issues: [issue(Array(31).fill("[key]"), "truncated")],
+			truncated: true,
+		});
+		expect(children.reads()).toBeLessThanOrEqual(8_192);
+	});
+
+	it("cuts an over-long pointer path without resolving its keys", () => {
+		const keys = counted(Array.from({ length: 100_000 }, (_, index) => index));
+		const leaf = new SchemaIssue.InvalidType(NUMBER);
+
+		const result = collectValidationIssues(
+			new SchemaIssue.Pointer(keys.proxy as unknown as ReadonlyArray<PropertyKey>, leaf),
+		);
+
+		expect(result).toEqual({ issues: [issue([], "truncated")], truncated: true });
+		expect(keys.reads()).toBe(0);
+	});
+
+	it("shows a number past a tuple's declared elements as [key]", () => {
+		const pairWith = (index: number) =>
+			Schema.Struct({
+				pair: Schema.Tuple([Schema.String, Schema.String]).check(
+					Schema.makeFilter(() => ({ path: [index], issue: "bad" })),
+				),
+			});
+		const withRest = Schema.Struct({
+			pair: Schema.TupleWithRest(Schema.Tuple([Schema.String]), [Schema.String]).check(
+				Schema.makeFilter(() => ({ path: [6], issue: "bad" })),
+			),
+		});
+
+		const past = collectValidationIssues(issueTree(pairWith(6), { pair: ["ab", "cd"] }));
+		const atLength = collectValidationIssues(issueTree(pairWith(2), { pair: ["ab", "cd"] }));
+		const within = collectValidationIssues(issueTree(pairWith(1), { pair: ["ab", "cd"] }));
+		const rest = collectValidationIssues(issueTree(withRest, { pair: ["ab", "cd"] }));
+
+		expect(past.issues).toEqual([issue(["pair", "[key]"], "check_failed")]);
+		expect(atLength.issues).toEqual([issue(["pair", "[key]"], "check_failed")]);
+		expect(within.issues).toEqual([issue(["pair", 1], "check_failed")]);
+		expect(rest.issues).toEqual([issue(["pair", 6], "check_failed")]);
+	});
+});
+
 //#region On the error
 
 describe("FetcherValidationError: issues", () => {
@@ -989,6 +1061,84 @@ describe("FetcherValidationError: issues", () => {
 		expect(error.toSafeJSON()).toMatchObject({ issues: given, issuesTruncated: true });
 	});
 
+	it("keeps at most 64 issues passed to the constructor and marks the rest as left out", () => {
+		const make = (count: number, issuesTruncated?: boolean) =>
+			new FetcherValidationError("bad", URL, "problems", null, 1, {
+				issues: Array.from({ length: count }, (_, index) => ({
+					path: [index],
+					code: "invalid_type" as const,
+					summary: SUMMARY.invalid_type,
+				})),
+				...(issuesTruncated === undefined ? {} : { issuesTruncated }),
+			});
+
+		const over = make(70);
+		const exact = make(64);
+		const overButFalse = make(70, false);
+
+		expect(over.issues).toHaveLength(64);
+		expect(over.issues[63]?.path).toEqual([63]);
+		expect(over.issuesTruncated).toBe(true);
+		expect(over.toSafeJSON().issues).toHaveLength(64);
+		expect(over.toSafeJSON().issuesTruncated).toBe(true);
+		expect(exact.issues).toHaveLength(64);
+		expect(exact.issuesTruncated).toBe(false);
+		expect(overButFalse.issuesTruncated).toBe(true);
+	});
+
+	it("copies only the documented fields of issues passed to the constructor", () => {
+		const leaky = {
+			path: ["id", { secret: SECRET } as unknown as string],
+			code: "missing_key" as const,
+			summary: SUMMARY.missing_key,
+			input: SECRET,
+		};
+		const described = {
+			path: [],
+			code: "invalid_type" as const,
+			expected: "number",
+			summary: SUMMARY.invalid_type,
+			extra: SECRET,
+		};
+
+		const error = new FetcherValidationError("bad", URL, "problems", null, 1, {
+			issues: [leaky, described],
+		});
+
+		expect(Object.keys(error.issues[0] ?? {})).toEqual(["path", "code", "summary"]);
+		expect(error.issues[0]?.path).toEqual(["id", "[key]"]);
+		expect(Object.keys(error.issues[1] ?? {})).toEqual(["path", "code", "expected", "summary"]);
+		expect(JSON.stringify(error.toSafeJSON())).not.toContain(SECRET);
+	});
+
+	it("skips entries that are not objects among issues passed to the constructor", () => {
+		const given = [
+			null,
+			"not an issue",
+			{ path: ["id"], code: "missing_key" as const, summary: SUMMARY.missing_key },
+		] as unknown as ReadonlyArray<ValidationIssue>;
+
+		const error = new FetcherValidationError("bad", URL, "problems", null, 1, { issues: given });
+
+		expect(error.issues).toEqual([issue(["id"], "missing_key")]);
+	});
+
+	it("keeps 3.x code that builds a safe JSON object compiling", () => {
+		const legacy: FetcherValidationErrorSafeJSON = {
+			_tag: "FetcherValidationError",
+			kind: "validation",
+			message: "bad",
+			url: URL,
+		};
+		const fromError = new FetcherValidationError("bad", URL, "problems", null, 1).toSafeJSON();
+		const issues: ReadonlyArray<ValidationIssue> = fromError.issues;
+		const truncated: boolean = fromError.issuesTruncated;
+
+		expect(legacy.issues).toBeUndefined();
+		expect(issues).toEqual([]);
+		expect(truncated).toBe(false);
+	});
+
 	it("copies issues passed to the constructor and leaves them unfrozen", () => {
 		const given = [
 			{ path: ["id"], code: "missing_key" as const, summary: "A required key is missing" },
@@ -1031,6 +1181,36 @@ const revokedProxy = (): object => {
 
 describe("validation option", () => {
 	const Order = Schema.Struct({ id: Schema.Number, name: Schema.String });
+
+	it("rejects a validation option whose getter throws, before sending, and calls onError", async () => {
+		const client = countingClient({ id: 1, name: "a" });
+		const seen: unknown[] = [];
+		const options = {
+			schema: Order,
+			onError: (error: unknown) => {
+				seen.push(error);
+			},
+			get validation(): never {
+				throw new Error(SECRET);
+			},
+		};
+
+		const exit = await Effect.runPromise(
+			Effect.exit(Effect.provide(fetcher(URL, "GET", options), client.layer)),
+		);
+
+		if (!Exit.isFailure(exit)) throw new Error("expected the call to fail");
+		const reason = exit.cause.reasons.find((candidate) => candidate._tag === "Fail");
+		expect(reason?._tag).toBe("Fail");
+		const error = reason?._tag === "Fail" ? reason.error : undefined;
+		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
+		expect(error?.message).toBe(
+			'Invalid option "validation": expected { errors?: "first" | "all" }, got a value that cannot be read',
+		);
+		expect(error?.message).not.toContain(SECRET);
+		expect(client.sent()).toBe(0);
+		expect(seen).toHaveLength(1);
+	});
 
 	it.each([
 		["a string", "all", '"all"'],

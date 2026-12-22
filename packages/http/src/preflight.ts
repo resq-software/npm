@@ -159,7 +159,7 @@ export const runPreflight = (
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
 	}
-	const validation = resolveValidationMode(options.validation);
+	const validation = resolveValidationMode(options);
 	if (!validation.ok) {
 		return rejectPreflight(validation.message, safeInput, "invalid-option");
 	}

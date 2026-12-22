@@ -23,7 +23,7 @@
  * @module @resq-systems/http/errors
  */
 
-import type { ValidationIssue } from "./validation-issues.js";
+import { copyValidationIssues, type ValidationIssue } from "./validation-issues.js";
 
 //#region Types
 
@@ -193,9 +193,14 @@ export interface FetcherValidationErrorSafeJSON {
 	readonly url: string;
 	readonly attempt?: number;
 	readonly traceId?: string;
-	/** The structured issues, which carry no part of the body. */
-	readonly issues: ReadonlyArray<ValidationIssue>;
-	readonly issuesTruncated: boolean;
+	/**
+	 * The structured issues, which carry no part of the body. `toSafeJSON()`
+	 * always sets this and {@link issuesTruncated}; both are optional in this type
+	 * so 3.x code that builds the object itself keeps compiling.
+	 */
+	readonly issues?: ReadonlyArray<ValidationIssue>;
+	/** Whether {@link issues} was cut at a limit. Always set by `toSafeJSON()`. */
+	readonly issuesTruncated?: boolean;
 }
 
 //#endregion
@@ -267,12 +272,15 @@ export class FetcherValidationError extends Error {
 	 * Effect reports for the first problem: usually one issue, one per member when
 	 * no member of a union accepts the value. With `"all"`, every issue up to the
 	 * limits. Empty when the schema threw instead of reporting (then `problems`
-	 * holds what it threw) and on an error built without issues. Frozen.
+	 * holds what it threw) and on an error built without issues. Issues passed to
+	 * the constructor are copied with only these four fields and capped at 64 too.
+	 * Frozen.
 	 */
 	public readonly issues: ReadonlyArray<ValidationIssue>;
 	/**
 	 * Whether {@link issues} stopped at a limit (64 issues, 32 issue-tree nodes
-	 * deep, 8,192 nodes) and left part of the schema's report out.
+	 * deep, 8,192 nodes, 64 path segments) and left part of the schema's report
+	 * out. Also `true` for an error built with more than 64 issues.
 	 */
 	public readonly issuesTruncated: boolean;
 
@@ -289,13 +297,11 @@ export class FetcherValidationError extends Error {
 		if (metadata?.traceId !== undefined) {
 			this.traceId = metadata.traceId;
 		}
-		// Copied, so freezing never touches objects the caller passed in.
-		this.issues = Object.freeze(
-			(metadata?.issues ?? []).map((issue) =>
-				Object.freeze({ ...issue, path: Object.freeze([...issue.path]) }),
-			),
-		);
-		this.issuesTruncated = metadata?.issuesTruncated === true;
+		// Copied, so freezing never touches objects the caller passed in, and capped
+		// like the issues the fetcher builds.
+		const copied = copyValidationIssues(metadata?.issues, metadata?.issuesTruncated);
+		this.issues = copied.issues;
+		this.issuesTruncated = copied.truncated;
 		Object.setPrototypeOf(this, FetcherValidationError.prototype);
 	}
 
@@ -327,7 +333,8 @@ export class FetcherValidationError extends Error {
 	 *
 	 * @returns A new object on each call; fields the error does not have are left out.
 	 */
-	toSafeJSON(): FetcherValidationErrorSafeJSON {
+	toSafeJSON(): FetcherValidationErrorSafeJSON &
+		Required<Pick<FetcherValidationErrorSafeJSON, "issues" | "issuesTruncated">> {
 		return {
 			_tag: this._tag,
 			kind: this.kind,
