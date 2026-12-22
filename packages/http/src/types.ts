@@ -224,9 +224,14 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	schema?: SyncSchema<T>;
 	/**
-	 * Reserved for request cancellation. **Currently accepted but not wired into
-	 * request execution** — the effect does not abort when this signal fires.
-	 * Cancel by interrupting the Effect fiber instead.
+	 * Cancels the call when it fires, wherever the call is: before the first
+	 * send (nothing is sent), with the headers pending, while the body arrives,
+	 * or during a wait before a retry. The call fails with a final
+	 * {@link FetcherError} of kind `aborted` whose `abortReason` is the signal's
+	 * `reason`. Pre-flight checks come first. The listener is removed when the
+	 * call ends. Interrupting the fiber cancels the call as well, as an
+	 * interruption. A value that is not an `AbortSignal` fails pre-flight
+	 * (`invalid-option`).
 	 */
 	signal?: AbortSignal;
 	/**

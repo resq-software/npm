@@ -17,9 +17,9 @@
 
 /**
  * @fileoverview Runs a pre-flighted fetcher call: builds the request with its
- * body, runs the attempts with retries within the deadline (see `attempt.ts`
- * and `retry.ts`), and finishes the call (`onError`, the span's error type), all
- * inside the sanitised client span.
+ * body, runs the attempts with retries within the deadline and until the
+ * caller's signal fires (see `attempt.ts` and `retry.ts`), and finishes the call
+ * (`onError`, the span's error type), all inside the sanitised client span.
  *
  * @module @resq-systems/http/execute
  */
@@ -35,10 +35,11 @@ import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
 import { encodeRequest } from "./request-body.js";
 import {
+	type AbortWatch,
 	type AttemptFailure,
 	DEFAULT_MAX_RETRY_AFTER_MS,
-	type DeadlineState,
 	type RetryPolicy,
+	type RunState,
 	runWithRetries,
 } from "./retry.js";
 import { currentTraceId, withSanitizedSpan } from "./tracing.js";
@@ -46,6 +47,19 @@ import type { FetcherOptions, HttpMethod, RequestBody } from "./types.js";
 import { isAbsoluteHttpUrl, stripFragment } from "./url.js";
 
 //#region Internal
+
+/**
+ * The reason of a fired signal, or `undefined` when reading it throws (a signal
+ * behind a hostile getter or `Proxy`), so the call still fails as `aborted`
+ * rather than with a defect.
+ */
+const readAbortReason = (signal: AbortSignal): unknown => {
+	try {
+		return signal.reason;
+	} catch {
+		return undefined;
+	}
+};
 
 /**
  * Sends a pre-flighted request: encodes the body, runs the attempts with retry,
@@ -76,6 +90,7 @@ export const executeFetch = <T>(
 		headers = {},
 		schema,
 		bodyType = "json",
+		signal,
 	} = options;
 	const { target, originEntries } = preflight;
 	const { url, parsed: parsedUrl } = target;
@@ -178,7 +193,7 @@ export const executeFetch = <T>(
 			const deadlineFailure = ({
 				attempt,
 				lastFailure,
-			}: DeadlineState): Effect.Effect<never, AttemptFailure> =>
+			}: RunState): Effect.Effect<never, AttemptFailure> =>
 				Effect.gen(function* () {
 					const traceId = yield* currentTraceId;
 					yield* Effect.annotateCurrentSpan({
@@ -205,11 +220,37 @@ export const executeFetch = <T>(
 					);
 				});
 
+			// The caller's signal ends the call wherever it is. The failure is final
+			// and keeps the signal's reason as it was given.
+			const abortWatch: AbortWatch | undefined =
+				signal === undefined
+					? undefined
+					: {
+							signal,
+							failure: ({ attempt }: RunState): Effect.Effect<never, AttemptFailure> =>
+								Effect.gen(function* () {
+									const traceId = yield* currentTraceId;
+									yield* Effect.annotateCurrentSpan({ "resq.http.aborted": true });
+									return yield* Effect.fail(
+										new FetcherError(
+											"Request aborted",
+											safeUrl,
+											undefined,
+											undefined,
+											// Before the first attempt, report 1, like any failure before a send.
+											Math.max(attempt, 1),
+											{ traceId, kind: "aborted", abortReason: readAbortReason(signal) },
+										),
+									);
+								}),
+						};
+
 			return yield* runWithRetries(
 				(attempt) => runAttempt(plan, attempt),
 				retryPolicy,
 				deadline,
 				deadlineFailure,
+				abortWatch,
 			).pipe(
 				Effect.catch((error: AttemptFailure): Effect.Effect<never, AttemptFailure> => {
 					if (onError) onError(error);

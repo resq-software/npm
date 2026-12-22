@@ -78,15 +78,28 @@ type DefaultVerdict = "retry" | "stop" | "final";
 export type AttemptFailure = FetcherError | FetcherValidationError;
 
 /**
- * Where a call stands when its deadline passes.
+ * Where a call stands when its deadline passes or its signal fires.
  *
  * @internal
  */
-export interface DeadlineState {
-	/** The attempt in progress, or the last one when the deadline cut a wait short. */
+export interface RunState {
+	/**
+	 * The attempt in progress, or the last one when a wait was cut short; `0`
+	 * before the first attempt starts.
+	 */
 	readonly attempt: number;
 	/** The failure of the most recent attempt that failed, if any did. */
 	readonly lastFailure: AttemptFailure | undefined;
+}
+
+/**
+ * The caller's `signal` and the failure to end with once it fires.
+ *
+ * @internal
+ */
+export interface AbortWatch {
+	readonly signal: AbortSignal;
+	readonly failure: (state: RunState) => Effect.Effect<never, AttemptFailure>;
 }
 
 //#endregion
@@ -236,12 +249,20 @@ export const decideRetry = (
  * deadline also bounds the whole run, so an attempt still in flight when it
  * passes is interrupted.
  *
+ * The caller's signal, when given, ends the run wherever it is: before the first
+ * attempt (nothing is sent once it has fired), with an attempt in flight, or
+ * during a wait. The run races a listener on the signal, so the loser is
+ * interrupted (the transport request, the body read or the sleep) and the
+ * listener is removed whichever way the run ends.
+ *
  * State (the attempt in progress and the last failure) is created per run, so
  * the returned effect can be run more than once.
  *
  * @param runAttempt - Runs attempt `n` (1-based).
  * @param deadlineMs - The call's deadline, or `undefined` for none.
  * @param deadlineFailure - The failure to end with once the deadline passes.
+ * @param abort - The caller's signal and the failure to end with once it fires,
+ *   or `undefined` for none.
  * @throws Whatever {@link FetcherOptions.retryOn} throws, as a defect.
  * @internal
  */
@@ -249,7 +270,8 @@ export const runWithRetries = <T>(
 	runAttempt: (attempt: number) => Effect.Effect<T, AttemptFailure>,
 	policy: RetryPolicy,
 	deadlineMs: number | undefined,
-	deadlineFailure: (state: DeadlineState) => Effect.Effect<never, AttemptFailure>,
+	deadlineFailure: (state: RunState) => Effect.Effect<never, AttemptFailure>,
+	abort?: AbortWatch,
 ): Effect.Effect<T, AttemptFailure> =>
 	Effect.suspend(() => {
 		let attempt = 0;
@@ -288,17 +310,40 @@ export const runWithRetries = <T>(
 			attemptWithRetries(0, deadlineMs === undefined ? undefined : startedAt + deadlineMs),
 		);
 
-		return deadlineMs === undefined
-			? retried
-			: retried.pipe(
-					Effect.timeoutOption(Duration.millis(deadlineMs)),
-					Effect.flatMap(
-						Option.match({
-							onNone: () => exceeded,
-							onSome: Effect.succeed,
-						}),
-					),
-				);
+		const bounded =
+			deadlineMs === undefined
+				? retried
+				: retried.pipe(
+						Effect.timeoutOption(Duration.millis(deadlineMs)),
+						Effect.flatMap(
+							Option.match({
+								onNone: () => exceeded,
+								onSome: Effect.succeed,
+							}),
+						),
+					);
+		if (abort === undefined) return bounded;
+
+		const aborted = Effect.suspend(() => abort.failure({ attempt, lastFailure }));
+		// Checked before the race starts: a first attempt forked by the race could
+		// send before the listener reports a signal that has already fired.
+		if (abort.signal.aborted) return aborted;
+		return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
+	});
+
+/**
+ * Completes once `signal` fires. The listener is removed when the waiting fiber
+ * is interrupted, and removes itself when it fires.
+ */
+const whenAborted = (signal: AbortSignal): Effect.Effect<void> =>
+	Effect.callback<void>((resume) => {
+		if (signal.aborted) {
+			resume(Effect.void);
+			return;
+		}
+		const onAbort = (): void => resume(Effect.void);
+		signal.addEventListener("abort", onAbort, { once: true });
+		return Effect.sync(() => signal.removeEventListener("abort", onAbort));
 	});
 
 //#endregion

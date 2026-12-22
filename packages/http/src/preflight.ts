@@ -27,7 +27,7 @@ import { Effect } from "effect";
 import { UrlParams } from "effect/http";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
-import { findInvalidNumericOption } from "./options.js";
+import { findInvalidNumericOption, findInvalidSignal } from "./options.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
 import {
@@ -64,6 +64,7 @@ export type PreflightOptions = Pick<
 	| "originHeaders"
 	| "allowedHosts"
 	| "blockedHosts"
+	| "signal"
 >;
 
 /**
@@ -127,7 +128,7 @@ export const runPreflight = (
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
 
-	const invalidOption = findInvalidNumericOption(options);
+	const invalidOption = findInvalidNumericOption(options) ?? findInvalidSignal(options.signal);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
 	}
