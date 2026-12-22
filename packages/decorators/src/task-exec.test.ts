@@ -16,7 +16,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { TaskExec } from "./_utils.js";
+import { TaskExec, unrefTimer } from "./_utils.js";
 
 describe("TaskExec", () => {
 	beforeEach(() => {
@@ -55,6 +55,26 @@ describe("TaskExec", () => {
 		expect(fired).toEqual(["later"]);
 	});
 
+	test("waits in chunks for a task further off than setTimeout's limit", () => {
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const te = new TaskExec();
+		const fired: string[] = [];
+		const limit = 2 ** 31 - 1;
+		const far = 3_000_000_000;
+
+		te.exec(() => fired.push("far"), far);
+
+		// Never a delay past the limit, which would fire after 1 ms, over and over.
+		expect(setTimeoutSpy.mock.calls.at(-1)?.[1]).toBe(limit);
+		vi.advanceTimersByTime(limit);
+		expect(fired).toEqual([]);
+		expect(setTimeoutSpy.mock.calls.at(-1)?.[1]).toBe(far - limit);
+		vi.advanceTimersByTime(far - limit);
+		expect(fired).toEqual(["far"]);
+		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
+		setTimeoutSpy.mockRestore();
+	});
+
 	test("scheduling many tasks stays near-linear (no sort per insert)", () => {
 		vi.useRealTimers();
 		const te = new TaskExec();
@@ -66,5 +86,41 @@ describe("TaskExec", () => {
 		expect(elapsed).toBeLessThan(1500);
 		// Release the pending timer so the test process can exit.
 		clearTimeout((te as unknown as { handler?: ReturnType<typeof setTimeout> }).handler);
+	});
+});
+
+describe("TaskExec unref option", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** Replace the global timer functions with ones returning a handle whose unref is a spy. */
+	function fakeTimerHandles(): ReturnType<typeof vi.fn> {
+		const unref = vi.fn();
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((): unknown => ({
+			unref,
+		})) as unknown as typeof setTimeout);
+		vi.spyOn(globalThis, "clearTimeout").mockImplementation(() => undefined);
+		return unref;
+	}
+
+	test("unrefs its timer when asked, so pending tasks don't keep the process alive", () => {
+		const unref = fakeTimerHandles();
+		const te = new TaskExec({ unref: true });
+		te.exec(() => undefined, 100);
+		te.exec(() => undefined, 50);
+		expect(unref).toHaveBeenCalledTimes(2);
+	});
+
+	test("keeps its timer referenced by default", () => {
+		const unref = fakeTimerHandles();
+		new TaskExec().exec(() => undefined, 100);
+		expect(unref).not.toHaveBeenCalled();
+	});
+
+	test("unrefTimer ignores handles without unref, such as browser timer ids", () => {
+		expect(() => unrefTimer(42)).not.toThrow();
+		expect(() => unrefTimer(null)).not.toThrow();
+		expect(() => unrefTimer({ unref: "not a function" })).not.toThrow();
 	});
 });

@@ -27,7 +27,7 @@ bun --filter @resq-systems/decorators test
 - **Zero runtime deps.**
 - Decorators must preserve the decorated member's signature — `type-preservation.test.ts` guards this. Run it after any type or signature change.
 - Keep one decorator per folder; don't merge unrelated decorators into one module.
-- `memoize-async` is model-checked. Changing when it reads, writes or evicts means changing `quint/memoize-async.qnt` (and its `.md`) to match. `memoize-async.quint.test.ts` replays runs of the model against the code in the normal test run and fails when the two disagree; `bun run quint:verify` (from the repo root, needs Java 17+) checks every reachable state of the model.
+- `memoize-async` is model-checked. Changing when it reads, writes, refuses or evicts (`memoize-async.fn.ts`, and its expiry bookkeeping in `expiry-ledger.ts`) means changing `quint/memoize-async.qnt` (and its `.md`) to match. `memoize-async.quint.test.ts` replays runs of the model against the code in the normal test run and fails when the two disagree; `bun run quint:verify` (from the repo root, needs Java 17+) checks every reachable state of the model. Each fix has a model instance with only that fix turned off, which `quint:verify` expects to break the rule the fix is for; a new fix gets one too.
 
 ## Changesets
 

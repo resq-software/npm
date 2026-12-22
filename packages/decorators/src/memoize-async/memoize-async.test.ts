@@ -272,3 +272,317 @@ describe("memoizeAsyncFn TTL expiry survives a throwing cache.delete", () => {
 		expect(store.has("[2]")).toBe(false);
 	});
 });
+
+describe("memoizeAsyncFn TTL with an async cache that misbehaves", () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		vi.spyOn(console, "error").mockImplementation(() => undefined);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	/** An async cache over a Map; each operation can be replaced per test. */
+	function asyncCache(store: Map<string, string>): AsyncCache<string> {
+		return {
+			get: async (k) => store.get(k) ?? null,
+			set: async (k, v) => {
+				store.set(k, v);
+			},
+			delete: async (k) => {
+				store.delete(k);
+			},
+			has: async (k) => store.has(k),
+		};
+	}
+
+	test("never serves an entry past its TTL while its delete keeps failing", async () => {
+		// Arrange: every delete fails, so the entry stays in the store.
+		const store = new Map<string, string>();
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			delete: async () => {
+				throw new Error("store unreachable");
+			},
+		};
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+			cache,
+			expirationTimeMs: 100,
+			keyResolver: () => "k",
+		});
+
+		// Act
+		await expect(fn()).resolves.toBe("v1");
+		await vi.advanceTimersByTimeAsync(150);
+
+		// Assert: v1 is still in the store, but it is refused and recomputed.
+		expect(store.get("k")).toBe("v1");
+		await expect(fn()).resolves.toBe("v2");
+		expect(store.get("k")).toBe("v2");
+	});
+
+	test("retries a failed delete until the store recovers", async () => {
+		// Arrange: the first two deletes fail.
+		const store = new Map<string, string>();
+		let deletes = 0;
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			delete: async (k) => {
+				deletes++;
+				if (deletes <= 2) throw new Error("store unreachable");
+				store.delete(k);
+			},
+		};
+		const fn = memoizeAsyncFn(async () => "v", {
+			cache,
+			expirationTimeMs: 100,
+			keyResolver: () => "k",
+		});
+
+		// Act: the eviction at 100 fails, its retries at 350 and 850.
+		await fn();
+		await vi.advanceTimersByTimeAsync(849);
+		expect(store.has("k")).toBe(true);
+		await vi.advanceTimersByTimeAsync(1);
+
+		// Assert
+		expect(deletes).toBe(3);
+		expect(store.has("k")).toBe(false);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test("a rejected set that reaches the store later is refused, then swept", async () => {
+		// Arrange: every set times out without applying, and its write lands 150 ms
+		// later, after the entry's eviction at 100.
+		const store = new Map<string, string>();
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			set: async (k, v) => {
+				setTimeout(() => store.set(k, v), 150);
+				throw new Error("set timed out");
+			},
+		};
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => `late${++calls}`, {
+			cache,
+			expirationTimeMs: 100,
+			keyResolver: () => "k",
+		});
+
+		// Act: the first write lands at 150.
+		await expect(fn()).rejects.toThrow("set timed out");
+		await vi.advanceTimersByTimeAsync(200);
+		expect(store.get("k")).toBe("late1");
+
+		// Assert: the landed write is refused: the call recomputes (and its own set
+		// times out again) instead of serving it.
+		await expect(fn()).rejects.toThrow("set timed out");
+		expect(calls).toBe(2);
+
+		// The second write lands at 350, after its eviction at 300; its second sweep, 30 s
+		// after that eviction, removes it.
+		await vi.advanceTimersByTimeAsync(31_000);
+		expect(store.has("k")).toBe(false);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test("a rejected set that lands on top of a newer write is not served past its TTL", async () => {
+		// Arrange: the first set times out without applying and lands 110 ms later; the
+		// later sets succeed.
+		const store = new Map<string, string>();
+		let sets = 0;
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			set: async (k, v) => {
+				sets += 1;
+				if (sets > 1) {
+					store.set(k, v);
+					return;
+				}
+				setTimeout(() => store.set(k, v), 110);
+				throw new Error("set timed out");
+			},
+		};
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+			cache,
+			expirationTimeMs: 100,
+			keyResolver: () => "k",
+		});
+
+		// Act: v1's set is rejected at 0; v2 is written at 50; v1 lands at 110.
+		await expect(fn()).rejects.toThrow("set timed out");
+		await vi.advanceTimersByTimeAsync(50);
+		await expect(fn()).resolves.toBe("v2");
+		await vi.advanceTimersByTimeAsync(60);
+		expect(store.get("k")).toBe("v1");
+
+		// Assert: v1, written 110 ms ago, is recomputed rather than served.
+		await expect(fn()).resolves.toBe("v3");
+		expect(calls).toBe(3);
+	});
+
+	test("a read that overlaps a successful eviction is judged by the deadline it started under", async () => {
+		// Arrange: get reads the store at once but answers 20 ms later.
+		const store = new Map<string, string>();
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			get: (k) => {
+				const value = store.get(k) ?? null;
+				return new Promise((resolve) => setTimeout(() => resolve(value), 20));
+			},
+		};
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+			cache,
+			expirationTimeMs: 100,
+			keyResolver: () => "k",
+		});
+		// v1's set is issued at 20, so it expires, and is evicted, at 120.
+		const first = fn();
+		await vi.advanceTimersByTimeAsync(20);
+		await expect(first).resolves.toBe("v1");
+
+		// Act: a read at 110 still sees v1, and answers at 130, after the eviction at 120
+		// freed v1's record.
+		await vi.advanceTimersByTimeAsync(90);
+		expect(store.get("k")).toBe("v1");
+		const second = fn();
+		await vi.advanceTimersByTimeAsync(20);
+
+		// Assert: v1 was not served; it was recomputed.
+		await expect(second).resolves.toBe("v2");
+		expect(calls).toBe(2);
+	});
+
+	test("a write that waited for an earlier delete gets its full TTL from its set", async () => {
+		// Arrange: deletes take 50 ms and apply when they finish; the TTL is only 30 ms.
+		const store = new Map<string, string>();
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			delete: (k) =>
+				new Promise<void>((resolve) => {
+					setTimeout(() => {
+						store.delete(k);
+						resolve();
+					}, 50);
+				}),
+		};
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+			cache,
+			expirationTimeMs: 30,
+			keyResolver: () => "k",
+		});
+
+		// Act: v1's delete starts at 30 and applies at 80. v2 is computed at 30 and waits
+		// for it, so its set is issued at 80.
+		await fn();
+		await vi.advanceTimersByTimeAsync(30);
+		const second = fn();
+		await vi.advanceTimersByTimeAsync(50);
+		await expect(second).resolves.toBe("v2");
+
+		// Assert: at 105 v2 is younger than 30 ms from its set, so it is served.
+		await vi.advanceTimersByTimeAsync(25);
+		await expect(fn()).resolves.toBe("v2");
+		expect(calls).toBe(2);
+	});
+
+	test("a new write waits for an in-flight delete, so the delete cannot remove it", async () => {
+		// Arrange: deletes take 50 ms and apply when they finish.
+		const store = new Map<string, string>();
+		const cache: AsyncCache<string> = {
+			...asyncCache(store),
+			delete: (k) =>
+				new Promise<void>((resolve) => {
+					setTimeout(() => {
+						store.delete(k);
+						resolve();
+					}, 50);
+				}),
+		};
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+			cache,
+			expirationTimeMs: 100,
+			keyResolver: () => "k",
+		});
+
+		// Act: v1's delete starts at 100 and applies at 150; v2 is computed at 100.
+		await fn();
+		await vi.advanceTimersByTimeAsync(100);
+		const second = fn();
+		await vi.advanceTimersByTimeAsync(60);
+
+		// Assert: v2 was written after the delete, and is served from the cache.
+		await expect(second).resolves.toBe("v2");
+		expect(store.get("k")).toBe("v2");
+		await expect(fn()).resolves.toBe("v2");
+		expect(calls).toBe(2);
+	});
+
+	test("a TTL of 0 caches nothing", async () => {
+		let calls = 0;
+		const fn = memoizeAsyncFn(async () => ++calls, 0);
+
+		await fn();
+		await fn();
+
+		expect(calls).toBe(2);
+	});
+
+	test("a TTL of 0 or less never reads or writes the cache, yet shares one computation", async () => {
+		// Arrange: a shared store another client prefilled.
+		const store = new Map<string, string>([["k", "prefilled"]]);
+		const cache = asyncCache(store);
+		const get = vi.spyOn(cache, "get");
+		const set = vi.spyOn(cache, "set");
+		let calls = 0;
+
+		for (const expirationTimeMs of [0, -1]) {
+			const fn = memoizeAsyncFn(async () => `v${++calls}`, {
+				cache,
+				expirationTimeMs,
+				keyResolver: () => "k",
+			});
+
+			// Act: two concurrent calls.
+			const [first, second] = await Promise.all([fn(), fn()]);
+
+			// Assert: one computation, shared.
+			expect(first).toBe(`v${calls}`);
+			expect(second).toBe(first);
+		}
+
+		// Assert: nothing was read, and nothing reached the store for others to see.
+		expect(calls).toBe(2);
+		expect(get).not.toHaveBeenCalled();
+		expect(set).not.toHaveBeenCalled();
+		expect(store.get("k")).toBe("prefilled");
+	});
+
+	test("a TTL of 0 or less shares the computation with a same-key call the method makes", async () => {
+		for (const expirationTimeMs of [0, -1]) {
+			// Arrange: the first computation calls the memoized function again, synchronously.
+			let calls = 0;
+			let reentrant: Promise<number> | undefined;
+			const fn: () => Promise<number> = memoizeAsyncFn(async () => {
+				const call = ++calls;
+				if (call === 1) reentrant = fn();
+				return call;
+			}, expirationTimeMs);
+
+			// Act
+			const first = await fn();
+
+			// Assert: the inner call joined the outer one instead of starting another.
+			expect(first).toBe(1);
+			await expect(reentrant).resolves.toBe(1);
+			expect(calls).toBe(1);
+		}
+	});
+});
