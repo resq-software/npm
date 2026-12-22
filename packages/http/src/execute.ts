@@ -79,6 +79,8 @@ export const executeFetch = <T>(
 	const {
 		retries = 0,
 		retryDelay = 1_000,
+		retryJitter = "none",
+		maxRetryDelay = Number.POSITIVE_INFINITY,
 		onError,
 		timeout = 10_000,
 		deadline: deadlineOption,
@@ -190,6 +192,8 @@ export const executeFetch = <T>(
 				maxRetryAfter,
 				retryOn,
 				method,
+				retryJitter,
+				maxRetryDelay,
 			};
 
 			// The deadline error reports what the server last said (status, body,

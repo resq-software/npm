@@ -25,7 +25,7 @@
  */
 
 import { assertNever } from "@resq-systems/types";
-import { Clock, Duration, Effect, Option, Result } from "effect";
+import { Clock, Duration, Effect, Option, Random, Result } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 import { isBrowser } from "./runtime.js";
@@ -45,6 +45,10 @@ export interface RetryPolicy {
 	readonly maxRetryAfter: number;
 	readonly retryOn: ((context: RetryContext) => boolean) | undefined;
 	readonly method: HttpMethod;
+	/** `full` waits a random share of the capped backoff; `none` waits all of it. */
+	readonly retryJitter: "none" | "full";
+	/** Most milliseconds of computed backoff; never applied to `Retry-After`. */
+	readonly maxRetryDelay: number;
 }
 
 /**
@@ -189,15 +193,51 @@ const defaultVerdict = (error: AttemptFailure): DefaultVerdict => {
 };
 
 /**
+ * The computed backoff before the next retry: `retryDelay` doubled per retry
+ * done, capped at `maxRetryDelay`, then, under full jitter, a random share of
+ * that. Capping first is what keeps late retries spread out: jittering first
+ * would put almost every late wait exactly on the cap.
+ *
+ * @param sample - Draws a number in `[0, 1)`; called only under full jitter.
+ */
+const computedBackoff = (
+	policy: RetryPolicy,
+	retriesDone: number,
+	sample: () => number,
+): number => {
+	// 2ⁿ overflows to Infinity once n passes 1023, and 0 × Infinity is NaN.
+	const doubled = policy.retryDelay === 0 ? 0 : policy.retryDelay * 2 ** retriesDone;
+	const capped = Math.min(policy.maxRetryDelay, doubled);
+	if (policy.retryJitter === "none" || capped === 0) return capped;
+	const share = jitterShare(sample());
+	// An uncapped, overflowed backoff stays Infinity, unless the share is 0.
+	return share === 0 ? 0 : capped * share;
+};
+
+/**
+ * The share of the capped backoff to wait. Effect's `Random` always gives a
+ * number in `[0, 1)`, but a `Random` the caller provides might not: a share
+ * outside `[0, 1]` is clamped into it, so the wait never passes the cap, and a
+ * share that is not a finite number counts as `1` (no jitter), so a `NaN` can
+ * neither skip the wait nor slip past the deadline check.
+ */
+const jitterShare = (sample: number): number =>
+	Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 1;
+
+/**
  * Decides whether to retry after a failure. Exponential backoff doubles from
- * `retryDelay` per retry; a server `Retry-After` raises the wait to at least that
- * long. Following the `got` model, a `Retry-After` above `maxRetryAfter` is not
- * waited out: retrying stops and the real HTTP error is surfaced.
+ * `retryDelay` per retry, capped at `maxRetryDelay` and, under `retryJitter:
+ * "full"`, scaled by a random share; a server `Retry-After` raises the wait to
+ * at least that long and is never capped or jittered. Following the `got`
+ * model, a `Retry-After` above `maxRetryAfter` is not waited out: retrying
+ * stops and the real HTTP error is surfaced.
  *
  * @param error - The failure of the attempt that just ended.
  * @param retriesDone - Retries already performed (0 after the first attempt).
  * @param now - Current clock time in milliseconds.
  * @param deadlineAt - Absolute deadline in clock milliseconds, when one is set.
+ * @param sample - Draws the jitter share in `[0, 1)`. Called at most once, and
+ *   only when a wait is computed under full jitter.
  * @throws Whatever {@link FetcherOptions.retryOn} throws.
  * @internal
  */
@@ -207,6 +247,7 @@ export const decideRetry = (
 	policy: RetryPolicy,
 	now: number,
 	deadlineAt: number | undefined,
+	sample: () => number = () => 1,
 ): RetryDecision => {
 	if (retriesDone >= policy.retries) return STOP;
 	const verdict = defaultVerdict(error);
@@ -224,7 +265,6 @@ export const decideRetry = (
 					isBrowser: isBrowser(),
 				});
 	if (!retry) return STOP;
-	const backoffMs = policy.retryDelay * 2 ** retriesDone;
 	const retryAfterMs =
 		policy.respectRetryAfter &&
 		isFetcherError(error) &&
@@ -233,7 +273,7 @@ export const decideRetry = (
 			? error.retryAfterMs
 			: 0;
 	if (retryAfterMs > policy.maxRetryAfter) return STOP;
-	const delayMs = Math.max(backoffMs, retryAfterMs);
+	const delayMs = Math.max(computedBackoff(policy, retriesDone, sample), retryAfterMs);
 	if (deadlineAt !== undefined && now + delayMs >= deadlineAt) {
 		return { _tag: "DeadlineExceeded" };
 	}
@@ -288,8 +328,12 @@ export const runWithRetries = <T>(
 			}).pipe(
 				Effect.catch((error) => {
 					lastFailure = error;
-					return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-						const decision = decideRetry(error, retriesDone, policy, now, deadlineAt);
+					return Effect.withFiber((fiber) => {
+						const now = fiber.getRef(Clock.Clock).currentTimeMillisUnsafe();
+						const random = fiber.getRef(Random.Random);
+						const decision = decideRetry(error, retriesDone, policy, now, deadlineAt, () =>
+							random.nextDoubleUnsafe(),
+						);
 						switch (decision._tag) {
 							case "Stop":
 								return Effect.fail(error);

@@ -41,6 +41,7 @@ interface NumericRule {
 const NUMERIC_RULES = {
 	retries: { integer: true, infinite: true },
 	retryDelay: { integer: false, infinite: false },
+	maxRetryDelay: { integer: false, infinite: true },
 	timeout: { integer: false, infinite: true },
 	deadline: { integer: false, infinite: true },
 	maxRetryAfter: { integer: false, infinite: true },
@@ -83,6 +84,28 @@ export const findInvalidNumericOption = (
 		}
 	}
 	return undefined;
+};
+
+/** Longest string value quoted in full in an invalid-option message. */
+const MAX_SHOWN_STRING = 32;
+
+/**
+ * Checks the `retryJitter` option.
+ *
+ * @param value - The option as passed; `undefined` means "use the default".
+ * @returns A message naming the option, what it accepts and what it got (a
+ *   string quoted, and cut past {@link MAX_SHOWN_STRING} characters), or
+ *   `undefined` when the value is absent or accepted.
+ */
+export const findInvalidJitter = (value: unknown): string | undefined => {
+	if (value === undefined || value === "none" || value === "full") return undefined;
+	const shown =
+		typeof value === "string"
+			? `${JSON.stringify(value.slice(0, MAX_SHOWN_STRING))}${value.length > MAX_SHOWN_STRING ? "..." : ""}`
+			: value === null
+				? "null"
+				: typeof value;
+	return `Invalid option "retryJitter": expected "none" or "full", got ${shown}`;
 };
 
 /**

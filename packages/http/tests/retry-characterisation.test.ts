@@ -978,6 +978,8 @@ describe("retry decision characterisation", () => {
 					return false;
 				},
 				method: "GET",
+				retryJitter: "none",
+				maxRetryDelay: Number.POSITIVE_INFINITY,
 			};
 			decideRetry(error, 0, policy, 0, undefined);
 			return told ?? "final";
