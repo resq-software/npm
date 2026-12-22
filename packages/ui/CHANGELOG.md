@@ -20,7 +20,7 @@
 
 ### Patch Changes
 
-- [#419](https://github.com/resq-software/npm/pull/419) [`46568ac`](https://github.com/resq-software/npm/commit/46568ace2dc325b0a4ca18d0977076a835df0bfb) Thanks [@dependabot](https://github.com/apps/dependabot)! - Fix `Calendar` remounting its root, day buttons, chevrons and week-number cells on every re-render, and stop it writing the `week` object onto week-number cells as an attribute
+- [#419](https://github.com/resq-software/npm/pull/419) [`46568ac`](https://github.com/resq-software/npm/commit/46568ace2dc325b0a4ca18d0977076a835df0bfb) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `Calendar` remounting its root, day buttons, chevrons and week-number cells on every re-render, and stop it writing the `week` object onto week-number cells as an attribute
 
 ## 0.43.0
 
