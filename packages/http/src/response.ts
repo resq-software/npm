@@ -107,6 +107,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 			new FetcherError(errorMessage, url, response.status, errorData, attempt, {
 				traceId,
 				retryAfterMs,
+				kind: "status",
 			}),
 		);
 	}
@@ -120,13 +121,25 @@ export const parseResponse = Effect.fnUntraced(function* (
 					Effect.catch(() => Effect.succeed(Option.none<string>())),
 				);
 				if (Option.isSome(textOption)) {
+					// The body arrived and is not JSON.
 					const text = textOption.value;
-					const contentType = Option.getOrElse(
-						HttpHeaders.get(response.headers, "content-type"),
-						() => "unknown",
+					const rawContentType = HttpHeaders.get(response.headers, "content-type");
+					const contentType = Option.map(rawContentType, (value) =>
+						messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
+					);
+					// A header that is blank once cleaned is no content type. Decide that
+					// before capping: the cap appends "...", which is not blank.
+					const contentTypeField = Option.getOrUndefined(
+						Option.map(
+							Option.filter(
+								rawContentType,
+								(value) => messageExcerpt(value, Number.POSITIVE_INFINITY).trim() !== "",
+							),
+							(value) => messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
+						),
 					);
 					const snippet = messageExcerpt(text, Math.min(MESSAGE_SNIPPET_CHARS, maxBodyChars));
-					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${messageExcerpt(contentType, MESSAGE_SNIPPET_CHARS)}, Body: ${snippet}`;
+					const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${Option.getOrElse(contentType, () => "unknown")}, Body: ${snippet}`;
 					return yield* Effect.fail(
 						new FetcherError(
 							errorMessage,
@@ -134,10 +147,15 @@ export const parseResponse = Effect.fnUntraced(function* (
 							response.status,
 							{ originalError: error, responseText: capText(text, maxBodyChars) },
 							attempt,
-							{ traceId },
+							{
+								traceId,
+								kind: "parse",
+								contentType: contentTypeField,
+							},
 						),
 					);
 				}
+				// The body could not be read at all.
 				return yield* Effect.fail(
 					new FetcherError(
 						`Failed to parse response: ${error.message}`,
@@ -145,7 +163,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 						response.status,
 						undefined,
 						attempt,
-						{ traceId },
+						{ traceId, kind: "transport", reason: "body-read" },
 					),
 				);
 			}),
