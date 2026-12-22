@@ -28,6 +28,7 @@ import { assertNever } from "@resq-systems/types";
 import { Clock, Duration, Effect, Option, Random, Result } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { runObserver } from "./hooks.js";
 import { isBrowser } from "./runtime.js";
 import type { FetcherOptions, HttpMethod, RetryContext } from "./types.js";
 
@@ -104,6 +105,16 @@ export interface RunState {
 export interface AbortWatch {
 	readonly signal: AbortSignal;
 	readonly failure: (state: RunState) => Effect.Effect<never, AttemptFailure>;
+}
+
+/**
+ * The hooks that observe the retry loop, taken from {@link FetcherOptions}.
+ *
+ * @internal
+ */
+export interface RetryHooks {
+	readonly onAttemptError?: FetcherOptions["onAttemptError"];
+	readonly onRetry?: FetcherOptions["onRetry"];
 }
 
 //#endregion
@@ -295,6 +306,15 @@ export const decideRetry = (
  * interrupted (the transport request, the body read or the sleep) and the
  * listener is removed whichever way the run ends.
  *
+ * After an attempt fails, the order is fixed: the retry decision
+ * ({@link FetcherOptions.retryOn} and the deadline check included), then
+ * `onAttemptError`, then `onRetry` and the wait when the fetcher retries. The
+ * hooks run through {@link runObserver}, so they cannot change the outcome;
+ * their time counts against the deadline, which (like the signal) still ends
+ * them, and a wait that no longer fits once they finish fails at once with the
+ * deadline error. An attempt cut off by the deadline or the signal did not fail
+ * on its own, so it reaches no hook.
+ *
  * State (the attempt in progress and the last failure) is created per run, so
  * the returned effect can be run more than once.
  *
@@ -303,7 +323,9 @@ export const decideRetry = (
  * @param deadlineFailure - The failure to end with once the deadline passes.
  * @param abort - The caller's signal and the failure to end with once it fires,
  *   or `undefined` for none.
- * @throws Whatever {@link FetcherOptions.retryOn} throws, as a defect.
+ * @param hooks - The caller's `onAttemptError` and `onRetry`, if any.
+ * @throws Whatever {@link FetcherOptions.retryOn} throws, as a defect, after
+ *   `onAttemptError` has seen the attempt's failure (with `willRetry: false`).
  * @internal
  */
 export const runWithRetries = <T>(
@@ -312,6 +334,7 @@ export const runWithRetries = <T>(
 	deadlineMs: number | undefined,
 	deadlineFailure: (state: RunState) => Effect.Effect<never, AttemptFailure>,
 	abort?: AbortWatch,
+	hooks: RetryHooks = {},
 ): Effect.Effect<T, AttemptFailure> =>
 	Effect.suspend(() => {
 		let attempt = 0;
@@ -329,20 +352,65 @@ export const runWithRetries = <T>(
 				Effect.catch((error) => {
 					lastFailure = error;
 					return Effect.withFiber((fiber) => {
+						const failedAttempt = retriesDone + 1;
 						const now = fiber.getRef(Clock.Clock).currentTimeMillisUnsafe();
 						const random = fiber.getRef(Random.Random);
-						const decision = decideRetry(error, retriesDone, policy, now, deadlineAt, () =>
-							random.nextDoubleUnsafe(),
-						);
+						const reportFailure = (willRetry: boolean): Effect.Effect<void> => {
+							const { onAttemptError } = hooks;
+							if (onAttemptError === undefined) return Effect.void;
+							return runObserver("onAttemptError", () =>
+								onAttemptError(error, {
+									attempt: failedAttempt,
+									retriesLeft: Math.max(0, policy.retries - retriesDone),
+									willRetry,
+								}),
+							);
+						};
+						let decision: RetryDecision;
+						try {
+							decision = decideRetry(error, retriesDone, policy, now, deadlineAt, () =>
+								random.nextDoubleUnsafe(),
+							);
+						} catch (defect) {
+							// A throwing `retryOn` still ends the call as that defect; the
+							// hook sees the attempt's failure first.
+							return Effect.andThen(reportFailure(false), Effect.die(defect));
+						}
 						switch (decision._tag) {
 							case "Stop":
-								return Effect.fail(error);
+								return Effect.andThen(reportFailure(false), Effect.fail(error));
 							case "DeadlineExceeded":
-								return exceeded;
-							case "Wait":
-								return Effect.sleep(Duration.millis(decision.delayMs)).pipe(
-									Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
+								return Effect.andThen(reportFailure(false), exceeded);
+							case "Wait": {
+								const { delayMs } = decision;
+								const { onRetry } = hooks;
+								const announceRetry =
+									onRetry === undefined
+										? Effect.void
+										: runObserver("onRetry", () =>
+												onRetry({
+													attempt: failedAttempt,
+													nextAttempt: failedAttempt + 1,
+													delayMs,
+													error,
+												}),
+											);
+								// The hooks' time counts toward the deadline: once they are done,
+								// a wait that no longer fits fails now, as the decision would have,
+								// instead of sleeping until the deadline cuts it off. The chosen
+								// delay is kept; `retryOn` and the jitter do not run again.
+								const waitThenRetry = Effect.flatMap(Clock.currentTimeMillis, (afterHooks) =>
+									deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
+										? exceeded
+										: Effect.sleep(Duration.millis(delayMs)).pipe(
+												Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
+											),
 								);
+								return reportFailure(true).pipe(
+									Effect.andThen(announceRetry),
+									Effect.andThen(waitThenRetry),
+								);
+							}
 							default:
 								return assertNever(decision);
 						}

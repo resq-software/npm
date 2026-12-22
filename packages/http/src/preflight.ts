@@ -27,7 +27,12 @@ import { Effect } from "effect";
 import { UrlParams } from "effect/http";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
-import { findInvalidJitter, findInvalidNumericOption, findInvalidSignal } from "./options.js";
+import {
+	findInvalidHook,
+	findInvalidJitter,
+	findInvalidNumericOption,
+	findInvalidSignal,
+} from "./options.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
 import {
@@ -69,6 +74,8 @@ export type PreflightOptions = Pick<
 	| "allowedHosts"
 	| "blockedHosts"
 	| "signal"
+	| "onAttemptError"
+	| "onRetry"
 >;
 
 /**
@@ -135,7 +142,9 @@ export const runPreflight = (
 	const invalidOption =
 		findInvalidNumericOption(options) ??
 		findInvalidJitter(options.retryJitter) ??
-		findInvalidSignal(options.signal);
+		findInvalidSignal(options.signal) ??
+		findInvalidHook("onAttemptError", options.onAttemptError) ??
+		findInvalidHook("onRetry", options.onRetry);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
 	}
