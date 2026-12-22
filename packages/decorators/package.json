@@ -1,6 +1,6 @@
 {
 	"name": "@resq-systems/decorators",
-	"version": "0.5.0",
+	"version": "0.5.2",
 	"description": "TypeScript method and class decorators for caching, rate limiting, control flow, and observability",
 	"license": "Apache-2.0",
 	"type": "module",
@@ -23,9 +23,9 @@
 	},
 	"devDependencies": {
 		"@total-typescript/ts-reset": "^0.6.1",
-		"tsdown": "^0.23.0",
-		"typescript": "7.0.2",
-		"vitest": "5.0.5"
+		"tsdown": "^0.23.10",
+		"typescript": "7.1.2",
+		"vitest": "5.1.2"
 	},
 	"publishConfig": {
 		"access": "public",

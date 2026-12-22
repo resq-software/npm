@@ -24,9 +24,10 @@
  */
 
 import { Effect } from "effect";
-import { FetcherError } from "./errors.js";
-import { redactUrl } from "./observability.js";
-import { findInvalidNumericOption } from "./options.js";
+import { UrlParams } from "effect/http";
+import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
+import { findInvalidNumericOption, findInvalidSignal } from "./options.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
 import {
@@ -57,12 +58,15 @@ export type PreflightOptions = Pick<
 	| "deadline"
 	| "maxRetryAfter"
 	| "maxErrorBodyChars"
+	| "maxResponseBytes"
+	| "maxErrorBodyBytes"
 	| "maxRedirects"
 	| "redactedQueryParams"
 	| "baseUrl"
 	| "originHeaders"
 	| "allowedHosts"
 	| "blockedHosts"
+	| "signal"
 >;
 
 /**
@@ -89,27 +93,54 @@ const EMPTY = "";
 //#region Internal
 
 /**
+ * The query-parameter names one call redacts wherever it reports a URL: the
+ * fiber's `UrlParams.CurrentRedactedNames` (which `createHttpRedactionLayer`
+ * extends), the package defaults and the call's own `redactedQueryParams`.
+ *
+ * Read once per run, before pre-flight, and handed to both pre-flight and
+ * execution, so rejections, attempt errors, transport messages and span
+ * attributes all redact with the same list.
+ *
+ * @internal
+ */
+export const currentQueryRedactionNames = (
+	perCall: ReadonlyArray<string | RegExp> | undefined,
+): Effect.Effect<ReadonlyArray<string | RegExp>> =>
+	Effect.map(UrlParams.CurrentRedactedNames, (fiberNames) => [
+		...fiberNames,
+		...DEFAULT_REDACTED_QUERY_PARAMS,
+		...(perCall ?? []),
+	]);
+
+/**
  * Validates the options, builds and resolves the request URL, and applies the
  * host lists, all before any I/O.
  *
+ * @param redactedQueryNames - Names to redact in a rejection's URL and message
+ *   (see {@link currentQueryRedactionNames}).
  * @internal
  */
 export const runPreflight = (
 	input: string,
 	options: PreflightOptions,
 	params: QueryParams | undefined,
+	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Preflight => {
-	const { redactedQueryParams, allowedHosts, blockedHosts } = options;
-	const safeInput = redactUrl(input, redactedQueryParams);
+	const { allowedHosts, blockedHosts } = options;
+	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
+	const safeInput = redact(input);
 
-	const invalidOption = findInvalidNumericOption(options);
-	if (invalidOption !== undefined) return rejectPreflight(invalidOption, safeInput);
+	const invalidOption = findInvalidNumericOption(options) ?? findInvalidSignal(options.signal);
+	if (invalidOption !== undefined) {
+		return rejectPreflight(invalidOption, safeInput, "invalid-option");
+	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
 	if (!origins.ok) {
 		return rejectPreflight(
-			`Invalid originHeaders key '${redactUrl(origins.key)}': expected a bare http(s) origin such as "https://app.example.com"`,
+			`Invalid originHeaders key '${redact(origins.key)}': expected a bare http(s) origin such as "https://app.example.com"`,
 			safeInput,
+			"invalid-option",
 		);
 	}
 
@@ -117,19 +148,23 @@ export const runPreflight = (
 	try {
 		base = resolveBaseUrl(options.baseUrl);
 	} catch (error) {
-		return rejectPreflight("Failed to resolve the base URL", safeInput, error);
+		return rejectPreflight("Failed to resolve the base URL", safeInput, "invalid-base-url", error);
 	}
-	if (!base.ok) return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput);
+	if (!base.ok) {
+		return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput, "invalid-base-url");
+	}
 
 	const absoluteInput = isAbsoluteHttpUrl(input);
 	const url = appendQueryString(
 		absoluteInput ? input : joinBaseUrl(base.base, input),
 		buildQueryString(params),
 	);
-	const safeUrl = redactUrl(url, redactedQueryParams);
+	const safeUrl = redact(url);
 
 	const target = resolveRequestTarget(url, base.base, absoluteInput);
-	if (target === undefined) return rejectPreflight(`Invalid URL: ${safeUrl}`, safeUrl);
+	if (target === undefined) {
+		return rejectPreflight(`Invalid URL: ${safeUrl}`, safeUrl, "invalid-url");
+	}
 
 	if (target.checkHosts) {
 		// Bun's fetch reads `file:` URLs and every fetch serves `data:` ones. A target
@@ -139,17 +174,18 @@ export const runPreflight = (
 		const { protocol } = target.parsed;
 		const policy = hasHostLists(options) || origins.entries.length > 0;
 		if (!isHttpProtocol(protocol) && (policy || !hasPageContext())) {
-			return rejectPreflight(`URL scheme '${protocol}' is not allowed`, safeUrl);
+			return rejectPreflight(
+				`URL scheme '${protocol}' is not allowed`,
+				safeUrl,
+				"scheme-not-allowed",
+			);
 		}
 		const verdict = checkHostPolicy(target.parsed.hostname, allowedHosts, blockedHosts);
 		if (verdict !== undefined) {
 			const hostname = target.parsed.hostname;
-			return rejectPreflight(
-				verdict === "blocked"
-					? `Host '${hostname}' is blocked`
-					: `Host '${hostname}' is not allowed`,
-				safeUrl,
-			);
+			return verdict === "blocked"
+				? rejectPreflight(`Host '${hostname}' is blocked`, safeUrl, "host-blocked")
+				: rejectPreflight(`Host '${hostname}' is not allowed`, safeUrl, "host-not-allowed");
 		}
 	}
 
@@ -186,17 +222,34 @@ export const failPreflight = (
 		return Effect.fail(error);
 	});
 
-const rejectPreflight = (message: string, url: string, cause?: unknown): Preflight => ({
+/**
+ * A pre-flight rejection: a `rejected` failure of the call's first attempt,
+ * which nothing was sent for.
+ */
+const rejectPreflight = (
+	message: string,
+	url: string,
+	reason: PreflightReason,
+	cause?: unknown,
+): Preflight => ({
 	_tag: "Rejected",
-	error: new FetcherError(
-		message,
-		url,
-		undefined,
-		undefined,
-		1,
-		cause === undefined ? undefined : { cause },
-	),
+	error: new FetcherError(message, url, undefined, undefined, 1, {
+		kind: "rejected",
+		reason,
+		...(cause === undefined ? {} : { cause }),
+	}),
 });
+
+/** The reasons pre-flight rejects a call for. */
+type PreflightReason = Extract<
+	FetcherErrorReason,
+	| "invalid-option"
+	| "invalid-url"
+	| "invalid-base-url"
+	| "host-blocked"
+	| "host-not-allowed"
+	| "scheme-not-allowed"
+>;
 
 /**
  * Builds a query string from the provided query parameters.

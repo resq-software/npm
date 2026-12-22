@@ -59,9 +59,13 @@ export const capText = (text: string, max: number): string => {
  *
  * @param text - Untrusted response text.
  * @param max - Most characters to keep.
+ * @param cut - Whether `text` is already the start of a longer body: the result
+ *   then ends in `...` even when it fits within `max` (once, never twice).
  */
-export const messageExcerpt = (text: string, max: number): string =>
-	capText(text.replace(UNSAFE_IN_LOGS, " "), max);
+export const messageExcerpt = (text: string, max: number, cut = false): string => {
+	const cleaned = text.replace(UNSAFE_IN_LOGS, " ");
+	return cut && cleaned.length <= max ? `${cleaned}...` : capText(cleaned, max);
+};
 
 /**
  * Replaces each raw request URL in `message` with its redacted form, in order,

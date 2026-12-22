@@ -192,7 +192,6 @@ export type Enumerate<N extends number, Acc extends number[] = []> = Acc["length
  * instead.
  */
 export type NumberRange<Low extends number, High extends number> =
-	| Exclude<Enumerate<High>, Enumerate<Low>>
-	| High;
+	Exclude<Enumerate<High>, Enumerate<Low>> | High;
 
 //#endregion

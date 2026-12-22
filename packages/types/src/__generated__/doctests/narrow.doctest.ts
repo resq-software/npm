@@ -142,7 +142,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(droppedLabel).toStrictEqual("rejected 7");
 	});
 
-	// packages/types/src/narrow.ts:468
+	// packages/types/src/narrow.ts:467
 	it("ensure — Validating an environment variable at the boundary", () => {
 		expect.hasAssertions();
 		const raw: unknown = "8080";
@@ -152,7 +152,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(parsed).toStrictEqual(8080);
 	});
 
-	// packages/types/src/narrow.ts:531
+	// packages/types/src/narrow.ts:530
 	it("ensureDefined — Replacing a non-null assertion after a cache read", () => {
 		expect.hasAssertions();
 		const cache = new Map<string, { readonly name: string }>([["u1", { name: "ada" }]]);
@@ -163,7 +163,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(name).toStrictEqual("ada");
 	});
 
-	// packages/types/src/narrow.ts:609
+	// packages/types/src/narrow.ts:608
 	it("parse — Answering a bad webhook body instead of throwing", () => {
 		expect.hasAssertions();
 		const body: unknown = { event: "ping" };
@@ -177,7 +177,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(reason).toStrictEqual("Expected WebhookPayload");
 	});
 
-	// packages/types/src/narrow.ts:681
+	// packages/types/src/narrow.ts:680
 	it("tryNarrow — Falling back when stored input no longer matches the union", () => {
 		expect.hasAssertions();
 		type Theme = "light" | "dark";
@@ -189,7 +189,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(theme).toStrictEqual("dark");
 	});
 
-	// packages/types/src/narrow.ts:732
+	// packages/types/src/narrow.ts:731
 	it("narrowAll — Accepting a JSON array only if it is homogeneous", () => {
 		expect.hasAssertions();
 		const raw: readonly unknown[] = ["a", "b", "c"];
@@ -199,7 +199,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(joined).toStrictEqual("a,b,c");
 	});
 
-	// packages/types/src/narrow.ts:789
+	// packages/types/src/narrow.ts:788
 	it("unsafeNarrow — Trusting a driver that already guarantees the row shape", () => {
 		expect.hasAssertions();
 		interface UserRow {
@@ -211,7 +211,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(first).toStrictEqual("u1");
 	});
 
-	// packages/types/src/narrow.ts:835
+	// packages/types/src/narrow.ts:834
 	it("assertBy — Narrowing a config object in statement position", () => {
 		expect.hasAssertions();
 		const config: unknown = { port: 8080 };
@@ -221,7 +221,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(port).toStrictEqual(8080);
 	});
 
-	// packages/types/src/narrow.ts:887
+	// packages/types/src/narrow.ts:886
 	it("assertDefined — Popping a queue that must not be empty", () => {
 		expect.hasAssertions();
 		const queue: readonly string[] = ["build", "test"];
@@ -232,7 +232,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(stage).toStrictEqual("BUILD");
 	});
 
-	// packages/types/src/narrow.ts:934
+	// packages/types/src/narrow.ts:933
 	it("assertNonNullish — Asserting a lookup succeeded", () => {
 		expect.hasAssertions();
 		const lookup = new Map<string, string>([["#root", "<main>"]]);
@@ -243,7 +243,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(markup).toStrictEqual("<main></main>");
 	});
 
-	// packages/types/src/narrow.ts:992
+	// packages/types/src/narrow.ts:991
 	it("invariant — Guarding an index and its lookup in one function", () => {
 		expect.hasAssertions();
 		function at(items: readonly string[], index: number): string {
@@ -257,7 +257,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(second).toStrictEqual("b");
 	});
 
-	// packages/types/src/narrow.ts:1049
+	// packages/types/src/narrow.ts:1048
 	it("assertGuard — The annotation that makes it work", () => {
 		expect.hasAssertions();
 		const assertString: Assertion<unknown, string> = assertGuard(isString);
@@ -268,7 +268,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(length).toStrictEqual(5);
 	});
 
-	// packages/types/src/narrow.ts:1062
+	// packages/types/src/narrow.ts:1061
 	it("assertGuard — The mistake this doc exists to prevent", () => {
 		expect.hasAssertions();
 		const broken = assertGuard(isString); // ✗ un-annotated const
@@ -283,7 +283,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(kind).toStrictEqual("string");
 	});
 
-	// packages/types/src/narrow.ts:1133
+	// packages/types/src/narrow.ts:1132
 	it("assert — Migrating a truthiness check", () => {
 		expect.hasAssertions();
 		const session: { readonly userId: string } | undefined = { userId: "u1" };
@@ -293,7 +293,7 @@ describe("packages/types/src/narrow.ts", () => {
 		expect(userId).toStrictEqual("u1");
 	});
 
-	// packages/types/src/narrow.ts:1198
+	// packages/types/src/narrow.ts:1197
 	it("assertExists — Reading a config value, and the falsy-but-present case", () => {
 		expect.hasAssertions();
 		const config: { readonly port?: number; readonly retries?: number } = {

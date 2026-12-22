@@ -101,9 +101,7 @@ export function createReplayBroker(): ReplayBroker {
 	const published: { topic: string; payload: string }[] = [];
 
 	type AnyHandler =
-		| (() => void)
-		| ((error: unknown) => void)
-		| ((topic: string, payload: MqttPayload) => void);
+		(() => void) | ((error: unknown) => void) | ((topic: string, payload: MqttPayload) => void);
 
 	function on(event: "connect" | "reconnect" | "close", handler: () => void): void;
 	function on(event: "error", handler: (error: unknown) => void): void;

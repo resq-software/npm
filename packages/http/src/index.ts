@@ -42,7 +42,15 @@
  * ```
  */
 
-export type { FetcherErrorMetadata, FetcherValidationErrorMetadata } from "./errors.js";
+export type {
+	FetcherErrorKind,
+	FetcherErrorMetadata,
+	FetcherErrorReason,
+	FetcherErrorSafeJSON,
+	FetcherErrorSizeSource,
+	FetcherValidationErrorMetadata,
+	FetcherValidationErrorSafeJSON,
+} from "./errors.js";
 export { FetcherError, FetcherValidationError } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";

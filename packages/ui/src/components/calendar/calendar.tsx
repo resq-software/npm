@@ -33,10 +33,70 @@
 
 import { CaretDownIcon, CaretLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
 import * as React from "react";
-import { type DayButton, DayPicker, getDefaultClassNames, type Locale } from "react-day-picker";
+import {
+	type ChevronProps,
+	type DayButton,
+	type DayButtonProps,
+	DayPicker,
+	getDefaultClassNames,
+	type Locale,
+	type RootProps,
+	useDayPicker,
+	type WeekNumberProps,
+} from "react-day-picker";
 
 import { cn } from "../../lib/utils.js";
 import { Button, buttonVariants } from "../button/button.js";
+
+//#region Slots
+// react-day-picker renders these as component types. They live at module
+// scope so their identity is stable: a component defined inside `Calendar`
+// would be a new type on every render, and React would unmount and remount
+// every day button, chevron and week-number cell each time.
+
+/** Navigation chevron in the design system's light icon weight. */
+function CalendarChevron({ className, orientation, ...props }: Readonly<ChevronProps>) {
+	if (orientation === "left") {
+		return <CaretLeftIcon className={cn("size-4", className)} weight="light" {...props} />;
+	}
+
+	if (orientation === "right") {
+		return <CaretRightIcon className={cn("size-4", className)} weight="light" {...props} />;
+	}
+
+	return <CaretDownIcon className={cn("size-4", className)} weight="light" {...props} />;
+}
+
+/** Day cell button that reads the calendar's locale from the picker context. */
+function CalendarContextDayButton(props: Readonly<DayButtonProps>) {
+	const { dayPickerProps } = useDayPicker();
+	return <CalendarDayButton locale={dayPickerProps.locale} {...props} />;
+}
+
+/** Calendar root, tagged with `data-slot="calendar"`. */
+function CalendarRoot({ className, rootRef, ...props }: Readonly<RootProps>) {
+	return <div className={cn(className)} data-slot="calendar" ref={rootRef} {...props} />;
+}
+
+/** Week-number cell; keeps the `week` object off the DOM. */
+function CalendarWeekNumber({ children, week: _week, ...props }: Readonly<WeekNumberProps>) {
+	return (
+		<td {...props}>
+			<div className="flex size-(--cell-size) items-center justify-center text-center">
+				{children}
+			</div>
+		</td>
+	);
+}
+
+const CALENDAR_SLOTS = {
+	Chevron: CalendarChevron,
+	DayButton: CalendarContextDayButton,
+	Root: CalendarRoot,
+	WeekNumber: CalendarWeekNumber,
+} as const;
+
+//#endregion
 
 /**
  * Themed month grid built on `react-day-picker`; forwards its props and applies
@@ -142,33 +202,7 @@ function Calendar({
 				weekdays: cn("flex", defaultClassNames.weekdays),
 				...classNames,
 			}}
-			components={{
-				Chevron: ({ className, orientation, ...props }) => {
-					if (orientation === "left") {
-						return <CaretLeftIcon className={cn("size-4", className)} weight="light" {...props} />;
-					}
-
-					if (orientation === "right") {
-						return <CaretRightIcon className={cn("size-4", className)} weight="light" {...props} />;
-					}
-
-					return <CaretDownIcon className={cn("size-4", className)} weight="light" {...props} />;
-				},
-				DayButton: ({ ...props }) => <CalendarDayButton locale={locale} {...props} />,
-				Root: ({ className, rootRef, ...props }) => {
-					return <div className={cn(className)} data-slot="calendar" ref={rootRef} {...props} />;
-				},
-				WeekNumber: ({ children, ...props }) => {
-					return (
-						<td {...props}>
-							<div className="flex size-(--cell-size) items-center justify-center text-center">
-								{children}
-							</div>
-						</td>
-					);
-				},
-				...components,
-			}}
+			components={{ ...CALENDAR_SLOTS, ...components }}
 			formatters={{
 				formatMonthDropdown: (date) => date.toLocaleString(locale?.code, { month: "short" }),
 				...formatters,

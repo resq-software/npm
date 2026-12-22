@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 3.2.1
+
+### Patch Changes
+
+- [#425](https://github.com/resq-software/npm/pull/425) [`fdd159e`](https://github.com/resq-software/npm/commit/fdd159e59c1cfdaf511ceb14efac27f3fb8f3f93) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix the fetcher span ending with the decoded body or a throwing callback's exception, pre-flight errors ignoring `createHttpRedactionLayer` names, `3xx` responses being retried by default, `bodyType: "text"` serialisation failures escaping as defects, serialisation errors losing their cause, a caller `Content-Type` stripping the `FormData` multipart boundary, and body-encoding failures reporting attempt 0
+
 ## 3.2.0
 
 ### Minor Changes

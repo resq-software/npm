@@ -16,6 +16,20 @@
   limitations under the License.
 -->
 
+## 0.5.2
+
+### Patch Changes
+
+- [#431](https://github.com/resq-software/npm/pull/431) [`5ab9e68`](https://github.com/resq-software/npm/commit/5ab9e68fdc8f57ac8c384d9afcf100039c7dcf3a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `memoize` and `memoizeAsync` with a TTL above about 24.8 days re-arming their eviction timer every millisecond (with a `TimeoutOverflowWarning` each time) instead of waiting
+
+- [#431](https://github.com/resq-software/npm/pull/431) [`5ab9e68`](https://github.com/resq-software/npm/commit/5ab9e68fdc8f57ac8c384d9afcf100039c7dcf3a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `memoizeAsync` with a TTL serving expired entries, or leaving them in an async cache for good, when the cache's `delete` fails or hangs, a rejected `set` reaches the store later (within 30 s, even on top of a newer write), a slow `get` overlaps an eviction, or a slow `delete` overtakes the next write; failed and hung deletes are now retried with backoff and logged, an entry is served only while its write is younger than the TTL, counted from when its `set` was issued, and a TTL of 0 or less caches nothing (the cache is neither read nor written)
+
+## 0.5.1
+
+### Patch Changes
+
+- [#428](https://github.com/resq-software/npm/pull/428) [`eeb6038`](https://github.com/resq-software/npm/commit/eeb60384970fa28c6d2ef66050e863c12bbc0e41) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `memoizeAsync` with an async cache deleting a freshly written value when an earlier entry's eviction fell due while the `set` was still in flight, and never expiring a value whose `set` applied the write but then rejected
+
 ## 0.5.0
 
 ### Minor Changes

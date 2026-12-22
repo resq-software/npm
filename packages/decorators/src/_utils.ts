@@ -264,6 +264,9 @@ export class Queue<T> {
 
 //#region Task Scheduler
 
+/** The longest delay `setTimeout` honours (2^31 - 1 ms, about 24.8 days). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 /**
  * Reject a TTL that cannot be scheduled. A non-finite delay produces a task whose
  * due time never satisfies the drain condition, so the timer would re-arm forever
@@ -280,6 +283,32 @@ export const assertFiniteTtl = (ttl: number, label = "expirationTimeMs"): void =
 		);
 	}
 };
+
+/**
+ * Let the process exit while `handle` is pending, where the runtime supports it
+ * (Node and Bun timers have `unref`; browser timer ids are numbers and need nothing).
+ *
+ * @param handle - A value returned by `setTimeout`.
+ */
+export const unrefTimer = (handle: unknown): void => {
+	if (
+		typeof handle === "object" &&
+		handle !== null &&
+		"unref" in handle &&
+		typeof handle.unref === "function"
+	) {
+		handle.unref();
+	}
+};
+
+/** Options for {@link TaskExec}. */
+export interface TaskExecOptions {
+	/**
+	 * Don't keep the process alive just for these tasks: for housekeeping that is
+	 * pointless once nothing else is running. Defaults to `false`.
+	 */
+	readonly unref?: boolean;
+}
 
 interface TimedTask {
 	func: (...args: unknown[]) => unknown;
@@ -304,6 +333,12 @@ export class TaskExec {
 	private readonly tasks: TimedTask[] = [];
 	private handler: ReturnType<typeof setTimeout> | undefined;
 	private nextSeq = 0;
+	private readonly unref: boolean;
+
+	/** @param options - See {@link TaskExecOptions}. */
+	constructor(options: TaskExecOptions = {}) {
+		this.unref = options.unref ?? false;
+	}
 
 	/**
 	 * Schedule `func` to run after `ttl` milliseconds.
@@ -360,7 +395,9 @@ export class TaskExec {
 	private handleNext(): void {
 		if (!this.tasks.length) return;
 		const { execTime } = this.tasks[0]!;
-		this.execNext(Math.max(execTime - Date.now(), 0));
+		// A longer delay would fire after 1 ms instead (and warn), so a far-off task waits
+		// in chunks: the timer fires with nothing due and re-arms for the rest.
+		this.execNext(Math.min(Math.max(execTime - Date.now(), 0), MAX_TIMER_DELAY_MS));
 	}
 
 	private execNext(ttl: number): void {
@@ -387,6 +424,7 @@ export class TaskExec {
 			}
 			if (failures.length > 0) throw failures[0];
 		}, ttl);
+		if (this.unref) unrefTimer(this.handler);
 	}
 }
 

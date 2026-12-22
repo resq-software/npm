@@ -58,7 +58,7 @@ export interface RetryContext {
 	readonly attempt: number;
 	/**
 	 * The built-in decision: `true` for network errors, timeouts, `429`, `5xx` and
-	 * unparseable `2xx` bodies; `false` for other `4xx` and schema failures.
+	 * unparseable `2xx` bodies; `false` for `3xx`, other `4xx` and schema failures.
 	 */
 	readonly retryableByDefault: boolean;
 	/** Whether the request runs in a browser (a `window` global exists). */
@@ -78,7 +78,7 @@ export interface FetcherOptions<T = unknown> {
 	 * Number of **additional** attempts after the first; total attempts are
 	 * `retries + 1`. A non-negative integer, or `Infinity` (stopped only by
 	 * {@link deadline}); defaults to `0` (no retry). Retries are filtered: by
-	 * default a `429` is retried while other `4xx` responses and
+	 * default a `429` is retried while `3xx`, other `4xx` responses and
 	 * {@link FetcherValidationError} are not; {@link retryOn} replaces that rule.
 	 */
 	retries?: number;
@@ -99,7 +99,16 @@ export interface FetcherOptions<T = unknown> {
 	 * around it: {@link retries}, {@link deadline}, a `Retry-After` beyond
 	 * {@link maxRetryAfter}, and failures that are final by nature (a refused
 	 * redirect). It runs synchronously; if it throws, the call ends with that
-	 * exception as a defect, as for {@link onError}.
+	 * exception as a defect, as for {@link onError}. The package's span records
+	 * only a fixed phrase for it, so an exception that quotes the upstream body
+	 * never reaches a tracer.
+	 *
+	 * A `3xx` that reaches it (a `304` or another `3xx` that is not a redirect, a
+	 * redirect with no `Location`, or any `3xx` from a client that does not follow
+	 * redirects) has `retryableByDefault: false`: asking again returns the same
+	 * answer. A redirect the fetcher refuses or cannot follow (past
+	 * {@link maxRedirects}, an invalid `Location`, a refused host) is final and
+	 * never reaches it.
 	 */
 	retryOn?: (context: RetryContext) => boolean;
 	/**
@@ -111,7 +120,9 @@ export interface FetcherOptions<T = unknown> {
 	 * {@link FetcherOptions.blockedHosts} rejection, a `bodyType: "form"` mismatch
 	 * and a request-body serialisation failure. Runs
 	 * synchronously for its side effects; its return value is discarded and it is
-	 * never awaited. Throwing from it propagates out of the fetch.
+	 * never awaited, so a rejection from an `async` callback goes unhandled: catch
+	 * inside it. Throwing from it propagates out of the fetch as a defect; the
+	 * package's span records only a fixed phrase for it.
 	 */
 	onError?: (error: unknown) => void;
 	/**
@@ -165,6 +176,30 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	maxErrorBodyChars?: number;
 	/**
+	 * Most bytes of a `2xx` body the fetcher reads. Going over it cancels the
+	 * body, which releases the connection, and fails the call with a final
+	 * {@link FetcherError} of kind `too-large` (with `limit`, `received` and
+	 * `source`): it is not retried, and `retryOn` is not asked.
+	 *
+	 * Bytes are counted as they arrive, after any decompression the HttpClient
+	 * does. A `Content-Length` above the limit fails before a byte is read, unless
+	 * the body is compressed (the header then counts encoded bytes). A response
+	 * with no body (`HEAD`, `204`, `205`) reads as empty under any limit. A
+	 * non-negative integer, or `Infinity` (the default) for no limit.
+	 */
+	maxResponseBytes?: number;
+	/**
+	 * Most bytes of a non-2xx body the fetcher reads for the error. The reader
+	 * stops there and cancels the rest; the call still fails as the status
+	 * failure, with its status, `Retry-After` and retry rules unchanged.
+	 * `bodyExcerpt` and the message hold the text read, ending in `...`, and a
+	 * body cut short is not parsed, so `responseData` is absent. Bytes are counted
+	 * as for `maxResponseBytes`. A non-negative integer, or `Infinity` (the
+	 * default) to read the whole body; `maxErrorBodyChars` still caps the text
+	 * kept.
+	 */
+	maxErrorBodyBytes?: number;
+	/**
 	 * Additional query-parameter names or regular expressions whose values should be
 	 * redacted in error messages, {@link FetcherError.url}, and trace span attributes
 	 * (in addition to {@link DEFAULT_REDACTED_QUERY_PARAMS} and the active fiber's
@@ -213,17 +248,33 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	schema?: SyncSchema<T>;
 	/**
-	 * Reserved for request cancellation. **Currently accepted but not wired into
-	 * request execution** — the effect does not abort when this signal fires.
-	 * Cancel by interrupting the Effect fiber instead.
+	 * Cancels the call when it fires, wherever the call is: before the first
+	 * send (nothing is sent), with the headers pending, while the body arrives,
+	 * or during a wait before a retry. The call fails with a final
+	 * {@link FetcherError} of kind `aborted` whose `abortReason` is the signal's
+	 * `reason`. Pre-flight checks come first. The listener is removed when the
+	 * call ends. Interrupting the fiber cancels the call as well, as an
+	 * interruption. A value that is not an `AbortSignal` fails pre-flight
+	 * (`invalid-option`).
 	 */
 	signal?: AbortSignal;
 	/**
 	 * Encoding for a request body on `POST`/`PUT`/`PATCH`. `"json"` (default)
-	 * serialises via `bodyJson`; `"text"` sends `JSON.stringify` of objects or
-	 * `String(...)` of primitives; `"form"` **requires** a {@link FormData} body
-	 * and fails with {@link FetcherError} otherwise. A {@link FormData} body is
-	 * always sent as multipart regardless of this field.
+	 * sends `JSON.stringify` of the body as `application/json`; `"text"` sends
+	 * `JSON.stringify` of objects or `String(...)` of primitives as `text/plain`;
+	 * `"form"` **requires** a {@link FormData} body and fails with
+	 * {@link FetcherError} otherwise. A `null` or `undefined` body means no body.
+	 *
+	 * A body that cannot be serialised (a cycle, a `BigInt`, a value with no JSON
+	 * form) fails the call before anything is sent with a final
+	 * {@link FetcherError}: `"Failed to serialize request body as JSON"` (or
+	 * `"as text"`), with the original error as `cause` and nothing of the body in
+	 * the message.
+	 *
+	 * A {@link FormData} body is always sent as multipart regardless of this
+	 * field, and any `Content-Type` set through {@link headers} or
+	 * {@link originHeaders} is dropped for it, so the runtime can add the
+	 * multipart boundary.
 	 */
 	bodyType?: "json" | "text" | "form";
 	/**
@@ -276,12 +327,7 @@ export type QueryParams = Schema.Schema.Type<typeof QueryParams>;
  * default) accepts and `HttpClientRequest.bodyJson` can encode.
  */
 export type JsonValue =
-	| string
-	| number
-	| boolean
-	| null
-	| { readonly [key: string]: JsonValue }
-	| readonly JsonValue[];
+	string | number | boolean | null | { readonly [key: string]: JsonValue } | readonly JsonValue[];
 
 /**
  * Represents a type-safe request body for HTTP methods that support a body.

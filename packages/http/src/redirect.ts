@@ -36,6 +36,7 @@ import {
 	HttpClientRequest,
 	HttpClientResponse,
 } from "effect/http";
+import type { FetcherErrorReason } from "./errors.js";
 
 /** Default hop limit: the Fetch standard's, so following stays as permissive as `fetch` was. */
 export const DEFAULT_MAX_REDIRECTS = 20;
@@ -60,10 +61,16 @@ export type RedirectMode = "transport" | "follow" | "refuse";
 /**
  * Why a hop was refused. Carried as the `cause` of an HttpClient transport error
  * so it can cross the client's error channel; the fetcher recognises it and turns
- * it into a final (never retried) `FetcherError`.
+ * it into a `rejected` (never retried) `FetcherError` with this `reason`.
  */
 export class RedirectRefusal extends Error {
-	constructor(message: string) {
+	constructor(
+		message: string,
+		readonly reason: Extract<
+			FetcherErrorReason,
+			"redirect-refused" | "scheme-not-allowed" | "host-blocked" | "host-not-allowed"
+		>,
+	) {
 		super(message);
 		this.name = "RedirectRefusal";
 	}

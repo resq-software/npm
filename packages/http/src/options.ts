@@ -16,10 +16,11 @@
  */
 
 /**
- * @fileoverview Validation of the fetcher's numeric options. A `NaN`, a negative
- * number or an impossible `Infinity` would otherwise retry forever, hang on an
- * infinite sleep or time out instantly, so the fetcher rejects them before any
- * request is sent.
+ * @fileoverview Validation of the fetcher's numeric options and its `signal`. A
+ * `NaN`, a negative number or an impossible `Infinity` would otherwise retry
+ * forever, hang on an infinite sleep or time out instantly, and a `signal` that
+ * is not an `AbortSignal` could never cancel anything, so the fetcher rejects
+ * them before any request is sent.
  *
  * @module @resq-systems/http/options
  */
@@ -44,6 +45,8 @@ const NUMERIC_RULES = {
 	deadline: { integer: false, infinite: true },
 	maxRetryAfter: { integer: false, infinite: true },
 	maxErrorBodyChars: { integer: true, infinite: true },
+	maxResponseBytes: { integer: true, infinite: true },
+	maxErrorBodyBytes: { integer: true, infinite: true },
 	maxRedirects: { integer: true, infinite: false },
 } as const satisfies Record<string, NumericRule>;
 
@@ -81,3 +84,36 @@ export const findInvalidNumericOption = (
 	}
 	return undefined;
 };
+
+/**
+ * Whether `value` can serve as the `signal` option: it has the parts of an
+ * `AbortSignal` the fetcher uses. Checked by shape rather than `instanceof`, so a
+ * signal from another realm (an iframe, jsdom, a polyfill) is accepted. A value
+ * whose properties throw when read (a hostile getter or `Proxy`) is not usable,
+ * so it fails pre-flight like any other invalid value instead of throwing.
+ */
+const isAbortSignalLike = (value: unknown): value is AbortSignal => {
+	if (typeof value !== "object" || value === null) return false;
+	const candidate = value as Partial<Record<keyof AbortSignal, unknown>>;
+	try {
+		return (
+			typeof candidate.aborted === "boolean" &&
+			typeof candidate.addEventListener === "function" &&
+			typeof candidate.removeEventListener === "function"
+		);
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * Checks the `signal` option.
+ *
+ * @param signal - The option as passed; `undefined` means "no signal".
+ * @returns A message naming the option and what it got, or `undefined` when the
+ *   value is absent or usable.
+ */
+export const findInvalidSignal = (signal: unknown): string | undefined =>
+	signal === undefined || isAbortSignalLike(signal)
+		? undefined
+		: `Invalid option "signal": expected an AbortSignal, got ${signal === null ? "null" : typeof signal}`;

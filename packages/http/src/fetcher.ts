@@ -29,7 +29,7 @@ import { Effect, type Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 import { executeFetch } from "./execute.js";
-import { failPreflight, runPreflight } from "./preflight.js";
+import { currentQueryRedactionNames, failPreflight, runPreflight } from "./preflight.js";
 import type { FetcherOptions, HttpMethod, QueryParams, RequestBody, SyncSchema } from "./types.js";
 
 //#region Public API
@@ -110,8 +110,8 @@ export function fetcher<T = unknown>(
  * a cold description: building it performs no I/O and reads nothing
  * (no environment, globals or `baseUrl` function), and each `runFork`/
  * `runPromise` resolves and executes an independent request, so the
- * same effect value may be run concurrently. Cancellation follows Effect
- * fiber interruption; `options.signal` is **not** honoured (see
+ * same effect value may be run concurrently. Cancel by interrupting the
+ * fiber, or with `options.signal`, which fails the call as `aborted` (see
  * {@link FetcherOptions.signal}). The `timeout` applies per attempt, so
  * a retried call can outlive a single `timeout` window. As side
  * effects, a run performs network I/O, reads the runtime environment
@@ -147,11 +147,16 @@ export function fetcher<T = unknown>(
 	// Everything happens when the effect runs, never when it is built: the base URL
 	// (environment, globals, a `baseUrl` function) is read on every run, and nothing
 	// here can throw synchronously, even in runtimes without `process`.
-	return Effect.suspend(() => {
-		const preflight = runPreflight(input, options, params);
-		if (preflight._tag === "Rejected") return failPreflight(preflight.error, options.onError);
-		return executeFetch(preflight, method, options, body);
-	});
+	return Effect.suspend(() =>
+		Effect.flatMap(
+			currentQueryRedactionNames(options.redactedQueryParams),
+			(redactedQueryNames) => {
+				const preflight = runPreflight(input, options, params, redactedQueryNames);
+				if (preflight._tag === "Rejected") return failPreflight(preflight.error, options.onError);
+				return executeFetch(preflight, method, options, body, redactedQueryNames);
+			},
+		),
+	);
 }
 
 export function get<T = unknown>(
@@ -358,8 +363,10 @@ export function head<S extends SyncSchema<Schema.Schema.Type<S>>>(
  * Issue an HTTP HEAD (response headers only, no body). Convenience
  * wrapper around {@link fetcher}.
  *
- * Useful for cache validation, content-length probing, or existence
- * checks without the body transfer cost.
+ * Resolves to `null` on any `2xx`, because a HEAD response has no body; the
+ * response headers are not returned. Use it as an existence or reachability
+ * check (a non-2xx status fails with a {@link FetcherError} carrying `status`),
+ * not to read `Content-Length`, `ETag` or other headers.
  */
 export function head<T = unknown>(url: string, options?: FetcherOptions<T>, params?: QueryParams) {
 	return fetcher<T>(url, "HEAD", options, params);

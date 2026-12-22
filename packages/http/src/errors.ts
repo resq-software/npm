@@ -26,6 +26,77 @@
 //#region Types
 
 /**
+ * What kind of failure a {@link FetcherError} is.
+ *
+ * - `status`: a non-2xx response.
+ * - `timeout`: an attempt's `timeout` elapsed (headers, or a body that stalled).
+ * - `deadline`: the call's `deadline` elapsed.
+ * - `transport`: the request or its body did not complete; see `reason`.
+ * - `parse`: a 2xx body arrived and is not valid JSON.
+ * - `rejected`: refused before anything was sent, or at a redirect hop; never
+ *   retried. See `reason`.
+ * - `aborted`: the caller's `signal` fired; never retried. See `abortReason`.
+ * - `too-large`: a `2xx` body went over `maxResponseBytes`; never retried. See
+ *   `limit`, `received` and `source`.
+ *
+ * {@link FetcherValidationError} reports `validation`.
+ */
+export type FetcherErrorKind =
+	"status" | "timeout" | "deadline" | "transport" | "parse" | "too-large" | "aborted" | "rejected";
+
+/**
+ * Where a `too-large` failure learned the body's size: its declared
+ * `Content-Length` (the body was not read), or the bytes read when reading
+ * stopped.
+ */
+export type FetcherErrorSizeSource = "content-length" | "stream";
+
+/**
+ * Why a `rejected` or `transport` failure happened. More reasons may be added in
+ * minor releases, so treat an unknown one like its kind.
+ *
+ * Rejected before a send:
+ * - `invalid-option`: a numeric option, an `originHeaders` key or the
+ *   `signal` is invalid.
+ * - `invalid-url`, `invalid-base-url`: the URL or `baseUrl` cannot be used.
+ * - `host-blocked`, `host-not-allowed`: the host lists refused the target.
+ * - `scheme-not-allowed`: the target is not http(s) where that matters.
+ * - `body-encoding`: the body has no JSON form (a cycle, a `BigInt`).
+ * - `body-type-mismatch`: `bodyType: "form"` without a `FormData` body.
+ *
+ * Rejected at a redirect:
+ * - `redirect-refused`: the hop's scheme or host was refused.
+ * - `redirect-unfollowable`: the runtime hid the target, or origin-scoped
+ *   headers are set where redirects cannot be checked.
+ * - `redirect-invalid-location`: the `Location` header cannot be resolved.
+ * - `redirect-limit`: `maxRedirects` was reached.
+ *
+ * Transport:
+ * - `network`: the HttpClient's transport failed (Effect's `TransportError`,
+ *   which does not say whether DNS, the connection or TLS failed).
+ * - `body-read`: a 2xx body could not be read.
+ * - `client-error`: the HttpClient failed with anything else, such as the
+ *   error of a client built with a circuit breaker or a rate limiter. Retried
+ *   like any transport failure unless `retryOn` refuses it.
+ */
+export type FetcherErrorReason =
+	| "invalid-option"
+	| "invalid-url"
+	| "invalid-base-url"
+	| "host-blocked"
+	| "host-not-allowed"
+	| "scheme-not-allowed"
+	| "body-encoding"
+	| "body-type-mismatch"
+	| "redirect-refused"
+	| "redirect-unfollowable"
+	| "redirect-invalid-location"
+	| "redirect-limit"
+	| "network"
+	| "body-read"
+	| "client-error";
+
+/**
  * Optional diagnostic metadata attached to a {@link FetcherError}.
  */
 export interface FetcherErrorMetadata {
@@ -35,6 +106,36 @@ export interface FetcherErrorMetadata {
 	readonly retryAfterMs?: number | undefined;
 	/** The failure that led to this one, exposed as the standard `Error.cause`. */
 	readonly cause?: unknown;
+	/**
+	 * The kind of failure. Defaults to `status` when a status is given and to
+	 * `transport` otherwise.
+	 */
+	readonly kind?: FetcherErrorKind | undefined;
+	/** Why a `rejected` or `transport` failure happened. */
+	readonly reason?: FetcherErrorReason | undefined;
+	/** On a `timeout` failure, the `timeout` that elapsed, in milliseconds. */
+	readonly timeoutMs?: number | undefined;
+	/** On a `deadline` failure, the `deadline` that elapsed, in milliseconds. */
+	readonly deadlineMs?: number | undefined;
+	/** On an `aborted` failure, the signal's `reason`, of any type. */
+	readonly abortReason?: unknown;
+	/**
+	 * On a `status` or `parse` failure, the body text as read, cleaned of control
+	 * characters and capped at `maxErrorBodyChars`. A body cut at
+	 * `maxErrorBodyBytes` ends in `...`.
+	 */
+	readonly bodyExcerpt?: string | undefined;
+	/** On a `parse` failure, the response's `Content-Type`, cleaned and capped. */
+	readonly contentType?: string | undefined;
+	/** On a `too-large` failure, the `maxResponseBytes` the body went over. */
+	readonly limit?: number | undefined;
+	/**
+	 * On a `too-large` failure, the declared `Content-Length` (when `source` is
+	 * `content-length`) or the bytes read when reading stopped (`stream`).
+	 */
+	readonly received?: number | undefined;
+	/** On a `too-large` failure, where `received` came from. */
+	readonly source?: FetcherErrorSizeSource | undefined;
 }
 
 /**
@@ -44,6 +145,82 @@ export interface FetcherValidationErrorMetadata {
 	/** Active Effect span trace ID, or upstream `traceparent` trace ID when present. */
 	readonly traceId?: string | undefined;
 }
+
+/**
+ * What {@link FetcherError.toSafeJSON} returns: the failure without any response
+ * body text, safe to log. A field the error does not have is left out.
+ */
+export interface FetcherErrorSafeJSON {
+	readonly _tag: "FetcherError";
+	readonly kind: FetcherErrorKind;
+	/**
+	 * A message without body text: `HTTP <status>` for a `status` failure,
+	 * `Response is not valid JSON (status <status>[, content-type <type>])` for a
+	 * `parse` failure, and the error's own message for every other kind, none of
+	 * which carries body text.
+	 */
+	readonly message: string;
+	/** The redacted request URL. */
+	readonly url: string;
+	readonly status?: number;
+	readonly attempt?: number;
+	readonly traceId?: string;
+	readonly retryAfterMs?: number;
+	readonly reason?: FetcherErrorReason;
+	readonly timeoutMs?: number;
+	readonly deadlineMs?: number;
+	readonly contentType?: string;
+	readonly limit?: number;
+	readonly received?: number;
+	readonly source?: FetcherErrorSizeSource;
+}
+
+/**
+ * What {@link FetcherValidationError.toSafeJSON} returns: the failure without the
+ * decoded body or the schema's problem text, safe to log.
+ */
+export interface FetcherValidationErrorSafeJSON {
+	readonly _tag: "FetcherValidationError";
+	readonly kind: "validation";
+	readonly message: string;
+	/** The redacted request URL. */
+	readonly url: string;
+	readonly attempt?: number;
+	readonly traceId?: string;
+}
+
+//#endregion
+
+//#region Messages
+
+/**
+ * The message of a {@link FetcherValidationError}, which never quotes the body.
+ *
+ * @internal
+ */
+export const VALIDATION_FAILED_MESSAGE = "Response validation failed";
+
+/**
+ * A message for `error` without body text. Only `status` and `parse` messages
+ * quote the body, so only those are rebuilt, from the status and content type.
+ */
+const safeMessage = (error: FetcherError): string => {
+	switch (error.kind) {
+		case "status":
+			return error.status === undefined ? "HTTP error" : `HTTP ${error.status}`;
+		case "parse": {
+			const details = [
+				error.status === undefined ? undefined : `status ${error.status}`,
+				error.contentType === undefined ? undefined : `content-type ${error.contentType}`,
+			].filter((detail): detail is string => detail !== undefined);
+			return details.length === 0
+				? "Response is not valid JSON"
+				: `Response is not valid JSON (${details.join(", ")})`;
+		}
+		default:
+			return error.message;
+	}
+};
 
 //#endregion
 
@@ -62,9 +239,12 @@ export interface FetcherValidationErrorMetadata {
  * @property attempt - Retry attempt number (1-indexed) at which the
  *   failure occurred. Useful for distinguishing transient parse
  *   failures from persistent ones.
+ * @property kind - Always `validation`, so code that handles both error classes
+ *   can switch on `kind` alone.
  */
 export class FetcherValidationError extends Error {
 	readonly _tag = "FetcherValidationError" as const;
+	readonly kind = "validation" as const;
 	readonly [Symbol.toStringTag] = "FetcherValidationError";
 	public readonly traceId?: string;
 
@@ -103,38 +283,98 @@ export class FetcherValidationError extends Error {
 	getProblemsString(): string {
 		return this.problems;
 	}
+
+	/**
+	 * The failure as a plain object for logging, without the decoded body
+	 * (`responseData`) or the schema's problem text (`problems`), either of which
+	 * can quote response data. The message is the fixed phrase the fetcher uses.
+	 *
+	 * @returns A new object on each call; fields the error does not have are left out.
+	 */
+	toSafeJSON(): FetcherValidationErrorSafeJSON {
+		return {
+			_tag: this._tag,
+			kind: this.kind,
+			message: VALIDATION_FAILED_MESSAGE,
+			url: this.url,
+			...(this.attempt === undefined ? {} : { attempt: this.attempt }),
+			...(this.traceId === undefined ? {} : { traceId: this.traceId }),
+		};
+	}
 }
 
 /**
- * Thrown for transport-level fetcher failures: timeouts, deadlines, network
- * errors, non-2xx responses, JSON-parse failures, and request-body
- * serialisation errors.
+ * Thrown for every fetcher failure other than a schema rejection: non-2xx
+ * responses, timeouts, deadlines, transport failures, JSON-parse failures, and
+ * requests refused before a send (invalid options or URLs, host lists, request
+ * bodies) or at a redirect hop.
  *
  * Distinct from {@link FetcherValidationError}, which is reserved
  * for schema decode failures on otherwise-valid responses.
  *
  * Tagged with `_tag = "FetcherError"` for `Effect.catchTag` / `Effect.catchTags`.
+ * Tell the failures apart by {@link FetcherError.kind} and, for `rejected` and
+ * `transport` failures, {@link FetcherError.reason}.
  *
  * @property url - The (redacted) request URL: userinfo, sensitive query values and
  *   sensitive fragment values are replaced with `REDACTED`.
- * @property status - HTTP status code, when one was received.
- *   Absent for timeouts and pre-flight errors; a deadline error carries the
- *   status of the last failed attempt.
+ * @property status - HTTP status code, when one was received: on a `status`
+ *   failure, on a `parse`, `body-read` or `too-large` failure (the `2xx` whose
+ *   body failed), on a `timeout` whose non-2xx response arrived but whose body stalled, and on
+ *   a `rejected` redirect that was not followed (its `3xx`). A deadline error
+ *   carries the status of the last failed attempt. Absent when no response
+ *   arrived: pre-flight rejections, refused hops, transport failures, and
+ *   timeouts before the headers or of a `2xx` body. Absent on an `aborted`
+ *   failure.
  * @property responseData - Best-effort capture of the response body
  *   (parsed when possible, otherwise the raw text). **May contain sensitive
  *   upstream data**: it is not redacted, so do not log or forward it blindly. For
  *   non-2xx responses the `message` also embeds the upstream body text.
- * @property cause - On a deadline error, the last attempt's failure.
- * @property attempt - Retry attempt number (1-indexed) at which the
- *   failure occurred.
+ * @property cause - On a deadline error, the last attempt's failure; on a
+ *   request-body serialisation failure, the serialisation error.
+ * @property attempt - Attempt number (1-indexed) at which the failure
+ *   occurred. Pre-flight and body-encoding failures report `1`.
  * @property traceId - Active trace ID or upstream `traceparent` trace ID when available.
  * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds on `429`/`503` responses.
+ * @property kind - What kind of failure this is (see {@link FetcherErrorKind}).
+ * @property reason - Why a `rejected` or `transport` failure happened (see
+ *   {@link FetcherErrorReason}); absent for the other kinds.
+ * @property timeoutMs - On a `timeout` failure, the `timeout` that elapsed.
+ * @property deadlineMs - On a `deadline` failure, the `deadline` that elapsed.
+ * @property abortReason - On an `aborted` failure, the signal's `reason` (by
+ *   default the runtime's `AbortError`), of any type. It is the caller's own
+ *   value, so it is kept as given.
+ * @property contentType - On a `parse` failure, the response's `Content-Type`
+ *   (cleaned of control characters and capped), when it had one.
+ * @property bodyExcerpt - On a `status` or `parse` failure, the response body as
+ *   text, cleaned of control characters and capped at `maxErrorBodyChars`, for
+ *   JSON and non-JSON bodies alike (a `429` included, whose message leaves the
+ *   body out). A non-2xx body cut at `maxErrorBodyBytes` ends in `...`. Absent
+ *   when the body could not be read and on every other kind, except a deadline
+ *   error, which carries the last failure's. **Upstream content**: it can hold
+ *   personal data or tokens, so log {@link FetcherError.toSafeJSON} instead.
+ * @property limit - On a `too-large` failure, the `maxResponseBytes` the body
+ *   went over.
+ * @property received - On a `too-large` failure, the declared `Content-Length`
+ *   when `source` is `content-length` (no byte was read), or the bytes read when
+ *   reading stopped, `stream` (the limit plus at most the chunk that crossed it).
+ * @property source - On a `too-large` failure, where `received` came from.
  */
 export class FetcherError extends Error {
 	readonly _tag = "FetcherError" as const;
 	readonly [Symbol.toStringTag] = "FetcherError";
+	public readonly kind: FetcherErrorKind;
+	public readonly reason?: FetcherErrorReason;
 	public readonly traceId?: string;
 	public readonly retryAfterMs?: number;
+	public readonly timeoutMs?: number;
+	public readonly deadlineMs?: number;
+	public readonly abortReason?: unknown;
+	public readonly contentType?: string;
+	public readonly bodyExcerpt?: string;
+	public readonly limit?: number;
+	public readonly received?: number;
+	public readonly source?: FetcherErrorSizeSource;
 
 	constructor(
 		message: string,
@@ -146,13 +386,72 @@ export class FetcherError extends Error {
 	) {
 		super(message, metadata?.cause === undefined ? undefined : { cause: metadata.cause });
 		this.name = "FetcherError";
+		this.kind = metadata?.kind ?? (status === undefined ? "transport" : "status");
+		if (metadata?.reason !== undefined) {
+			this.reason = metadata.reason;
+		}
 		if (metadata?.traceId !== undefined) {
 			this.traceId = metadata.traceId;
 		}
 		if (metadata?.retryAfterMs !== undefined) {
 			this.retryAfterMs = metadata.retryAfterMs;
 		}
+		if (metadata?.timeoutMs !== undefined) {
+			this.timeoutMs = metadata.timeoutMs;
+		}
+		if (metadata?.deadlineMs !== undefined) {
+			this.deadlineMs = metadata.deadlineMs;
+		}
+		if (metadata?.abortReason !== undefined) {
+			this.abortReason = metadata.abortReason;
+		}
+		if (metadata?.contentType !== undefined) {
+			this.contentType = metadata.contentType;
+		}
+		if (metadata?.bodyExcerpt !== undefined) {
+			this.bodyExcerpt = metadata.bodyExcerpt;
+		}
+		if (metadata?.limit !== undefined) {
+			this.limit = metadata.limit;
+		}
+		if (metadata?.received !== undefined) {
+			this.received = metadata.received;
+		}
+		if (metadata?.source !== undefined) {
+			this.source = metadata.source;
+		}
 		Object.setPrototypeOf(this, FetcherError.prototype);
+	}
+
+	/**
+	 * The failure as a plain object for logging, without any response body text.
+	 * `responseData`, `bodyExcerpt`, `cause` (which can be another failure with a
+	 * body) and `abortReason` (the caller's own value) are left out, and the
+	 * message of a `status` or `parse` failure, which quotes the body, is rebuilt
+	 * from its status and content type. Every other kind keeps its message: the
+	 * fetcher builds those without body text (a `FetcherError` a custom client
+	 * constructs keeps whatever message it was given).
+	 *
+	 * @returns A new object on each call; fields the error does not have are left out.
+	 */
+	toSafeJSON(): FetcherErrorSafeJSON {
+		return {
+			_tag: this._tag,
+			kind: this.kind,
+			message: safeMessage(this),
+			url: this.url,
+			...(this.status === undefined ? {} : { status: this.status }),
+			...(this.attempt === undefined ? {} : { attempt: this.attempt }),
+			...(this.traceId === undefined ? {} : { traceId: this.traceId }),
+			...(this.retryAfterMs === undefined ? {} : { retryAfterMs: this.retryAfterMs }),
+			...(this.reason === undefined ? {} : { reason: this.reason }),
+			...(this.timeoutMs === undefined ? {} : { timeoutMs: this.timeoutMs }),
+			...(this.deadlineMs === undefined ? {} : { deadlineMs: this.deadlineMs }),
+			...(this.contentType === undefined ? {} : { contentType: this.contentType }),
+			...(this.limit === undefined ? {} : { limit: this.limit }),
+			...(this.received === undefined ? {} : { received: this.received }),
+			...(this.source === undefined ? {} : { source: this.source }),
+		};
 	}
 
 	/**
