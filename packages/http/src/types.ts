@@ -176,6 +176,30 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	maxErrorBodyChars?: number;
 	/**
+	 * Most bytes of a `2xx` body the fetcher reads. Going over it cancels the
+	 * body, which releases the connection, and fails the call with a final
+	 * {@link FetcherError} of kind `too-large` (with `limit`, `received` and
+	 * `source`): it is not retried, and `retryOn` is not asked.
+	 *
+	 * Bytes are counted as they arrive, after any decompression the HttpClient
+	 * does. A `Content-Length` above the limit fails before a byte is read, unless
+	 * the body is compressed (the header then counts encoded bytes). A response
+	 * with no body (`HEAD`, `204`, `205`) reads as empty under any limit. A
+	 * non-negative integer, or `Infinity` (the default) for no limit.
+	 */
+	maxResponseBytes?: number;
+	/**
+	 * Most bytes of a non-2xx body the fetcher reads for the error. The reader
+	 * stops there and cancels the rest; the call still fails as the status
+	 * failure, with its status, `Retry-After` and retry rules unchanged.
+	 * `bodyExcerpt` and the message hold the text read, ending in `...`, and a
+	 * body cut short is not parsed, so `responseData` is absent. Bytes are counted
+	 * as for `maxResponseBytes`. A non-negative integer, or `Infinity` (the
+	 * default) to read the whole body; `maxErrorBodyChars` still caps the text
+	 * kept.
+	 */
+	maxErrorBodyBytes?: number;
+	/**
 	 * Additional query-parameter names or regular expressions whose values should be
 	 * redacted in error messages, {@link FetcherError.url}, and trace span attributes
 	 * (in addition to {@link DEFAULT_REDACTED_QUERY_PARAMS} and the active fiber's

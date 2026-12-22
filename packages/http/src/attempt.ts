@@ -70,6 +70,10 @@ export interface AttemptPlan<T> {
 	readonly maxRedirects: number;
 	readonly timeout: number;
 	readonly maxErrorBodyChars: number;
+	/** Most bytes of a `2xx` body to read; past it the call fails as `too-large`. */
+	readonly maxResponseBytes: number;
+	/** Most bytes of a non-2xx body to read for the error; the rest is cancelled. */
+	readonly maxErrorBodyBytes: number;
 	readonly schema: SyncSchema<T> | undefined;
 	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
@@ -189,13 +193,11 @@ export const runAttempt = <T>(
 						if (response.status < 200 || response.status >= 300) {
 							received = { status: response.status, retryAfterMs };
 						}
-						return yield* parseResponse(
-							response,
-							safeUrl,
-							attempt,
-							retryAfterMs,
-							plan.maxErrorBodyChars,
-						);
+						return yield* parseResponse(response, safeUrl, attempt, retryAfterMs, {
+							maxBodyChars: plan.maxErrorBodyChars,
+							maxResponseBytes: plan.maxResponseBytes,
+							maxErrorBodyBytes: plan.maxErrorBodyBytes,
+						});
 					}),
 				),
 				// When the attempt ends (parsed, failed or timed out), every response it

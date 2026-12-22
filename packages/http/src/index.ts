@@ -47,6 +47,7 @@ export type {
 	FetcherErrorMetadata,
 	FetcherErrorReason,
 	FetcherErrorSafeJSON,
+	FetcherErrorSizeSource,
 	FetcherValidationErrorMetadata,
 	FetcherValidationErrorSafeJSON,
 } from "./errors.js";

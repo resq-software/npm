@@ -45,6 +45,8 @@ const NUMERIC_RULES = {
 	deadline: { integer: false, infinite: true },
 	maxRetryAfter: { integer: false, infinite: true },
 	maxErrorBodyChars: { integer: true, infinite: true },
+	maxResponseBytes: { integer: true, infinite: true },
+	maxErrorBodyBytes: { integer: true, infinite: true },
 	maxRedirects: { integer: true, infinite: false },
 } as const satisfies Record<string, NumericRule>;
 
