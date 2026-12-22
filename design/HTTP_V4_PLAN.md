@@ -21,8 +21,9 @@ Applies to: `@resq-systems/http`
 
 The 3.2.x fixes shipped in 3.2.1 (#425). 3.3 is under way on master and not yet
 released: cancellation (#435), `bodyExcerpt` and `toSafeJSON` (#436), bounded
-body reading (#438), backoff shaping (#440) and the retry hooks (#441). Nothing
-from 3.4 on is implemented yet.
+body reading (#438), backoff shaping (#440), the retry hooks (#441) and
+`idempotencyKey` with `DEFAULT_RETRY_STATUSES` (#442). Nothing from 3.4 on is
+implemented yet.
 The plan covers the road from 3.2 to 4.0: fixes that can ship now, additions for
 3.x minors, and the breaking changes that need a major release. Statements about
 today's behaviour were checked against the code at `5cbd8fb`, most of them with
@@ -612,6 +613,35 @@ The idempotency key works like this:
   pre-flight fails (`invalid-option`).
 - `PUT` and `DELETE` calls may pass a key too; it is sent, and their retry rule is
   unchanged.
+
+**Shipped in 3.3 (#442).** The option and `DEFAULT_RETRY_STATUSES` are on master,
+with these refinements of the rules above:
+
+- "The first origin" is the origin the client actually sends to, after a custom
+  client's rewrite. Effect applies a client's preprocessing once, to the first
+  request, so with a client that rewrites only that request a hop back to the
+  original host goes without the key.
+- Outside browsers and workers a keyed call has the fetcher follow redirects
+  itself, so `maxRedirects` and the `redirect-*` failures apply to it. In a page or
+  worker the browser follows them and the key goes with every hop; a call that
+  also has `originHeaders` still refuses redirects there.
+- A same-origin hop keeps the key whatever its method, a `GET` after a `303`
+  included.
+- With the option set it is the call's only key. A matching key in `headers` is
+  removed from the request and sent scoped like the option's. A key from
+  `FetchHttpClient.RequestInit` or a custom client's preprocessing is removed from
+  every request, or hops built from that request would carry it to any origin.
+  A matching key in `originHeaders` still goes to the origin it names.
+- In 3.x a key set only in `headers`, without the option, is unchanged and reaches
+  every hop. Scoping it is the 4.0 change listed under breaking changes.
+- A string key must be non-empty printable ASCII with no space at either end, so
+  no line break can inject a header. Inner spaces and quotes are allowed for the
+  IETF draft's quoted form, and the key is sent verbatim. `false` and other types
+  fail pre-flight, and so does `true` with a hand-set key.
+- The README's `retryOn` example for `DEFAULT_RETRY_STATUSES` checks
+  `status === undefined || status < 400` first, so failures that are not error
+  statuses (no status, or an unreadable `2xx` body) keep today's verdict, as in
+  4.0.
 
 ### 4. Retry only failures that can recover
 
