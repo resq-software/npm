@@ -33,15 +33,7 @@ import { bool, mkSet, num } from "./value.js";
 //#region Tokens
 
 type TokenType =
-	| "number"
-	| "ident"
-	| "op"
-	| "lparen"
-	| "rparen"
-	| "lbrace"
-	| "rbrace"
-	| "comma"
-	| "eof";
+	"number" | "ident" | "op" | "lparen" | "rparen" | "lbrace" | "rbrace" | "comma" | "eof";
 
 interface Token {
 	readonly type: TokenType;

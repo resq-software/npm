@@ -178,16 +178,11 @@ export function createCsrfToken(secret: string, options: CsrfTokenOptions = {}):
 
 /** Why a CSRF token was rejected. */
 export type CsrfFailureReason =
-	| "malformed"
-	| "expired"
-	| "signature_mismatch"
-	| "missing_token"
-	| "missing_secret";
+	"malformed" | "expired" | "signature_mismatch" | "missing_token" | "missing_secret";
 
 /** Outcome of {@link verifyCsrfToken}. */
 export type CsrfVerification =
-	| { readonly valid: true }
-	| { readonly valid: false; readonly reason: CsrfFailureReason };
+	{ readonly valid: true } | { readonly valid: false; readonly reason: CsrfFailureReason };
 
 /** Options for {@link verifyCsrfToken}. */
 export interface CsrfVerifyOptions {

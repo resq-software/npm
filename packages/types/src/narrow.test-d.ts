@@ -116,8 +116,7 @@ type _parse = [
 // `Equal` — structural drift in either arm then fails to compile.
 
 type _NarrowResultBeforeTheChange<B> =
-	| { readonly ok: true; readonly value: B }
-	| { readonly ok: false; readonly error: NarrowError };
+	{ readonly ok: true; readonly value: B } | { readonly ok: false; readonly error: NarrowError };
 
 // A rejection payload that is not an error at all — the `./filter` shape.
 declare const rejectedInput: NarrowResult<string, number>;

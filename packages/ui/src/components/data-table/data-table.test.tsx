@@ -512,6 +512,37 @@ describe("DataTable accessibility audit", () => {
 
 const PANEL_BOXES = "[role='group'] input[type='checkbox'], [role='dialog'] input[type='checkbox']";
 
+/** A cell whose second button only mounts after the table rendered. */
+function LateControlCell({ id }: Readonly<{ id: string }>) {
+	const [shown, setShown] = React.useState(false);
+	return (
+		<span>
+			<button data-testid={`reveal-${id}`} onClick={() => setShown(true)} type="button">
+				reveal
+			</button>
+			{shown ? (
+				<button data-late="true" type="button">
+					late {id}
+				</button>
+			) : null}
+		</span>
+	);
+}
+
+/** The default table inside an open, controllable dialog. */
+function TableInDialog() {
+	const [open, setOpen] = React.useState(true);
+	return (
+		<Dialog onOpenChange={setOpen} open={open}>
+			<DialogContent>
+				<DialogTitle>Table</DialogTitle>
+				<DialogDescription>Entries</DialogDescription>
+				{table()}
+			</DialogContent>
+		</Dialog>
+	);
+}
+
 describe("DataTable review fixes", () => {
 	const withSlider: readonly DataTableColumn<Entry>[] = [
 		...COLUMNS,
@@ -588,24 +619,9 @@ describe("DataTable review fixes", () => {
 	});
 
 	it("applies roving tabindex to controls a cell mounts after the table rendered", async () => {
-		function Late({ id }: Readonly<{ id: string }>) {
-			const [shown, setShown] = React.useState(false);
-			return (
-				<span>
-					<button data-testid={`reveal-${id}`} onClick={() => setShown(true)} type="button">
-						reveal
-					</button>
-					{shown ? (
-						<button data-late="true" type="button">
-							late {id}
-						</button>
-					) : null}
-				</span>
-			);
-		}
 		const columns: readonly DataTableColumn<Entry>[] = [
 			...COLUMNS,
-			{ cell: ({ row }) => <Late id={row.original.id} />, header: "Late", id: "late" },
+			{ cell: ({ row }) => <LateControlCell id={row.original.id} />, header: "Late", id: "late" },
 		];
 		const host = render(table({ columns }));
 		await React.act(async () => {
@@ -698,19 +714,7 @@ describe("DataTable review fixes", () => {
 	});
 
 	it("closes only Columns on Escape when it is inside a dialog, then the dialog on the next", () => {
-		function Host() {
-			const [open, setOpen] = React.useState(true);
-			return (
-				<Dialog onOpenChange={setOpen} open={open}>
-					<DialogContent>
-						<DialogTitle>Table</DialogTitle>
-						<DialogDescription>Entries</DialogDescription>
-						{table()}
-					</DialogContent>
-				</Dialog>
-			);
-		}
-		render(<Host />);
+		render(<TableInDialog />);
 		const trigger = must(
 			document.querySelector<HTMLButtonElement>("[data-slot='data-table-columns'] button"),
 			"menu",
@@ -727,23 +731,33 @@ describe("DataTable review fixes", () => {
 	});
 });
 
-describe("useControllable", () => {
-	function Probe({
-		controlled,
-		onChange,
-		probe,
-	}: Readonly<{
-		controlled: Record<string, boolean> | undefined;
-		onChange: (next: Record<string, boolean>) => void;
-		probe: React.MutableRefObject<
-			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
-		>;
-	}>) {
-		const [, set] = useControllable<Record<string, boolean>>(controlled, {}, onChange);
-		probe.current = set;
-		return null;
-	}
+/** Exposes `useControllable`'s setter through `probe` so a test can issue updates. */
+function Probe({
+	controlled,
+	onChange,
+	probe,
+}: Readonly<{
+	controlled: Record<string, boolean> | undefined;
+	onChange: (next: Record<string, boolean>) => void;
+	probe: React.MutableRefObject<
+		((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
+	>;
+}>) {
+	const [, set] = useControllable<Record<string, boolean>>(controlled, {}, onChange);
+	probe.current = set;
+	return null;
+}
 
+/** Suspends on `gate` until it settles; renders nothing once it is null. */
+function Suspender({ gate }: Readonly<{ gate: Promise<void> | null }>) {
+	if (gate !== null) throw gate;
+	return null;
+}
+
+// The `App` and `Parent` fixtures below stay inside their tests because they
+// capture that test's spies and recorders. Each is defined once per test run,
+// not once per render, so its identity is stable for the life of the test.
+describe("useControllable", () => {
 	it("does not let a render that never committed change what updates resolve against", () => {
 		const onChange = vi.fn();
 		const probe: React.MutableRefObject<
@@ -751,10 +765,7 @@ describe("useControllable", () => {
 		> = { current: null };
 		const committed = { a: true };
 		const control = { value: committed as Record<string, boolean> | undefined };
-		function Suspender({ gate }: Readonly<{ gate: Promise<void> | null }>) {
-			if (gate !== null) throw gate;
-			return null;
-		}
+		// biome-ignore lint/correctness/noComponentHookFactories: captures this test's onChange spy and probe; defined once per test, not per render
 		function App({
 			gate,
 			value,
@@ -784,6 +795,7 @@ describe("useControllable", () => {
 			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
 		> = { current: null };
 		const seen: Record<string, boolean>[] = [];
+		// biome-ignore lint/correctness/noComponentHookFactories: records into this test's `seen` list; defined once per test, not per render
 		function Parent() {
 			const [value, setValue] = React.useState<Record<string, boolean>>({});
 			seen.push(value);
@@ -802,6 +814,7 @@ describe("useControllable", () => {
 			((u: (p: Record<string, boolean>) => Record<string, boolean>) => void) | null
 		> = { current: null };
 		const requested: Record<string, boolean>[] = [];
+		// biome-ignore lint/correctness/noComponentHookFactories: records into this test's `requested` list; defined once per test, not per render
 		function Parent() {
 			const [value, setValue] = React.useState<Record<string, boolean>>({});
 			return (

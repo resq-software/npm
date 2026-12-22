@@ -29,14 +29,7 @@
  * Closed set of browser names returned by {@link getBrowser}.
  */
 export type BrowserName =
-	| "edge"
-	| "chrome"
-	| "firefox"
-	| "safari"
-	| "opera"
-	| "android"
-	| "iphone"
-	| "unknown";
+	"edge" | "chrome" | "firefox" | "safari" | "opera" | "android" | "iphone" | "unknown";
 
 /**
  * Closed set of platform names returned by {@link getPlatform}.

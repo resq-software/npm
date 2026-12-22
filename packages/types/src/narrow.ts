@@ -393,8 +393,7 @@ export type Assertion<A, B extends A> = (value: A) => asserts value is B;
  * @since 0.2.0
  */
 export type NarrowResult<B, E = NarrowError> =
-	| { readonly ok: true; readonly value: B }
-	| { readonly ok: false; readonly error: E };
+	{ readonly ok: true; readonly value: B } | { readonly ok: false; readonly error: E };
 
 //#endregion
 

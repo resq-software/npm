@@ -1,5 +1,5 @@
 {
-	"$schema": "https://biomejs.dev/schemas/2.5.2/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
 	"assist": {
 		"actions": {
 			"source": {
@@ -41,7 +41,7 @@
 	"linter": {
 		"enabled": true,
 		"rules": {
-			"recommended": true,
+			"preset": "recommended",
 			"a11y": {
 				"noRedundantRoles": "off",
 				"useAriaPropsForRole": "off",
@@ -70,6 +70,11 @@
 			}
 		}
 	},
+	"markdown": {
+		"formatter": {
+			"enabled": false
+		}
+	},
 	"plugins": [
 		"./biome-plugins/no-alias-imports.grit",
 		"./biome-plugins/no-char-splits.grit",
@@ -81,5 +86,10 @@
 		"clientKind": "git",
 		"enabled": true,
 		"useIgnoreFile": true
+	},
+	"yaml": {
+		"formatter": {
+			"enabled": false
+		}
 	}
 }

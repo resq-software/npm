@@ -298,12 +298,7 @@ export type QueryParams = Schema.Schema.Type<typeof QueryParams>;
  * default) accepts and `HttpClientRequest.bodyJson` can encode.
  */
 export type JsonValue =
-	| string
-	| number
-	| boolean
-	| null
-	| { readonly [key: string]: JsonValue }
-	| readonly JsonValue[];
+	string | number | boolean | null | { readonly [key: string]: JsonValue } | readonly JsonValue[];
 
 /**
  * Represents a type-safe request body for HTTP methods that support a body.

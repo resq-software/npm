@@ -70,16 +70,7 @@ export interface LoggerOptions {
  * Available color keys for log formatting.
  */
 export type ColorKey =
-	| "reset"
-	| "red"
-	| "yellow"
-	| "blue"
-	| "green"
-	| "gray"
-	| "bold"
-	| "magenta"
-	| "cyan"
-	| "white";
+	"reset" | "red" | "yellow" | "blue" | "green" | "gray" | "bold" | "magenta" | "cyan" | "white";
 
 /**
  * Log level strings used across the transport and decorator surfaces.
