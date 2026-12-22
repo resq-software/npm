@@ -61,7 +61,7 @@
  * Usage: `bun run quint:verify` (exit code 1 when any check disagrees).
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	createReadStream,
@@ -131,9 +131,14 @@ const CHECKS = [
 	},
 ];
 
-/** Quint's home directory (mirrors Quint's own config). */
+/**
+ * Quint's home directory (mirrors Quint's own config), always absolute. Quint uses
+ * `QUINT_HOME` as given, and it runs from a temporary directory here, so a relative
+ * value would point it somewhere other than where Apalache was installed; the
+ * resolved path is passed to it explicitly (see {@link quint}).
+ */
 function quintHome() {
-	return process.env.QUINT_HOME ?? join(homedir(), ".quint");
+	return resolve(process.env.QUINT_HOME ?? join(homedir(), ".quint"));
 }
 
 /**
@@ -240,22 +245,99 @@ async function ensureApalache() {
 }
 
 /**
+ * The Quint processes currently running. A detached child is outside the terminal's
+ * process group, so Ctrl-C (or CI cancelling the job) would no longer reach it or its
+ * TLC; the handlers below pass the signal on to each running tree before exiting.
+ *
+ * @type {Set<import("node:child_process").ChildProcess>}
+ */
+const running = new Set();
+for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) {
+	process.on(signal, () => {
+		for (const child of running) {
+			if (child.pid !== undefined) killTree(child.pid);
+		}
+		process.exit(signal === "SIGINT" ? 130 : 143);
+	});
+}
+
+/**
+ * Kill a child started with `detached: true` together with everything it started.
+ * `quint verify` runs TLC as a Java child of its own, which killing Quint alone leaves
+ * running. A detached child leads a new process group, so signalling the group's id
+ * reaches the whole tree on POSIX; Windows has no process groups, so `taskkill /T`
+ * walks the tree instead.
+ *
+ * @param {number} pid - The detached child's pid (its process group id on POSIX).
+ * @returns {void}
+ */
+function killTree(pid) {
+	if (process.platform === "win32") {
+		spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+		return;
+	}
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		// ESRCH: the group is already gone.
+	}
+}
+
+/**
  * Run `quint` with the given arguments. It runs from `cwd` (a temporary directory, so
- * Apalache's output stays out of the repo); model paths must be absolute.
+ * Apalache's output stays out of the repo); model paths must be absolute. On timeout
+ * the whole process tree is killed, and the promise settles only once Quint has
+ * exited, so a timed-out TLC never keeps running into the next check.
  *
  * @param {readonly string[]} args
  * @param {{ cwd: string, timeoutMs: number }} options
- * @returns {{ status: number | null, output: string }}
+ * @returns {Promise<{ status: number | null, output: string }>}
  */
 function quint(args, { cwd, timeoutMs }) {
-	const result = spawnSync(QUINT_BIN, [...args], { cwd, encoding: "utf8", timeout: timeoutMs });
-	const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-	if (result.error) {
-		// A timeout surfaces as an error (ETIMEDOUT) with the child killed; report it as a
-		// failed run so the check fails with the output so far, rather than crashing.
-		return { status: null, output: `${output}\nquint ${args[0]} failed: ${result.error.message}` };
-	}
-	return { status: result.status, output };
+	return new Promise((resolveRun) => {
+		const child = spawn(QUINT_BIN, [...args], {
+			cwd,
+			env: { ...process.env, QUINT_HOME: quintHome() },
+			detached: process.platform !== "win32",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		/** @type {string[]} */
+		const chunks = [];
+		child.stdout.setEncoding("utf8").on("data", (chunk) => chunks.push(chunk));
+		child.stderr.setEncoding("utf8").on("data", (chunk) => chunks.push(chunk));
+
+		let failure = "";
+		const timer = setTimeout(() => {
+			failure = `quint ${args[0]} timed out after ${timeoutMs / MINUTE_MS} min`;
+			if (child.pid !== undefined) killTree(child.pid);
+		}, timeoutMs);
+
+		running.add(child);
+		child.on("error", (error) => {
+			failure ||= `quint ${args[0]} failed to start: ${error.message}`;
+			if (child.pid === undefined) {
+				// Never started, so no "close" is guaranteed to follow.
+				clearTimeout(timer);
+				running.delete(child);
+				resolveRun({ status: null, output: failure });
+			}
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			running.delete(child);
+			// After a timeout, signal the group once more now that Quint has exited, in case
+			// a process in it outlived the first signal.
+			if (failure !== "" && child.pid !== undefined) killTree(child.pid);
+			const output = chunks.join("");
+			// A timeout or a failure to start is a failed run (status null), so the check
+			// fails with the output so far instead of crashing the script.
+			resolveRun(
+				failure === ""
+					? { status: code, output }
+					: { status: null, output: `${output}\n${failure}` },
+			);
+		});
+	});
 }
 
 /**
@@ -286,7 +368,7 @@ async function main() {
 	let failures = 0;
 	try {
 		for (const model of new Set(CHECKS.map((check) => check.model))) {
-			const run = quint(["typecheck", join(REPO_ROOT, model)], {
+			const run = await quint(["typecheck", join(REPO_ROOT, model)], {
 				cwd: workDir,
 				timeoutMs: TYPECHECK_TIMEOUT_MS,
 			});
@@ -298,7 +380,7 @@ async function main() {
 
 		for (const check of CHECKS) {
 			const label = `${check.model} --main ${check.main} --invariant ${check.invariant}`;
-			const run = quint(
+			const run = await quint(
 				[
 					"verify",
 					join(REPO_ROOT, check.model),

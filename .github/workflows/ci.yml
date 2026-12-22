@@ -159,10 +159,11 @@ jobs:
             echo "release_scripts=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # Every package's quint/ folder, the checker, Quint's own version (root
+          # Every package's quint/ folder (explicit glob magic: a plain 'packages/*/quint/'
+          # pathspec matches nothing), the checker, Quint's own version (root
           # package.json, bun.lock) and the code the models describe. A new model
           # under another package is picked up by the glob; add its source path here.
-          MODEL_CHANGES=$(git diff --name-only "$BASE" HEAD -- 'packages/*/quint/' 'scripts/quint-verify.mjs' 'package.json' 'bun.lock' '.github/workflows/ci.yml' 'packages/decorators/src/memoize-async/' 'packages/decorators/src/_utils.ts')
+          MODEL_CHANGES=$(git diff --name-only "$BASE" HEAD -- ':(glob)packages/*/quint/**' 'scripts/quint-verify.mjs' 'package.json' 'bun.lock' '.github/workflows/ci.yml' 'packages/decorators/src/memoize-async/' 'packages/decorators/src/_utils.ts')
           if [ "$MODEL_CHANGES" != "" ]; then
             echo "model_check=true" >> "$GITHUB_OUTPUT"
           else
