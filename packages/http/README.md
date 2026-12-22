@@ -85,6 +85,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
+| `idempotencyKey` | `string \| true` | -- | Sends an `Idempotency-Key` header, the same on every retry and kept to the first request's origin; `true` makes a v4 UUID (see [Idempotency keys](#idempotency-keys)) |
 | `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
 | `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
@@ -96,7 +97,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
-Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`, or an `onAttemptError` or `onRetry` that is not a function.
+Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`, or an `onAttemptError` or `onRetry` that is not a function. So does an `idempotencyKey` that is neither `true` nor a usable string, or that differs from an `Idempotency-Key` set by hand (see [Idempotency keys](#idempotency-keys)).
 
 The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply to absolute URLs and to relative paths that resolve to another origin than the base (in a browser, `//evil.com/x`, `/\evil.com/x` or `" https://evil.com"` all do). A plain relative path on the base origin is not checked, so `fetcher("/api/...")` is never blocked. The check is repeated on the URL the client actually sends, so a custom client that rewrites requests (`prependUrl`, a gateway) cannot move one past the lists. Outside browsers, every redirect hop is checked too (see [Redirects](#redirects)).
 
@@ -114,6 +115,19 @@ get("/api/data", {
 
 Keys are bare origins compared as WHATWG origins. Scheme and host case, IDN spelling and default ports are normalised, so `"HTTPS://Preview.Example.com:443/"` is the same key. A different scheme, port or subdomain, or a trailing-dot host, never matches. A key with a path, query, fragment or credentials fails the call before anything is sent; the key is checked as written, so a path that the URL parser would collapse (`/admin/..`, `/%2e/`, a backslash) is rejected too. Origin headers are applied after `headers` and win on a clash, and their values never appear in error messages.
 
+### Idempotency keys
+
+`idempotencyKey` sends an `Idempotency-Key` header, so a server that supports it can tell a retried request from a new one and apply it once:
+
+```ts
+post("https://api.example.com/payments", payment, { retries: 3, idempotencyKey: true });
+```
+
+- **One key per call.** A string is sent as given; `true` makes a new v4 UUID (from `crypto.randomUUID`, or `crypto.getRandomValues` where that is missing, as on a page served over plain HTTP). The key is made when the effect runs, and every retry sends the same one. Running the same effect again makes a new key for `true`, and sends the same string again for a string.
+- **Kept to one origin.** The key goes on the first request and on redirect hops to that request's origin (the one the client actually sends to, after any rewrite), never on a hop to another origin. A same-origin hop keeps it whatever its method, a `GET` after a `303` included. Outside browsers the fetcher follows redirects itself to do this, so a keyed call gets `maxRedirects` and the `redirect-*` failures described in [Redirects](#redirects). In a browser page the browser follows them, and the key, which is not a credential, goes with every hop rather than make redirects fail (a call that also has `originHeaders` still refuses redirects there, as without a key).
+- **Checked before sending.** A value other than `true` or a non-empty string of printable ASCII with no space at either end fails the call with `invalid-option`, as does `true` with no source of randomness. So does a key that differs from an `Idempotency-Key` set by hand in `headers` or `originHeaders` (`true` always would): a call has one key. A matching key in `headers` is sent once, scoped like the option's; a matching one in `originHeaders` still goes to the origin it names, as `originHeaders` always do. A key set only in `headers`, without the option, is sent as before, to every hop. Messages never quote the key.
+- **It does not change which requests retry.** In 3.x a `POST` is retried like any method once `retries` is set, key or not; the key is what makes that safe on a server that supports it. Servers that follow the IETF draft (`draft-ietf-httpapi-idempotency-key-header`) expect the value as a structured-field string: in double quotes, with any `\` or `"` inside escaped by a backslash, e.g. `` idempotencyKey: `"${orderId}"` `` for an id of letters, digits and dashes. A string key is sent exactly as given, so it can carry that form; the UUID made for `true` is sent unquoted.
+
 ### Request bodies
 
 A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both mean no body.
@@ -125,7 +139,7 @@ A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both m
 
 ### Redirects
 
-`fetch` follows redirects on its own and forwards custom headers to wherever they lead (the fetch standard drops only `Authorization` across origins; Node's `fetch` also drops `Proxy-Authorization` and `Cookie`). So when a request carries `originHeaders`, `allowedHosts` or `blockedHosts`, the fetcher takes redirects over, outside browsers:
+`fetch` follows redirects on its own and forwards custom headers to wherever they lead (the fetch standard drops only `Authorization` across origins; Node's `fetch` also drops `Proxy-Authorization` and `Cookie`). So when a request carries `originHeaders`, `allowedHosts`, `blockedHosts` or an `idempotencyKey`, the fetcher takes redirects over, outside browsers:
 
 - The transport is told not to follow (`redirect: "manual"`), and the fetcher follows each hop itself, up to `maxRedirects` (default `20`, as in `fetch`). Only `301`, `302`, `303`, `307` and `308` are followed, as in `fetch`; another `3xx` (`300`, `304`, ...) is an ordinary response even with a `Location`.
 - Every hop is checked against the host lists before it is requested. A hop to the trusted origin (the base URL's, or the page's) of an unchecked relative request remains exempt, as that request was. With `baseUrl: ""` on a server there is no trusted origin, so every request is checked, the first one included.
@@ -133,7 +147,7 @@ A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both m
 - A hop to a scheme other than `http`/`https` is refused, as `fetch` refuses it.
 - A refused hop, or one past `maxRedirects`, fails the call with a `rejected` `FetcherError` that is never retried; its `reason` says why (`redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location` or `redirect-limit`). The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
 
-Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists leaves redirects to the browser. Requests without these options are unchanged everywhere.
+Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists or an `idempotencyKey` leaves redirects to the browser. Requests without these options are unchanged everywhere.
 
 Each retry starts the redirect chain again from the original URL. The hop limit (`maxRedirects`, or the transport's own when it follows) applies per attempt, so a call can send up to `(retries + 1) × (hops + 1)` requests.
 
@@ -146,6 +160,7 @@ Each retry starts the redirect chain again from the original URL. The hop limit 
 - **Retries by default**: 429 (rate limit), 5xx, network errors, timeouts, unparseable 2xx bodies.
 - **Never retries by default**: validation errors, 3xx, 4xx (except 429). A `3xx` reaches the error path only when it was not followed (a `304` or another `3xx` that is not a redirect, a redirect with no `Location`, or any `3xx` from a client that does not follow), and asking again returns the same answer. A redirect the fetcher refuses or cannot follow (past `maxRedirects`, an invalid `Location`, a refused host) is final and never reaches `retryOn`.
 - **`retryOn` replaces that rule.** It receives `{ error, status, method, attempt, retryableByDefault, isBrowser }` and returns whether to retry, so it can narrow the default (`(c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)` stops retrying `429` in the browser) or widen it. It runs only while retries remain and cannot override `deadline`, `maxRetryAfter` or failures that are final by nature (a refused redirect).
+- **`DEFAULT_RETRY_STATUSES`** lists the statuses 4.0's built-in rule will retry: `408`, `429`, `500`, `502`, `503` and `504` (it is frozen). Today's rule is wider (every `5xx`, for one), so use it in `retryOn` to adopt the 4.0 statuses now, or to extend them without copying, as for a CDN that answers `521`: `const statuses = [...DEFAULT_RETRY_STATUSES, 521];` then `retryOn: ({ status, retryableByDefault }) => status === undefined || status < 400 ? retryableByDefault : statuses.includes(status)`. Checking `status < 400` keeps today's verdict for failures that are not error statuses: a network error or timeout with no status, and a `2xx` body that could not be read (status `200`), which 4.0 also retries.
 - A timeout that fires while a `429`/`503` body is still arriving keeps the response's `status` and `Retry-After`, so the next wait still honours it.
 - An aborted call (`signal`) is final: it is never retried and never reaches `retryOn`.
 - A `2xx` body over `maxResponseBytes` (`too-large`) is final too. A non-2xx body cut at `maxErrorBodyBytes` is still the status failure, retried by the rules above.

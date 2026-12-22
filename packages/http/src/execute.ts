@@ -29,6 +29,7 @@ import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/ht
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
 import { FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { IDEMPOTENCY_KEY_HEADER } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
@@ -98,11 +99,15 @@ export const executeFetch = <T>(
 		bodyType = "json",
 		signal,
 	} = options;
-	const { target, originEntries } = preflight;
+	const { target, originEntries, idempotencyKey } = preflight;
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
 	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;
-	const redirectMode = redirectModeFor(originEntries, hasHostLists(options));
+	const redirectMode = redirectModeFor(
+		originEntries,
+		hasHostLists(options),
+		idempotencyKey !== undefined,
+	);
 
 	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
 	// relative URL is resolved by the transport, not here.
@@ -169,9 +174,21 @@ export const executeFetch = <T>(
 				// The caller's headers are set after the body, so for FormData any
 				// `Content-Type` they set must be dropped again: only the runtime knows the
 				// multipart boundary, and it adds it only when no content type is set.
-				request: withMultipartBoundary(HttpClientRequest.setHeaders(headers)(encoded.request)),
+				// With `idempotencyKey` set, a matching key in `headers` (pre-flight refused a
+				// different one) is removed here and sent by the per-request hook instead, scoped
+				// to the first request's origin: a header kept on the request would follow every
+				// redirect hop, cross-origin ones included.
+				request: withMultipartBoundary(
+					idempotencyKey === undefined
+						? HttpClientRequest.setHeaders(headers)(encoded.request)
+						: HttpClientRequest.removeHeader(
+								HttpClientRequest.setHeaders(headers)(encoded.request),
+								IDEMPOTENCY_KEY_HEADER,
+							),
+				),
 				target,
 				originEntries,
+				idempotencyKey,
 				options,
 				redirectMode,
 				maxRedirects,
