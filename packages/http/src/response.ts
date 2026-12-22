@@ -27,7 +27,7 @@
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 import { Headers as HttpHeaders, type HttpClientError, type HttpClientResponse } from "effect/http";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
-import { FetcherError, FetcherValidationError } from "./errors.js";
+import { FetcherError, FetcherValidationError, VALIDATION_FAILED_MESSAGE } from "./errors.js";
 import { resolveTraceId } from "./tracing.js";
 import type { SyncSchema } from "./types.js";
 
@@ -55,7 +55,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 		const problems = schemaError instanceof Error ? schemaError.message : String(schemaError);
 		yield* Effect.annotateCurrentSpan({ "resq.http.validation_failed": true });
 		const validationError = new FetcherValidationError(
-			"Response validation failed",
+			VALIDATION_FAILED_MESSAGE,
 			url,
 			problems,
 			data,
@@ -96,18 +96,21 @@ export const parseResponse = Effect.fnUntraced(function* (
 		const errorData = yield* response.json.pipe(
 			Effect.catch(() => Effect.succeed(undefined as unknown)),
 		);
-		const errorText = yield* response.text.pipe(
-			Effect.catch(() => Effect.succeed("Request failed")),
+		// Absent when the body could not be read: there is no text to keep.
+		const bodyExcerpt = yield* response.text.pipe(
+			Effect.map((text) => messageExcerpt(text, maxBodyChars)),
+			Effect.catch(() => Effect.succeed(undefined)),
 		);
 		const errorMessage =
 			response.status === 429
 				? `Rate limit exceeded (429). Please slow down requests to ${url}`
-				: `HTTP ${response.status}: ${messageExcerpt(errorText, maxBodyChars)}`;
+				: `HTTP ${response.status}: ${bodyExcerpt ?? messageExcerpt("Request failed", maxBodyChars)}`;
 		return yield* Effect.fail(
 			new FetcherError(errorMessage, url, response.status, errorData, attempt, {
 				traceId,
 				retryAfterMs,
 				kind: "status",
+				bodyExcerpt,
 			}),
 		);
 	}
@@ -151,6 +154,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 								traceId,
 								kind: "parse",
 								contentType: contentTypeField,
+								bodyExcerpt: messageExcerpt(text, maxBodyChars),
 							},
 						),
 					);
