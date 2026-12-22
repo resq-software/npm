@@ -31,6 +31,9 @@ jobs:
       # or their self-test changes no package, yet it changes how every file lints.
       lint_rules: ${{ steps.detect.outputs.lint_rules }}
       release_scripts: ${{ steps.detect.outputs.release_scripts }}
+      # The Quint models and their checker. A model can change without any package
+      # source changing, and a Quint or lockfile bump can break the checker itself.
+      model_check: ${{ steps.detect.outputs.model_check }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -154,6 +157,17 @@ jobs:
             echo "release_scripts=true" >> "$GITHUB_OUTPUT"
           else
             echo "release_scripts=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Every package's quint/ folder (explicit glob magic: a plain 'packages/*/quint/'
+          # pathspec matches nothing), the checker, Quint's own version (root
+          # package.json, bun.lock) and the code the models describe. A new model
+          # under another package is picked up by the glob; add its source path here.
+          MODEL_CHANGES=$(git diff --name-only "$BASE" HEAD -- ':(glob)packages/*/quint/**' 'scripts/quint-verify.mjs' 'package.json' 'bun.lock' '.github/workflows/ci.yml' 'packages/decorators/src/memoize-async/' 'packages/decorators/src/_utils.ts')
+          if [ "$MODEL_CHANGES" != "" ]; then
+            echo "model_check=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "model_check=false" >> "$GITHUB_OUTPUT"
           fi
 
           if echo "$PACKAGES" | node -e "process.exit(JSON.parse(require('fs').readFileSync(0,'utf8')).includes('ui') ? 0 : 1)"; then
@@ -346,6 +360,46 @@ jobs:
       - name: Type check
         run: bunx tsc --noEmit
         working-directory: packages/${{ matrix.package }}
+
+  # ── Model check ───────────────────────────────────────────────────────
+  # Exhaustive model checking of the Quint models in packages/*/quint (TLC, through
+  # Quint). The replay tests that tie each model to the code run in the package's
+  # own Test job and need no Java; this is the part that proves a rule holds in
+  # every reachable state, and that the pre-fix variant of each model still breaks
+  # it (so the check cannot pass vacuously). See scripts/quint-verify.mjs.
+  model-check:
+    name: Model check
+    needs: detect
+    if: needs.detect.outputs.model_check == 'true'
+    runs-on: ubuntu-latest
+    # The checks take well under a minute; the script has its own per-step timeouts.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      # Only the release archive is cached, not the unpacked install. The script
+      # checks the archive's SHA-256 against its pinned digest on every run, so a
+      # restored file is trusted no more than a downloaded one, and unpacks it fresh.
+      - name: Cache the Apalache release archive
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.quint/apalache-*.tgz
+          key: apalache-archive-${{ hashFiles('scripts/quint-verify.mjs') }}
+      # The runner image ships several JDKs; TLC needs 17 or newer. Fail loudly
+      # if the image stops providing 21 instead of silently using an older one.
+      - name: Model check
+        run: |
+          set -eu
+          if [ -z "${JAVA_HOME_21_X64:-}" ]; then
+            echo "::error::JAVA_HOME_21_X64 is not set on this runner image"
+            exit 1
+          fi
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          bun run quint:verify
 
   # ── Examples ──────────────────────────────────────────────────────────
   # The examples are workspace members but declared no build or test script, so
@@ -595,6 +649,7 @@ jobs:
       - build
       - test
       - typecheck
+      - model-check
       - examples
       - changeset
       - storybook

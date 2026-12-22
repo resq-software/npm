@@ -51,9 +51,17 @@ import type { AsyncMemoizeConfig } from "./memoize-async.types.js";
  *   (the cache lookup gates on `!= null`), so such results are recomputed rather
  *   than served from cache.
  * - `TaskExec` schedules a timer to evict each entry after `expirationTimeMs`
- *   (a clock/timer effect); the TTL runs from insertion. A write supersedes any
- *   earlier pending eviction for the same key, so a stale timer never removes a
- *   newer entry early.
+ *   (a clock/timer effect); the TTL runs from the moment the cache write settles.
+ *   A write supersedes any earlier pending eviction for the same key — it claims
+ *   the key before the cache is written, so an eviction that falls due while an
+ *   async `set` is still in flight is already stale — and a stale timer never
+ *   removes a newer entry early. The eviction is scheduled even when the `set`
+ *   rejects, since a store can apply a write and still report failure; otherwise
+ *   that entry would never expire. Both properties are model-checked for a cache
+ *   that keeps the `AsyncCache` contract: see `quint/memoize-async.md` in this
+ *   package, which also lists the store failures they do not cover (a `delete`
+ *   that fails, a rejected write that lands later, a slow `delete` overtaken by a
+ *   newer write).
  * - Cancellation is not supported (no `AbortSignal`); failure is always a
  *   rejected promise, never a resolved error-shaped value.
  *
@@ -172,19 +180,33 @@ export function memoizeAsyncFn<T = unknown, D = unknown, A extends unknown[] = u
 			}
 
 			const data = await originalMethod.apply(this, args);
-			await resolvedConfig.cache?.set(key, data);
 
-			if (resolvedConfig.expirationTimeMs !== undefined) {
-				const token = Symbol(key);
-				writeTokens.set(key, token);
-				runner.exec(() => {
-					if (writeTokens.get(key) !== token) return;
-					writeTokens.delete(key);
-					// An async cache's `delete` may reject; nothing awaits the eviction, so
-					// report the failure instead of leaving an unhandled rejection. A
-					// synchronous throw still propagates to the scheduler's drain.
-					containRejection(resolvedConfig.cache?.delete(key));
-				}, resolvedConfig.expirationTimeMs);
+			// Claim the key *before* writing it. With an async cache the set below can
+			// still be in flight when the eviction scheduled for an earlier write falls
+			// due (after a `null` result, or after the store dropped the entry on its
+			// own); that eviction must already see it is stale, or it deletes the value
+			// this call is writing. Taking the token only once the set settled left
+			// exactly that window open.
+			const ttl = resolvedConfig.expirationTimeMs;
+			const token = ttl === undefined ? undefined : Symbol(key);
+			if (token !== undefined) writeTokens.set(key, token);
+
+			try {
+				await resolvedConfig.cache?.set(key, data);
+			} finally {
+				// Scheduled whether or not the set settled cleanly: a store can apply a
+				// write and still reject (a timeout after the command ran), and without
+				// an eviction that entry would never expire.
+				if (token !== undefined && ttl !== undefined) {
+					runner.exec(() => {
+						if (writeTokens.get(key) !== token) return;
+						writeTokens.delete(key);
+						// An async cache's `delete` may reject; nothing awaits the eviction,
+						// so report the failure instead of leaving an unhandled rejection. A
+						// synchronous throw still propagates to the scheduler's drain.
+						containRejection(resolvedConfig.cache?.delete(key));
+					}, ttl);
+				}
 			}
 
 			return data;

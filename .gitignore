@@ -66,3 +66,6 @@ a11y-report.json
 # Local reproduction scratch. A gitlink committed here once broke checkout
 # on every job — a submodule path with no .gitmodules entry.
 .repro/
+
+# Apalache output (quint verify run outside scripts/quint-verify.mjs)
+_apalache-out/
