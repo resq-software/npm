@@ -1,5 +1,5 @@
 <!--
-  Copyright 2026 ResQ
+  Copyright 2026 ResQ Systems, Inc.
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -229,8 +229,12 @@ option or a `future` flag.
   with no jitter and no cap; at large `n` it overflows to `Infinity`. New options:
   `retryJitter` (`"none"` by default, or `"full"`) and `maxRetryDelay` (default
   `Infinity`). The randomness comes from Effect's `Random`, so tests can seed it.
-  The wait becomes `max(retryAfter, min(maxRetryDelay, jitter(retryDelay × 2ⁿ)))`:
-  the cap and the jitter apply to the computed backoff only, never to a server's
+  The wait becomes `max(retryAfter, jitter(min(maxRetryDelay, retryDelay × 2ⁿ)))`,
+  where full jitter takes a random share in `[0, 1)` of its argument. The cap comes
+  first: jittering first would put almost every late wait exactly on the cap, so
+  clients that failed together would retry together again. Overflow stays bounded
+  by the cap, and a `retryDelay` of `0` stays `0` instead of `0 × ∞ = NaN`. The cap
+  and the jitter apply to the computed backoff only, never to a server's
   `Retry-After`, and `maxRetryAfter` keeps its meaning (a longer `Retry-After`
   ends the retries).
 - **Callbacks.** `onAttemptError(error, { attempt, retriesLeft, willRetry })` fires
