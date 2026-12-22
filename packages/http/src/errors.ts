@@ -36,13 +36,20 @@
  * - `rejected`: refused before anything was sent, or at a redirect hop; never
  *   retried. See `reason`.
  * - `aborted`: the caller's `signal` fired; never retried. See `abortReason`.
- * - `too-large`: reserved for the response-size limits of an upcoming release;
- *   nothing reports it yet.
+ * - `too-large`: a `2xx` body went over `maxResponseBytes`; never retried. See
+ *   `limit`, `received` and `source`.
  *
  * {@link FetcherValidationError} reports `validation`.
  */
 export type FetcherErrorKind =
 	"status" | "timeout" | "deadline" | "transport" | "parse" | "too-large" | "aborted" | "rejected";
+
+/**
+ * Where a `too-large` failure learned the body's size: its declared
+ * `Content-Length` (the body was not read), or the bytes read when reading
+ * stopped.
+ */
+export type FetcherErrorSizeSource = "content-length" | "stream";
 
 /**
  * Why a `rejected` or `transport` failure happened. More reasons may be added in
@@ -114,11 +121,21 @@ export interface FetcherErrorMetadata {
 	readonly abortReason?: unknown;
 	/**
 	 * On a `status` or `parse` failure, the body text as read, cleaned of control
-	 * characters and capped at `maxErrorBodyChars`.
+	 * characters and capped at `maxErrorBodyChars`. A body cut at
+	 * `maxErrorBodyBytes` ends in `...`.
 	 */
 	readonly bodyExcerpt?: string | undefined;
 	/** On a `parse` failure, the response's `Content-Type`, cleaned and capped. */
 	readonly contentType?: string | undefined;
+	/** On a `too-large` failure, the `maxResponseBytes` the body went over. */
+	readonly limit?: number | undefined;
+	/**
+	 * On a `too-large` failure, the declared `Content-Length` (when `source` is
+	 * `content-length`) or the bytes read when reading stopped (`stream`).
+	 */
+	readonly received?: number | undefined;
+	/** On a `too-large` failure, where `received` came from. */
+	readonly source?: FetcherErrorSizeSource | undefined;
 }
 
 /**
@@ -153,6 +170,9 @@ export interface FetcherErrorSafeJSON {
 	readonly timeoutMs?: number;
 	readonly deadlineMs?: number;
 	readonly contentType?: string;
+	readonly limit?: number;
+	readonly received?: number;
+	readonly source?: FetcherErrorSizeSource;
 }
 
 /**
@@ -299,8 +319,8 @@ export class FetcherValidationError extends Error {
  * @property url - The (redacted) request URL: userinfo, sensitive query values and
  *   sensitive fragment values are replaced with `REDACTED`.
  * @property status - HTTP status code, when one was received: on a `status`
- *   failure, on a `parse` or `body-read` failure (the `2xx` whose body failed),
- *   on a `timeout` whose non-2xx response arrived but whose body stalled, and on
+ *   failure, on a `parse`, `body-read` or `too-large` failure (the `2xx` whose
+ *   body failed), on a `timeout` whose non-2xx response arrived but whose body stalled, and on
  *   a `rejected` redirect that was not followed (its `3xx`). A deadline error
  *   carries the status of the last failed attempt. Absent when no response
  *   arrived: pre-flight rejections, refused hops, transport failures, and
@@ -329,10 +349,16 @@ export class FetcherValidationError extends Error {
  * @property bodyExcerpt - On a `status` or `parse` failure, the response body as
  *   text, cleaned of control characters and capped at `maxErrorBodyChars`, for
  *   JSON and non-JSON bodies alike (a `429` included, whose message leaves the
- *   body out). Absent when the body could not be read and on every other kind,
- *   except a deadline error, which carries the last failure's. **Upstream
- *   content**: it can hold personal data or tokens, so log
- *   {@link FetcherError.toSafeJSON} instead.
+ *   body out). A non-2xx body cut at `maxErrorBodyBytes` ends in `...`. Absent
+ *   when the body could not be read and on every other kind, except a deadline
+ *   error, which carries the last failure's. **Upstream content**: it can hold
+ *   personal data or tokens, so log {@link FetcherError.toSafeJSON} instead.
+ * @property limit - On a `too-large` failure, the `maxResponseBytes` the body
+ *   went over.
+ * @property received - On a `too-large` failure, the declared `Content-Length`
+ *   when `source` is `content-length` (no byte was read), or the bytes read when
+ *   reading stopped, `stream` (the limit plus at most the chunk that crossed it).
+ * @property source - On a `too-large` failure, where `received` came from.
  */
 export class FetcherError extends Error {
 	readonly _tag = "FetcherError" as const;
@@ -346,6 +372,9 @@ export class FetcherError extends Error {
 	public readonly abortReason?: unknown;
 	public readonly contentType?: string;
 	public readonly bodyExcerpt?: string;
+	public readonly limit?: number;
+	public readonly received?: number;
+	public readonly source?: FetcherErrorSizeSource;
 
 	constructor(
 		message: string,
@@ -382,6 +411,15 @@ export class FetcherError extends Error {
 		if (metadata?.bodyExcerpt !== undefined) {
 			this.bodyExcerpt = metadata.bodyExcerpt;
 		}
+		if (metadata?.limit !== undefined) {
+			this.limit = metadata.limit;
+		}
+		if (metadata?.received !== undefined) {
+			this.received = metadata.received;
+		}
+		if (metadata?.source !== undefined) {
+			this.source = metadata.source;
+		}
 		Object.setPrototypeOf(this, FetcherError.prototype);
 	}
 
@@ -410,6 +448,9 @@ export class FetcherError extends Error {
 			...(this.timeoutMs === undefined ? {} : { timeoutMs: this.timeoutMs }),
 			...(this.deadlineMs === undefined ? {} : { deadlineMs: this.deadlineMs }),
 			...(this.contentType === undefined ? {} : { contentType: this.contentType }),
+			...(this.limit === undefined ? {} : { limit: this.limit }),
+			...(this.received === undefined ? {} : { received: this.received }),
+			...(this.source === undefined ? {} : { source: this.source }),
 		};
 	}
 

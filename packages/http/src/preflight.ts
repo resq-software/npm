@@ -58,6 +58,8 @@ export type PreflightOptions = Pick<
 	| "deadline"
 	| "maxRetryAfter"
 	| "maxErrorBodyChars"
+	| "maxResponseBytes"
+	| "maxErrorBodyBytes"
 	| "maxRedirects"
 	| "redactedQueryParams"
 	| "baseUrl"
