@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 0.5.1
+
+### Patch Changes
+
+- [#428](https://github.com/resq-software/npm/pull/428) [`eeb6038`](https://github.com/resq-software/npm/commit/eeb60384970fa28c6d2ef66050e863c12bbc0e41) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix `memoizeAsync` with an async cache deleting a freshly written value when an earlier entry's eviction fell due while the `set` was still in flight, and never expiring a value whose `set` applied the write but then rejected
+
 ## 0.5.0
 
 ### Minor Changes
