@@ -355,9 +355,12 @@ export interface FetcherOptions<T = unknown> {
 	 * The call has one key, made when the effect runs: it is the same on every
 	 * retry and on redirect hops to the first request's origin, and running the
 	 * same effect again makes a new one (for `true`). A hop to another origin goes
-	 * without it. Outside browsers the fetcher follows redirects itself to do so;
-	 * in a browser page the browser follows them and the key goes with every hop,
-	 * as the page's own headers do.
+	 * without it. Outside browsers and workers the fetcher follows redirects
+	 * itself to do so; in a browser page or worker the browser follows them and
+	 * the key goes with every hop, as the page's own headers do. With the option
+	 * set it is the call's only key: an `Idempotency-Key` from
+	 * `FetchHttpClient.RequestInit` or added by a custom client is replaced on the
+	 * first origin and removed from hops to any other.
 	 *
 	 * Before anything is sent, a call fails with `invalid-option` for a value
 	 * other than `true` or a non-empty string of printable ASCII with no space at

@@ -80,7 +80,11 @@ export const redirectModeFor = (
  * An idempotency key goes on the first request and on every hop to that
  * request's origin: the origin the client actually sends to, after any rewrite.
  * Each hop is built from the request as it was before this hook ran, so a key
- * set here never carries over to a hop by itself.
+ * set here never carries over to a hop by itself. A key the request already
+ * carries does: one from `FetchHttpClient.RequestInit` (merged onto the request
+ * before it is sent) or from a custom client's preprocessing. With the option
+ * set it is the call's only key, so such a key is removed from every request
+ * before the option's key and the hop's origin headers are applied.
  *
  * @internal
  */
@@ -104,15 +108,21 @@ export const makePrepare = (
 		idempotencyKey === undefined
 			? request
 			: HttpClientRequest.setHeader(request, IDEMPOTENCY_KEY_HEADER, idempotencyKey);
+	// Calls without the option keep whatever key the request carries, as before.
+	const withoutInheritedKey = (request: HttpClientRequest.HttpClientRequest) =>
+		idempotencyKey === undefined
+			? request
+			: HttpClientRequest.removeHeader(request, IDEMPOTENCY_KEY_HEADER);
 	return (request) => {
 		sent++;
 		const url = resolveLikeTransport(request.url);
 		// A first request the transport cannot resolve still goes to the one origin
-		// the key is for; an unresolvable later hop gets nothing.
+		// the key is for; an unresolvable later hop gets no key at all.
 		if (url === undefined) {
-			return sent === 1 && idempotencyKey !== undefined
+			if (idempotencyKey === undefined) return request;
+			return sent === 1
 				? withMultipartBoundary(withKey(request))
-				: request;
+				: withMultipartBoundary(withoutInheritedKey(request));
 		}
 		if (url.origin !== exemptOrigin) {
 			const refusal = refuseTarget(url, sent > 1, options);
@@ -120,10 +130,10 @@ export const makePrepare = (
 		}
 		if (sent === 1) keyOrigin = url.origin;
 		const scoped = headersForOrigin(originEntries, url.origin);
+		if (scoped === undefined && idempotencyKey === undefined) return request;
+		const base = withoutInheritedKey(request);
+		const withScoped = scoped === undefined ? base : HttpClientRequest.setHeaders(base, scoped);
 		const keyed = idempotencyKey !== undefined && url.origin === keyOrigin;
-		if (scoped === undefined && !keyed) return request;
-		const withScoped =
-			scoped === undefined ? request : HttpClientRequest.setHeaders(request, scoped);
 		return withMultipartBoundary(keyed ? withKey(withScoped) : withScoped);
 	};
 };

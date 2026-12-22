@@ -27,9 +27,10 @@
 
 import { Effect, Exit, Layer } from "effect";
 import {
+	FetchHttpClient,
 	type HttpClientError,
 	HttpClient,
-	type HttpClientRequest,
+	HttpClientRequest,
 	HttpClientResponse,
 } from "effect/http";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -68,6 +69,12 @@ const respond = (
 ) => Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status, headers })));
 
 const created: Handler = (request) => respond(request, 201);
+
+/** Redirects the first request to another origin, then answers `201`. */
+const crossOriginOnce: Handler = (request) =>
+	request.url === TARGET
+		? respond(request, 307, { location: "https://other.test/orders" })
+		: respond(request, 201);
 
 /** Answers `503` until the `succeedOn`-th request, then `201`. */
 const flaky = (succeedOn: number): Handler => {
@@ -321,6 +328,38 @@ describe("idempotencyKey: redirect hops", () => {
 		await runExit(post({ idempotencyKey: KEY }), layer);
 
 		expect(keysOf(requests)).toEqual([KEY, undefined, KEY]);
+	});
+
+	it("drops an Idempotency-Key from FetchHttpClient.RequestInit on a hop to another origin", async () => {
+		const { requests, layer } = recordingClient(crossOriginOnce);
+
+		await runExit(
+			Effect.provideService(post({ idempotencyKey: KEY }), FetchHttpClient.RequestInit, {
+				headers: { "Idempotency-Key": "inherited" },
+			}),
+			layer,
+		);
+
+		// The option is the call's only key: the inherited one is replaced on the
+		// first request and never reaches the other origin.
+		expect(keysOf(requests)).toEqual([KEY, undefined]);
+	});
+
+	it("drops an Idempotency-Key a custom client adds on a hop to another origin", async () => {
+		const requests: HttpClientRequest.HttpClientRequest[] = [];
+		const base = HttpClient.make((request) => {
+			requests.push(request);
+			return crossOriginOnce(request);
+		});
+		const client = HttpClient.mapRequest(
+			base,
+			HttpClientRequest.setHeader("Idempotency-Key", "from-client"),
+		);
+		const layer = Layer.succeed(HttpClient.HttpClient, client as HttpClient.HttpClient);
+
+		await runExit(post({ idempotencyKey: KEY }), layer);
+
+		expect(keysOf(requests)).toEqual([KEY, undefined]);
 	});
 
 	it("drops a matching key set in headers on a hop to another origin too", async () => {
@@ -603,6 +642,22 @@ describe("idempotencyKey: validation", () => {
 		// The option sends the key to the first origin; the originHeaders entry
 		// sends the same key to the origin it names, as originHeaders always do.
 		expect(Exit.isSuccess(exit)).toBe(true);
+		expect(keysOf(requests)).toEqual([KEY, KEY]);
+	});
+
+	it("leaves a headers-only key on every hop when the per-hop checks run without the option", async () => {
+		const { requests, layer } = recordingClient(crossOriginOnce);
+
+		await runExit(
+			post({
+				headers: { "Idempotency-Key": KEY },
+				originHeaders: { "https://api.test": { "x-team": "a" } },
+			}),
+			layer,
+		);
+
+		// Unchanged in 3.x: without the option the key is the caller's own header,
+		// which redirects carry like any other (4.0 scopes it).
 		expect(keysOf(requests)).toEqual([KEY, KEY]);
 	});
 
