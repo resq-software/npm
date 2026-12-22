@@ -25,7 +25,7 @@
 //   // biome-ignore lint/plugin/no-alias-imports: <why the rename is needed>
 
 JsNamedImportSpecifier(name=$imported, local_name=$local) as $alias where {
-	$alias <: within JsImport() as $import ,
+	$alias <: within JsImport() as $import,
 	// Match the module source node, not the import text, so a comment that
 	// mentions another path cannot change the verdict.
 	$import <: contains JsModuleSource() as $source,

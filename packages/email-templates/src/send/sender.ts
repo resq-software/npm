@@ -58,8 +58,7 @@ export interface SendEmailInput {
  * human-readable detail.
  */
 export type SendResult =
-	| { ok: true; id: string }
-	| { ok: false; error: { name: string; message: string } };
+	{ ok: true; id: string } | { ok: false; error: { name: string; message: string } };
 
 /**
  * Port for an email transport. Implement this to plug in any provider (Resend,
