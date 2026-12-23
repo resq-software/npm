@@ -46,6 +46,8 @@ export const OPTION_NAMES = Object.keys({
 	onError: true,
 	onAttemptError: true,
 	onRetry: true,
+	onAttempt: true,
+	onSettled: true,
 	timeout: true,
 	deadline: true,
 	respectRetryAfter: true,
@@ -111,19 +113,29 @@ export interface OptionsReadOnce<O> {
  * `baseUrl` function. Every part of the run (pre-flight, the attempts, each
  * redirect hop's host check, the rejection path's `onError`) then sees the
  * values pre-flight saw, whatever a getter or a `baseUrl` function does to the
- * object afterwards. A getter that throws propagates, as a direct read would.
- * An array or object an option holds is not copied.
+ * object afterwards. A getter that throws propagates, as a direct read would,
+ * and every later read of that option throws the same value again without
+ * calling the getter, so no getter runs twice in one run, whatever it returns
+ * the second time. An array or object an option holds is not copied.
  *
  * @internal
  */
 export const readOnce = <O extends object>(options: O): OptionsReadOnce<O> => {
 	const values = new Map<PropertyKey, unknown>();
+	// What a getter threw, kept so a later read throws it again.
+	const thrown = new Map<PropertyKey, unknown>();
 	const read = (key: PropertyKey): unknown => {
-		if (!values.has(key)) {
-			const value: unknown = Reflect.get(options, key);
-			values.set(key, value);
+		if (values.has(key)) return values.get(key);
+		if (thrown.has(key)) throw thrown.get(key);
+		let value: unknown;
+		try {
+			value = Reflect.get(options, key);
+		} catch (error) {
+			thrown.set(key, error);
+			throw error;
 		}
-		return values.get(key);
+		values.set(key, value);
+		return value;
 	};
 	return {
 		// Only `get` is trapped: `in`, `Object.keys` and descriptors see the caller's
@@ -773,7 +785,7 @@ export const findInvalidSignal = (signal: unknown): string | undefined =>
  *   value is absent or a function.
  */
 export const findInvalidHook = (
-	name: "onAttemptError" | "onRetry" | "onError" | "retryOn",
+	name: "onAttemptError" | "onRetry" | "onAttempt" | "onSettled" | "onError" | "retryOn",
 	hook: unknown,
 ): string | undefined =>
 	hook === undefined || typeof hook === "function"

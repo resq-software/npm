@@ -16,8 +16,8 @@
  */
 
 /**
- * Runs the hooks that only observe a call (`onAttemptError`, `onRetry`, and
- * `onError` under `future.terminalOnError`) so that nothing they do changes its
+ * Runs the hooks that only observe a call (`onAttempt`, `onAttemptError`,
+ * `onRetry`, `onSettled`, and `onError` under `future.terminalOnError`) so that nothing they do changes its
  * outcome: a throw, a rejected promise, a failed Effect and a defect are all
  * caught and recorded on the current span by the hook's name alone, since the
  * failure itself can quote a response body. An interruption is never caught:
@@ -38,7 +38,7 @@ import { Cause, Clock, Effect, Exit, Fiber, Option } from "effect";
  *
  * @internal
  */
-export type ObserverName = "onAttemptError" | "onRetry" | "onError";
+export type ObserverName = "onAttempt" | "onAttemptError" | "onRetry" | "onSettled" | "onError";
 
 /**
  * Every name a hook failure is recorded under: the observers, and `retryOn`,

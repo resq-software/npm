@@ -24,13 +24,14 @@
  * @module @resq-systems/http/run-fetch
  */
 
-import { Effect } from "effect";
+import { Clock, Effect, Exit } from "effect";
 import type { HttpClient } from "effect/http";
 import { type ClientDefaults, mergeDefaults } from "./defaults.js";
-import type { FetcherError, FetcherValidationError } from "./errors.js";
+import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 import { executeFetch } from "./execute.js";
+import { runObserver } from "./hooks.js";
 import { redactUrlWithPatterns } from "./observability.js";
-import { readOnce, readRedactedQueryParams } from "./options.js";
+import { findInvalidSignal, readOnce, readRedactedQueryParams } from "./options.js";
 import {
 	currentQueryRedactionNames,
 	failPreflight,
@@ -46,7 +47,14 @@ import {
 	readRequestCall,
 	rejectRequestInit,
 } from "./request-call.js";
-import type { FetcherOptions, FetcherResponse, HttpMethod, QueryParams } from "./types.js";
+import { type CallProgress, withinCall } from "./retry.js";
+import type {
+	FetcherOptions,
+	FetcherResponse,
+	HttpMethod,
+	QueryParams,
+	SettledEvent,
+} from "./types.js";
 
 /** What every call resolves to before a plain verb maps it to its data. */
 export type ResponseEffect<T> = Effect.Effect<
@@ -159,40 +167,197 @@ const run = <T>(
 	client: ClientDefaults | undefined,
 	findCall: FindCall<T>,
 	headWithoutData: boolean,
-): ResponseEffect<T> => {
-	const perCall = readRedactedQueryParams(once);
-	return Effect.flatMap(
-		// A list that is refused is left out, so the refusal is still redacted
-		// with every other name.
-		currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
-		(redactedQueryNames) => {
-			// A rejection before execution has no package span: under
-			// `future.terminalOnError` a failure of `onError` there is not recorded
-			// on whatever span the caller is in.
-			const reject = (rejected: Rejected) =>
-				failPreflight(
-					rejected.error,
-					rejectionHook(once, client),
-					rejected.terminalOnError ? { record: false } : undefined,
+): ResponseEffect<T> =>
+	settled(once, client, (progress) => {
+		const perCall = readRedactedQueryParams(once);
+		return Effect.flatMap(
+			// A list that is refused is left out, so the refusal is still redacted
+			// with every other name.
+			currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
+			(redactedQueryNames) => {
+				// A rejection before execution has no package span: under
+				// `future.terminalOnError` a failure of `onError` there is not recorded
+				// on whatever span the caller is in.
+				const reject = (rejected: Rejected) =>
+					failPreflight(
+						rejected.error,
+						rejectionHook(once, client),
+						rejected.terminalOnError ? { record: false } : undefined,
+					);
+				const call = findCall(once, redactedQueryNames);
+				if (call._tag === "Rejected") return reject(call);
+				if (!perCall.ok) {
+					// A JavaScript caller's URL may not be a string: report none then.
+					const url =
+						typeof call.input === "string"
+							? redactUrlWithPatterns(call.input, redactedQueryNames)
+							: "";
+					return reject(rejectCall(once, perCall.message, url, "invalid-option"));
+				}
+				const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
+				if (preflight._tag === "Rejected") return reject(preflight);
+				const response = executeFetch(
+					preflight,
+					call.method,
+					once,
+					call.body,
+					redactedQueryNames,
+					progress,
 				);
-			const call = findCall(once, redactedQueryNames);
-			if (call._tag === "Rejected") return reject(call);
-			if (!perCall.ok) {
-				// A JavaScript caller's URL may not be a string: report none then.
-				const url =
-					typeof call.input === "string"
-						? redactUrlWithPatterns(call.input, redactedQueryNames)
-						: "";
-				return reject(rejectCall(once, perCall.message, url, "invalid-option"));
-			}
-			const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
-			if (preflight._tag === "Rejected") return reject(preflight);
-			const response = executeFetch(preflight, call.method, once, call.body, redactedQueryNames);
-			return headWithoutData && call.method === "HEAD"
-				? (withoutData(response) as ResponseEffect<T>)
-				: response;
-		},
-	);
+				return headWithoutData && call.method === "HEAD"
+					? (withoutData(response) as ResponseEffect<T>)
+					: response;
+			},
+		);
+	});
+
+/**
+ * Runs one call and reports how it ended to its `onSettled`, exactly once,
+ * before the call resolves or fails: success, failure (pre-flight rejections
+ * included) or interruption. The hook is read when the call has ended, inside
+ * a guard, as `onError` is for a rejection, so it never changes what pre-flight
+ * reads or in what order.
+ *
+ * Its wait is bounded as the terminal `onError`'s is ({@link withinCall}), and
+ * stays interruptible, so neither a slow hook nor the caller's interruption can
+ * hold the call open or change its outcome. An interrupted call starts the hook
+ * on a detached fiber and does not wait for it. A failure of the hook is
+ * dropped without being recorded: the package's span has ended by then, and
+ * the caller's span is not the package's to mark.
+ */
+const settled = <T>(
+	once: FetcherOptions<T>,
+	client: ClientDefaults | undefined,
+	call: (progress: CallProgress) => ResponseEffect<T>,
+): ResponseEffect<T> =>
+	Effect.suspend(() => {
+		const progress: CallProgress = { attempts: 0, deadlineAt: undefined };
+		return Effect.flatMap(Clock.currentTimeMillis, (startedAt) =>
+			Effect.uninterruptibleMask((restore) =>
+				Effect.flatMap(Effect.exit(restore(call(progress))), (exit) => {
+					const hook = settledHook(once, client);
+					if (hook === undefined) return exit;
+					return Effect.flatMap(Clock.currentTimeMillis, (endedAt) => {
+						const event = settledEvent(exit, progress, endedAt - startedAt);
+						const invoke = () => hook(event);
+						if (event.outcome === "interrupted") {
+							// Started at once, on a fiber of its own: the interrupted call does
+							// not wait for it.
+							return Effect.andThen(
+								Effect.forkDetach(runObserver("onSettled", invoke, { record: false }), {
+									startImmediately: true,
+								}),
+								exit,
+							);
+						}
+						// A call that ended before its first attempt has no deadline from the
+						// retry loop; its own `deadline`, counted from the start of the call,
+						// bounds the wait instead.
+						const deadlineAt = progress.deadlineAt ?? deadlineFrom(once, startedAt);
+						// The wait's own exit is dropped, so a hook that interrupts itself
+						// cannot replace the outcome it was told; the caller's interruption
+						// still ends the call, since it marks this fiber, not the hook's.
+						return Effect.andThen(
+							Effect.exit(
+								restore(
+									runObserver("onSettled", invoke, {
+										record: false,
+										limitWait: withinCall(deadlineAt, signalOf(once)),
+									}),
+								),
+							),
+							exit,
+						);
+					});
+				}),
+			),
+		);
+	});
+
+/**
+ * The run's `onSettled`, read inside a guard. When the run's own getter throws,
+ * or its value is not a function (a call that pre-flight refused for it), the
+ * client's default stands in, so a client's hook still sees every call settle;
+ * with no client, nothing is reported.
+ */
+const settledHook = <T>(
+	once: FetcherOptions<T>,
+	client: ClientDefaults | undefined,
+): ((event: SettledEvent) => unknown) | undefined => {
+	let hook: unknown;
+	try {
+		hook = once.onSettled;
+	} catch {
+		hook = undefined;
+	}
+	if (typeof hook !== "function") hook = client?.values.get("onSettled");
+	return typeof hook === "function" ? (hook as (event: SettledEvent) => unknown) : undefined;
+};
+
+/**
+ * When the run's `deadline` ends, counted from `startedAt`: `undefined` when it
+ * has none, or one that is not a valid finite deadline (a call refused for it).
+ * Read inside a guard.
+ */
+const deadlineFrom = <T>(once: FetcherOptions<T>, startedAt: number): number | undefined => {
+	try {
+		const { deadline } = once;
+		return typeof deadline === "number" && Number.isFinite(deadline) && deadline >= 0
+			? startedAt + deadline
+			: undefined;
+	} catch {
+		return undefined;
+	}
+};
+
+/** The run's signal, when it has a valid one; read inside a guard. */
+const signalOf = <T>(once: FetcherOptions<T>): AbortSignal | undefined => {
+	try {
+		const { signal } = once;
+		return signal !== undefined && findInvalidSignal(signal) === undefined ? signal : undefined;
+	} catch {
+		return undefined;
+	}
+};
+
+/** What `onSettled` is told about a call that ended with `exit`. */
+const settledEvent = <T>(
+	exit: Exit.Exit<FetcherResponse<T>, FetcherError | FetcherValidationError>,
+	progress: CallProgress,
+	durationMs: number,
+): SettledEvent => {
+	// The attempts this call started, not an error's own `attempt`, which a nested
+	// fetcher's error, passed through by a custom client, carries from its own
+	// run. A call that ends before its first attempt reports `1`, as its error
+	// does.
+	const attempts = Math.max(progress.attempts, 1);
+	if (Exit.isSuccess(exit)) {
+		return {
+			outcome: "success",
+			attempts: exit.value.attempts,
+			durationMs,
+			status: exit.value.status,
+		};
+	}
+	const failed = exit.cause.reasons.find((reason) => reason._tag === "Fail");
+	if (failed?._tag === "Fail") {
+		const { error } = failed;
+		const status = isFetcherError(error) ? error.status : undefined;
+		return {
+			outcome: "failure",
+			attempts,
+			durationMs,
+			...(status === undefined ? {} : { status }),
+			error,
+		};
+	}
+	// A defect is a failure, but it is never passed on; only an interruption is
+	// left.
+	return {
+		outcome: exit.cause.reasons.some((reason) => reason._tag === "Die") ? "failure" : "interrupted",
+		attempts,
+		durationMs,
+	};
 };
 
 /**

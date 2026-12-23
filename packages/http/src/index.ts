@@ -72,6 +72,7 @@ export { DEFAULT_RETRY_STATUSES } from "./retry.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
 	AttemptErrorContext,
+	AttemptEvent,
 	BodyOptions,
 	FetcherHookResult,
 	FetcherOptions,
@@ -89,6 +90,8 @@ export type {
 	ResponseType,
 	RetryContext,
 	RetryEvent,
+	SettledEvent,
+	SettledOutcome,
 	UrlEncodedBody,
 	TracingOptions,
 	TypedResponseType,
