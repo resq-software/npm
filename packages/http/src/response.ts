@@ -293,7 +293,12 @@ export const parseResponse = Effect.fnUntraced(function* (
 	);
 
 	if (responseType === "bytes") return read.bytes;
-	if (responseType === "text") return decodeText(read.bytes, response.headers["content-type"]);
+	if (responseType === "text") {
+		return decodeText(
+			read.bytes,
+			Option.getOrUndefined(HttpHeaders.get(response.headers, "content-type")),
+		);
+	}
 
 	const text = bodyText(read);
 	return yield* Effect.try({

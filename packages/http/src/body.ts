@@ -213,6 +213,12 @@ export const readBody = (
 		);
 	});
 
+/**
+ * The UTF-8 decoder `decodeText` falls back to. Shared: a call without
+ * `{ stream: true }` keeps no state between calls, and nothing else uses it.
+ */
+const UTF8 = new TextDecoder();
+
 /** The `charset` parameter of a `Content-Type`, unquoted; `undefined` when it has none. */
 const charsetOf = (contentType: string | undefined): string | undefined => {
 	if (contentType === undefined) return undefined;
@@ -244,7 +250,7 @@ export const decodeText = (bytes: Uint8Array, contentType: string | undefined): 
 			decoder = undefined;
 		}
 	}
-	return (decoder ?? new TextDecoder()).decode(bytes);
+	return (decoder ?? UTF8).decode(bytes);
 };
 
 /**

@@ -162,6 +162,15 @@ describe('responseType: "text"', () => {
 		await expect(succeed(get(URL_, { responseType: "text" }), layer)).resolves.toBe("hi\uFFFD");
 	});
 
+	it("carries nothing from a body that ends inside a character into the next call", async () => {
+		const bodies = [new Uint8Array([0x61, 0xe2, 0x82]), new Uint8Array([0x68, 0x69])];
+		let next = 0;
+		const { layer } = scripted(() => new Response(bodies[next++] ?? new Uint8Array(0)));
+
+		await expect(succeed(get(URL_, { responseType: "text" }), layer)).resolves.toBe("a\uFFFD");
+		await expect(succeed(get(URL_, { responseType: "text" }), layer)).resolves.toBe("hi");
+	});
+
 	it("returns an empty string for an empty body", async () => {
 		const { layer } = scripted(() => new Response(null, { status: 204 }));
 
