@@ -58,8 +58,9 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * minor releases, so treat an unknown one like its kind.
  *
  * Rejected before a send:
- * - `invalid-option`: a numeric option, an `originHeaders` key, the `signal`
- *   or `bodyType` is invalid.
+ * - `invalid-option`: a numeric option, `retryJitter`, a retry hook,
+ *   `idempotencyKey`, an `originHeaders` key, the `signal`, `bodyType`,
+ *   `validation` or `tracing` is invalid.
  * - `invalid-url`, `invalid-base-url`: the URL or `baseUrl` cannot be used.
  * - `host-blocked`, `host-not-allowed`: the host lists refused the target.
  * - `scheme-not-allowed`: the target is not http(s) where that matters.

@@ -157,6 +157,17 @@ export type PrepareRequest = (
 ) => HttpClientRequest.HttpClientRequest | RedirectRefusal;
 
 /**
+ * A last step for every request the client sends, after {@link PrepareRequest}
+ * accepted it: the package's trace headers under `clientSpan: false`. It runs
+ * in the send step, so it sees the references Effect's own client reads.
+ *
+ * @internal
+ */
+export type FinishRequest = (
+	request: HttpClientRequest.HttpClientRequest,
+) => Effect.Effect<HttpClientRequest.HttpClientRequest>;
+
+/**
  * Wraps `client` so that every request it sends passes through `prepare` right
  * before the transport sees it, and, with `holdNonRedirects`, so that a `3xx`
  * that is not a redirect skips the redirect follower (see {@link HeldResponse}).
@@ -165,24 +176,25 @@ export type PrepareRequest = (
  * `HttpClient.followRedirects` runs preprocessing once for the first request but
  * calls the send step for every hop. The hop it hands over is built from the
  * request as it was before `prepare` ran, so headers added for one origin are not
- * copied onto the next hop.
+ * copied onto the next hop. `finish` runs after `prepare` accepted the request,
+ * on every hop too.
  */
 export const preparingEachRequest = (
 	client: HttpClient.HttpClient,
 	prepare: PrepareRequest | undefined,
 	holdNonRedirects: boolean,
+	finish?: FinishRequest,
 ): HttpClient.HttpClient =>
 	HttpClient.makeWith(
 		(request) =>
 			Effect.flatMap(
 				client.postprocess(
-					prepare === undefined
+					prepare === undefined && finish === undefined
 						? request
 						: Effect.flatMap(request, (outgoing) => {
-								const prepared = prepare(outgoing);
-								return prepared instanceof RedirectRefusal
-									? failWith(outgoing, prepared)
-									: Effect.succeed(prepared);
+								const prepared = prepare === undefined ? outgoing : prepare(outgoing);
+								if (prepared instanceof RedirectRefusal) return failWith(outgoing, prepared);
+								return finish === undefined ? Effect.succeed(prepared) : finish(prepared);
 							}),
 				),
 				(response) =>
@@ -198,18 +210,25 @@ export const preparingEachRequest = (
 
 /**
  * Builds the client that sends one request under `mode`: `follow` adds
- * `HttpClient.followRedirects` on top of the prepared client.
+ * `HttpClient.followRedirects` on top of the prepared client. The client is
+ * used as it is when there is neither a `prepare` nor a `finish` step.
  */
 export const clientForMode = (
 	client: HttpClient.HttpClient,
 	mode: RedirectMode,
 	maxRedirects: number,
 	prepare: PrepareRequest | undefined,
+	finish?: FinishRequest,
 ): HttpClient.HttpClient => {
 	if (mode !== "follow") {
-		return prepare === undefined ? client : preparingEachRequest(client, prepare, false);
+		return prepare === undefined && finish === undefined
+			? client
+			: preparingEachRequest(client, prepare, false, finish);
 	}
-	return HttpClient.followRedirects(preparingEachRequest(client, prepare, true), maxRedirects);
+	return HttpClient.followRedirects(
+		preparingEachRequest(client, prepare, true, finish),
+		maxRedirects,
+	);
 };
 
 /**

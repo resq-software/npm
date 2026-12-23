@@ -35,6 +35,7 @@ import {
 	findInvalidNumericOption,
 	findInvalidSignal,
 	resolveBodyType,
+	resolveTracing,
 	resolveValidationMode,
 	type ValidationMode,
 } from "./options.js";
@@ -84,6 +85,7 @@ export type PreflightOptions = Pick<
 	| "headers"
 	| "validation"
 	| "bodyType"
+	| "tracing"
 	| "idempotencyKey"
 >;
 
@@ -103,6 +105,8 @@ export type Preflight =
 			readonly validationErrors: ValidationMode;
 			/** How the body is sent, read once from `bodyType`. */
 			readonly bodyType: BodyType;
+			/** Whether Effect's own client span is made, read once from `tracing`. */
+			readonly clientSpan: boolean;
 	  }
 	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
@@ -171,6 +175,10 @@ export const runPreflight = (
 	const body = resolveBodyType(options);
 	if (!body.ok) {
 		return rejectPreflight(body.message, safeInput, "invalid-option");
+	}
+	const tracing = resolveTracing(options);
+	if (!tracing.ok) {
+		return rejectPreflight(tracing.message, safeInput, "invalid-option");
 	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
@@ -241,6 +249,7 @@ export const runPreflight = (
 		idempotencyKey: idempotency.key,
 		validationErrors: validation.mode,
 		bodyType: body.bodyType,
+		clientSpan: tracing.clientSpan,
 	};
 };
 

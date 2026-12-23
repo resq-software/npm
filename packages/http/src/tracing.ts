@@ -23,8 +23,13 @@
  * @module @resq-systems/http/tracing
  */
 
-import { Cause, Effect, Exit, Option, Result, type Tracer } from "effect";
-import { type Headers as HttpHeaders, HttpTraceContext } from "effect/http";
+import { Cause, Context, Effect, Exit, Option, References, Result, Tracer } from "effect";
+import {
+	HttpClient,
+	type Headers as HttpHeaders,
+	HttpClientRequest,
+	HttpTraceContext,
+} from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 
 /**
@@ -56,6 +61,83 @@ export const resolveTraceId = (
 		}
 		return spanTraceId;
 	});
+
+/** A `HttpClient.TracerDisabledWhen` value: whether Effect skips its client span for a request. */
+type DisabledWhen = (request: HttpClientRequest.HttpClientRequest) => boolean;
+
+/**
+ * Each `TracerDisabledWhen` override the package has provided, with the caller's
+ * predicate it replaced. Held weakly: an override lives as long as its attempt.
+ */
+const replacedPredicates = new WeakMap<DisabledWhen, DisabledWhen>();
+
+/**
+ * The `HttpClient.TracerDisabledWhen` the package provides for an attempt under
+ * `clientSpan: false`: it skips every request, so Effect makes no client span
+ * for anything sent while the attempt sends, the client's own nested requests
+ * included (failing closed: a client that sends through another client gets no
+ * span either). Each attempt gets its own, compared by identity to tell it from
+ * a predicate a client provides inside its own send step, and remembers the
+ * caller's predicate it replaced (see {@link callerTracerDisabledWhen}).
+ *
+ * @param callerDisabledWhen - The caller's predicate the override replaces.
+ * @internal
+ */
+export const skippingEveryRequest = (callerDisabledWhen: DisabledWhen): DisabledWhen => {
+	const skip: DisabledWhen = () => true;
+	replacedPredicates.set(skip, callerDisabledWhen);
+	return skip;
+};
+
+/**
+ * The caller's `HttpClient.TracerDisabledWhen`. Inside another call's send step
+ * (a fetcher call a client makes to fetch a token, say) the ambient value is
+ * that call's override, so the predicate it replaced is returned instead: the
+ * nested call is its own call, and follows its own `tracing` option.
+ *
+ * @internal
+ */
+export const callerTracerDisabledWhen: Effect.Effect<DisabledWhen> = Effect.map(
+	HttpClient.TracerDisabledWhen,
+	(ambient) => replacedPredicates.get(ambient) ?? ambient,
+);
+
+/**
+ * Writes `traceparent` and `b3` onto `request` from the current span (the
+ * package's call span), the write Effect's client span would have made, for a
+ * call whose client span is off. It runs in the client's send step, where the
+ * references are what Effect reads, and is gated as Effect gates its own write,
+ * in the same order: nothing is written when the tracer is disabled,
+ * `Tracer.DisablePropagation` is set, the caller's `TracerDisabledWhen` skips
+ * the request, `TracerPropagationEnabled` is `false` or the current span is a
+ * no-op. Like Effect's write, it replaces any `traceparent` or `b3` already set.
+ *
+ * When `TracerDisabledWhen` is no longer the attempt's own override, a client
+ * replaced it inside its own send step: Effect then decides (it makes its span
+ * and writes the headers, or skips the request), so nothing is written here.
+ *
+ * @param override - The attempt's override, from {@link skippingEveryRequest}.
+ * @param callerDisabledWhen - The caller's predicate the override replaced.
+ * @internal
+ */
+export const propagateTraceContext =
+	(override: DisabledWhen, callerDisabledWhen: DisabledWhen) =>
+	(
+		request: HttpClientRequest.HttpClientRequest,
+	): Effect.Effect<HttpClientRequest.HttpClientRequest> =>
+		Effect.gen(function* () {
+			if ((yield* HttpClient.TracerDisabledWhen) !== override) return request;
+			if (!(yield* References.TracerEnabled) || (yield* Tracer.DisablePropagation)) {
+				return request;
+			}
+			if (callerDisabledWhen(request)) return request;
+			if (!(yield* HttpClient.TracerPropagationEnabled)) return request;
+			const span = yield* Effect.option(Effect.currentSpan);
+			if (Option.isNone(span) || Context.get(span.value.annotations, Tracer.DisablePropagation)) {
+				return request;
+			}
+			return HttpClientRequest.setHeaders(request, HttpTraceContext.toHeaders(span.value));
+		});
 
 /**
  * Failure recorded on the tracing span in place of the real {@link FetcherError} /
