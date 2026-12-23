@@ -29,7 +29,7 @@
  * @internal
  */
 
-import { Cause, Clock, Effect, Fiber, Option } from "effect";
+import { Cause, Clock, Effect, Exit, Fiber, Option } from "effect";
 
 //#region Types
 
@@ -140,6 +140,28 @@ const recordFailure = (name: HookName): Effect.Effect<void> =>
 		Effect.void,
 	);
 
+/**
+ * What waiting for a hook's result means: an Effect is run, a promise awaited,
+ * and anything else is ignored.
+ */
+const waitForResult = (result: unknown): Effect.Effect<unknown, unknown> => {
+	if (Effect.isEffect(result)) return result as Effect.Effect<unknown, unknown>;
+	if (isPromiseLike(result)) return Effect.tryPromise(() => result);
+	return Effect.void;
+};
+
+/** Calls `hook` now, and returns the wait for its result, or its synchronous throw as a failure. */
+const startHook = <Args extends ReadonlyArray<unknown>>(
+	hook: (...args: Args) => unknown,
+	args: Args,
+): Effect.Effect<unknown, unknown> => {
+	try {
+		return waitForResult(hook(...args));
+	} catch (error) {
+		return Effect.fail(error);
+	}
+};
+
 //#endregion
 
 //#region Public API
@@ -175,12 +197,7 @@ export const runObserver = (
 ): Effect.Effect<void> => {
 	const { limitWait, record = true } = run;
 	const observed = isolate(
-		Effect.suspend((): Effect.Effect<unknown, unknown> => {
-			const result = invoke();
-			if (Effect.isEffect(result)) return result as Effect.Effect<unknown, unknown>;
-			if (isPromiseLike(result)) return Effect.tryPromise(() => result);
-			return Effect.void;
-		}),
+		Effect.suspend(() => waitForResult(invoke())),
 		record ? recordFailure(name) : Effect.void,
 	);
 	return Effect.uninterruptibleMask((restore) =>
@@ -213,5 +230,35 @@ export const runObserver = (
  * @internal
  */
 export const recordHookFailure = (name: HookName): Effect.Effect<void> => recordFailure(name);
+
+/**
+ * One observer hook made of two, for a `makeFetcher` client whose defaults and
+ * call both set it. Calling it calls `first`, then `second`, at once, so their
+ * synchronous parts run in that order, and `second`'s even when `first` throws.
+ * The Effect it returns waits for both results together, so a slow `first` does
+ * not hold `second` back. It fails when either failed, with every failure, and
+ * {@link runObserver} then records it under the hook's name and drops it, as for
+ * one hook; an interruption of either passes through the same way.
+ *
+ * @internal
+ */
+export const composeObservers =
+	<Args extends ReadonlyArray<unknown>>(
+		first: (...args: Args) => unknown,
+		second: (...args: Args) => unknown,
+	) =>
+	(...args: Args): Effect.Effect<void, unknown> => {
+		const waits = [startHook(first, args), startHook(second, args)];
+		return Effect.flatMap(
+			Effect.all(
+				waits.map((wait) => Effect.exit(wait)),
+				{ concurrency: "unbounded" },
+			),
+			(exits) => {
+				const reasons = exits.flatMap((exit) => (Exit.isFailure(exit) ? exit.cause.reasons : []));
+				return reasons.length === 0 ? Effect.void : Effect.failCause(Cause.fromReasons(reasons));
+			},
+		);
+	};
 
 //#endregion

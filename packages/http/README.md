@@ -422,7 +422,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
 
 ### Convenience Methods
 
-All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`; each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)).
+All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`; each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)). To share options across calls, make a client with `makeFetcher` (see [Clients with defaults](#clients-with-defaults-makefetcher)).
 
 | Function | Signature |
 |----------|-----------|
@@ -476,6 +476,44 @@ const size = Number(file["content-length"]);
 | `traceId` | From the response's `traceparent` when it has one, otherwise the current span's, as on `FetcherError.traceId` |
 
 A redirect's target was chosen by the server: `finalUrl` redacts userinfo, sensitive and `redactedQueryParams` values, but a token in its path or nested inside a parameter's value is not redacted, so treat it as sensitive in logs, as `FetcherError.location` is.
+
+### Clients with defaults (`makeFetcher`)
+
+`makeFetcher(defaults)` returns the verbs above, `fetcher` and every `*Response` twin included, with `defaults` merged into each call's options. The merge happens before pre-flight, so a client's host lists, origin headers and redirect checks apply to every call it makes, and its verbs take the same arguments and overloads as the package's.
+
+```ts
+import { makeFetcher } from "@resq-systems/http";
+
+const api = makeFetcher({
+	baseUrl: "https://api.example.com",
+	allowedHosts: ["api.example.com"],
+	originHeaders: { "https://api.example.com": { authorization: `Bearer ${token}` } },
+	headers: { "x-client": "dashboard" },
+	retries: 2,
+});
+
+const users = yield* api.get("/users", { schema: UserListSchema });
+const created = yield* api.post("/users", { name: "Ada" }, { retries: 0 });
+```
+
+Each option merges in its own way, and a call cannot take away a default's protection:
+
+| Option | How a call's value meets the default |
+|--------|--------------------------------------|
+| `allowedHosts`, `blockedHosts` | Both sides' lists apply: a host either side blocks is refused, and when both sides set `allowedHosts`, a host must be on both. An empty list, or a value that is not a list, does not lift the defaults' checks, on the first request or on any redirect hop |
+| `redactedQueryParams` | Both sides' names are redacted |
+| `headers` | Merged, with names compared ignoring case; the call wins a clash |
+| `originHeaders` | Merged per origin, then per header as `headers` are; the call wins a clash |
+| `onAttemptError`, `onRetry` | Both run, the default's first, and one failing does not stop the other. A failure of either is recorded on the span as that hook's failure, without its message. Passing the default's own function runs it once |
+| `onError` | The call's replaces the default's, unless the merged `future` has `terminalOnError`: then both run, under the hook rules |
+| `future` | Per flag: either side turns a flag on, and a call cannot turn one off |
+| `signal` | Either one aborts the call, with its own reason |
+| `idempotencyKey` | A default can only be `true`, which makes a new key for every call. A call can still pass its own key |
+| Everything else, `retryOn` included | The call's value replaces the default's; leaving it unset or `undefined` keeps the default |
+
+`schema`, `responseType` and `bodyType` type one call's result or body, so they are set on the call: `makeFetcher` refuses them as defaults, at compile time and at run time. It also refuses every other mistake in the defaults when the client is made: an unknown or misspelt option, a value of the wrong type, a header name that is not a token, a header value with a line break, an `Idempotency-Key` header (every call would share it), or a header name set twice in different cases. It throws a `TypeError` that names the option and never quotes a header value. The defaults are copied when the client is made, so changing the object afterwards changes nothing.
+
+`headers` go to every host a call reaches, a redirect's target included: across origins only `Authorization`, `Proxy-Authorization` and `Cookie` are dropped (see [Redirects](#redirects)). Put credentials in `originHeaders`, keyed by the origin that should see them.
 
 ### Schema Helpers
 

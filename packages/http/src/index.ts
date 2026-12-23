@@ -42,6 +42,7 @@
  * ```
  */
 
+export type { FetcherDefaults } from "./defaults.js";
 export type {
 	FetcherErrorHeaders,
 	FetcherErrorKind,
@@ -56,6 +57,7 @@ export type {
 export { asHttpClient, provideHttpClient } from "./client.js";
 export { FetcherError, FetcherValidationError, STATUS_ERROR_HEADERS } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+export { type Fetcher, makeFetcher } from "./make-fetcher.js";
 export {
 	delResponse,
 	getResponse,
