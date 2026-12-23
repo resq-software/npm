@@ -143,7 +143,7 @@ const policy = (overrides: Partial<RetryPolicy> = {}): RetryPolicy => ({
 	retryJitter: "none",
 	maxRetryDelay: Number.POSITIVE_INFINITY,
 	strictRetry: false,
-	hasIdempotencyKey: false,
+	keyedSend: undefined,
 	...overrides,
 });
 

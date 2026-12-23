@@ -261,7 +261,8 @@ const resolveLocation = (location: string, base: string): URL | undefined => {
  * key, counts against it. A client provided through `asHttpClient` runs its
  * request step inside its send step, but still before this. What a client does
  * to a request inside its send step itself (in `transform`, say) is not seen.
- * Starts the attempt at "not keyed": a refused request records nothing.
+ * Starts the attempt at "nothing prepared" (`undefined`), which a refused
+ * request leaves as it is.
  *
  * @internal
  */
@@ -269,15 +270,13 @@ export const witnessingKeys = (
 	prepare: PrepareRequest | undefined,
 	witness: KeyWitness,
 ): PrepareRequest => {
-	let first = true;
-	witness.keyed = false;
+	witness.keyed = undefined;
 	return (request) => {
 		const prepared = prepare === undefined ? request : prepare(request);
 		if (prepared instanceof RedirectRefusal) return prepared;
 		const keyed =
 			isIdempotentMethod(prepared.method) || carriesUsableIdempotencyKey(prepared.headers);
-		witness.keyed = first ? keyed : witness.keyed && keyed;
-		first = false;
+		witness.keyed = (witness.keyed ?? true) && keyed;
 		return prepared;
 	};
 };

@@ -54,11 +54,13 @@ export interface RetryPolicy {
 	/** `future.strictRetry`: 4.0's rule instead of today's (see {@link defaultVerdict}). */
 	readonly strictRetry: boolean;
 	/**
-	 * Whether every request of the failed attempt that needed an idempotency key
-	 * carried a usable one, which lets 4.0's rule retry a `POST` or `PATCH`. The
-	 * fetcher reads it from what the attempt sent (`KeyWitness`).
+	 * What the failed attempt sent, for 4.0's rule (see `KeyWitness`): `true`
+	 * when every request it sent with a method that is not idempotent carried a
+	 * usable idempotency key, `false` when one went without, whatever method the
+	 * call was made with, and `undefined` when it prepared no request, in which
+	 * case {@link method} decides.
 	 */
-	readonly hasIdempotencyKey: boolean;
+	readonly keyedSend: boolean | undefined;
 }
 
 /**
@@ -305,16 +307,18 @@ const strictVerdict = (error: AttemptFailure): DefaultVerdict => {
 
 /**
  * The built-in rule: today's, or 4.0's under `future.strictRetry`, which also
- * leaves a failure that would be retried to `retryOn` when the method is not
- * idempotent (`POST`, `PATCH`) and the call carries no idempotency key: not even
- * a connection failure says whether the request arrived.
+ * leaves a failure that would be retried to `retryOn` when the attempt sent a
+ * request with a method that is not idempotent (`POST`, `PATCH`) without an
+ * idempotency key: not even a connection failure says whether it arrived. The
+ * method judged is the one each request was sent with, which a client may
+ * have changed; when the attempt prepared no request, the call's own method
+ * stands in for it.
  */
 const defaultVerdict = (error: AttemptFailure, policy: RetryPolicy): DefaultVerdict => {
 	if (!policy.strictRetry) return currentVerdict(error);
 	const verdict = strictVerdict(error);
-	return verdict === "retry" && !policy.hasIdempotencyKey && !isIdempotentMethod(policy.method)
-		? "stop"
-		: verdict;
+	const sentSafely = policy.keyedSend ?? isIdempotentMethod(policy.method);
+	return verdict === "retry" && !sentSafely ? "stop" : verdict;
 };
 
 /**

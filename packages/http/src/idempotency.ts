@@ -171,16 +171,19 @@ export const carriesUsableIdempotencyKey = (headers: Readonly<Record<string, str
 };
 
 /**
- * Under `future.strictRetry`, what one run's latest attempt sent: whether every
- * request it sent with a method that is not idempotent carried a usable
- * idempotency key, the hops the fetcher followed itself included. `false`
- * until a request is sent. One per run, written by the attempt as it sends
- * (see `witnessingKeys`) and read by the retry rule once the attempt failed.
+ * Under `future.strictRetry`, what one run's latest attempt sent, the hops the
+ * fetcher followed itself included: `true` when every request it sent with a
+ * method that is not idempotent carried a usable idempotency key (or it sent
+ * none with such a method), `false` when one went without, and `undefined`
+ * while it has prepared no request at all. It judges the method each request
+ * is sent with, which a client's request step may have changed. One per run,
+ * written by the attempt as it sends (see `witnessingKeys`) and read by the
+ * retry rule once the attempt failed.
  *
  * @internal
  */
 export interface KeyWitness {
-	keyed: boolean;
+	keyed: boolean | undefined;
 }
 
 /**

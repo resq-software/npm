@@ -700,6 +700,39 @@ describe("future.strictRetry: POST and PATCH", () => {
 		expect(removed.attempts).toHaveLength(1);
 	});
 
+	it("judges the method the client sends, not the one the call was made with", async () => {
+		const asPost = (client: HttpClient.HttpClient) =>
+			HttpClient.mapRequest(client, HttpClientRequest.setMethod("POST"));
+		const unkeyed = await run({ handler: status(503), method: "GET", wrap: asPost });
+		expect(unkeyed.sent[0]?.method).toBe("POST");
+		expect(unkeyed.attempts).toHaveLength(1);
+		const keyed = await run({
+			handler: status(503),
+			method: "GET",
+			options: { headers: { "Idempotency-Key": "order-1" } },
+			wrap: asPost,
+		});
+		expect(keyed.attempts).toHaveLength(3);
+		const asGet = await run({
+			handler: status(503),
+			method: "POST",
+			wrap: (client) => HttpClient.mapRequest(client, HttpClientRequest.setMethod("GET")),
+		});
+		expect(asGet.sent[0]?.method).toBe("GET");
+		expect(asGet.attempts).toHaveLength(3);
+	});
+
+	it("tells retryOn false for a GET the client sent as an unkeyed POST", async () => {
+		const { contexts } = await run({
+			handler: status(503),
+			method: "GET",
+			mode: "retryAll",
+			wrap: (client) => HttpClient.mapRequest(client, HttpClientRequest.setMethod("POST")),
+		});
+		expect(contexts.map((context) => context.retryableByDefault)).toEqual([false, false]);
+		expect(contexts.every((context) => context.method === "GET")).toBe(true);
+	});
+
 	it("counts a key set in the request step of a client provided through asHttpClient", async () => {
 		// Its request step runs inside its send step, but still before the package's steps.
 		const { attempts, sent } = await run({
@@ -748,6 +781,27 @@ describe("future.strictRetry: POST and PATCH", () => {
 		});
 		expect(error).toMatchObject({ kind: "transport", reason: "network", attempt: 2 });
 		expect(sent).toHaveLength(1);
+	});
+
+	it("retries a GET whose attempt failed before its request was prepared", async () => {
+		let calls = 0;
+		const { error, sent } = await run({
+			handler: status(503),
+			method: "GET",
+			wrap: (client) =>
+				HttpClient.mapRequestEffect(client, (request) => {
+					calls++;
+					return calls === 2
+						? Effect.fail(
+								new HttpClientError.HttpClientError({
+									reason: new HttpClientError.TransportError({ request }),
+								}),
+							)
+						: Effect.succeed(request);
+				}),
+		});
+		expect(error).toMatchObject({ kind: "status", status: 503, attempt: 3 });
+		expect(sent).toHaveLength(2);
 	});
 
 	it("counts the key of a request the client prepared and then did not send", async () => {
@@ -1040,7 +1094,7 @@ describe("decideRetry under strictRetry", () => {
 		retryJitter: "none",
 		maxRetryDelay: Number.POSITIVE_INFINITY,
 		strictRetry: true,
-		hasIdempotencyKey: false,
+		keyedSend: undefined,
 		...overrides,
 	});
 
@@ -1102,12 +1156,29 @@ describe("decideRetry under strictRetry", () => {
 	it("tells retryOn false for POST and PATCH without a key, and the rule's verdict with one", () => {
 		for (const method of ["POST", "PATCH"] as const) {
 			expect(told(failure("status", 503), { method })).toBe(false);
-			expect(told(failure("status", 503), { method, hasIdempotencyKey: true })).toBe(true);
-			expect(told(failure("status", 501), { method, hasIdempotencyKey: true })).toBe(false);
+			expect(told(failure("status", 503), { method, keyedSend: false })).toBe(false);
+			expect(told(failure("status", 503), { method, keyedSend: true })).toBe(true);
+			expect(told(failure("status", 501), { method, keyedSend: true })).toBe(false);
 		}
 		for (const method of ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"] as const) {
 			expect(told(failure("status", 503), { method })).toBe(true);
+			expect(told(failure("status", 503), { method, keyedSend: true })).toBe(true);
 		}
+	});
+
+	it("follows what was sent over the call's method once a request was prepared", () => {
+		// A GET a client sent as an unkeyed POST.
+		expect(told(failure("status", 503), { method: "GET", keyedSend: false })).toBe(false);
+		expect(
+			told(failure("transport", undefined, "network"), { method: "GET", keyedSend: false }),
+		).toBe(false);
+		// The other verdicts stand.
+		expect(told(failure("status", 501), { method: "GET", keyedSend: false })).toBe(false);
+		expect(told(failure("rejected"), { method: "GET", keyedSend: false })).toBe("final");
+		// Flag off: today's rule.
+		expect(
+			told(failure("status", 503), { method: "GET", keyedSend: false, strictRetry: false }),
+		).toBe(true);
 	});
 
 	it("compares the method in any case, and holds a method it does not know to the key", () => {
@@ -1116,15 +1187,11 @@ describe("decideRetry under strictRetry", () => {
 		expect(told(failure("status", 503), { method: method("get") })).toBe(true);
 		expect(told(failure("status", 503), { method: method("PURGE") })).toBe(false);
 		expect(told(failure("status", 503), { method: method("TRACE") })).toBe(true);
-		expect(told(failure("status", 503), { method: method("PURGE"), hasIdempotencyKey: true })).toBe(
-			true,
-		);
+		expect(told(failure("status", 503), { method: method("PURGE"), keyedSend: true })).toBe(true);
 		// Only a JavaScript caller can pass a method that is not a string.
 		const notAString = 123 as unknown as RetryPolicy["method"];
 		expect(told(failure("status", 503), { method: notAString })).toBe(false);
-		expect(told(failure("status", 503), { method: notAString, hasIdempotencyKey: true })).toBe(
-			true,
-		);
+		expect(told(failure("status", 503), { method: notAString, keyedSend: true })).toBe(true);
 	});
 
 	it("holds a transport failure of the client itself to be final, a nested one included", () => {

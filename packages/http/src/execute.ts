@@ -110,7 +110,7 @@ export const executeFetch = <T>(
 	);
 	// What each attempt sent, for the `POST`/`PATCH` rule of `future.strictRetry`;
 	// written only under the flag.
-	const keyWitness: KeyWitness = { keyed: false };
+	const keyWitness: KeyWitness = { keyed: undefined };
 
 	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
 	// relative URL is resolved by the transport, not here.
@@ -222,7 +222,7 @@ export const executeFetch = <T>(
 				maxRetryDelay,
 				strictRetry: future.strictRetry,
 				// Read when an attempt has failed, from what that attempt sent.
-				get hasIdempotencyKey() {
+				get keyedSend() {
 					return keyWitness.keyed;
 				},
 			};

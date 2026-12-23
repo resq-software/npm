@@ -62,7 +62,8 @@ export interface RetryContext {
 	 * Under `future.strictRetry` it is 4.0's decision instead (see
 	 * {@link FutureOptions.strictRetry}): `true` only for the statuses in
 	 * `DEFAULT_RETRY_STATUSES`, network errors and timeouts, and `false` for a
-	 * `POST` or `PATCH` sent without an idempotency key.
+	 * `POST` or `PATCH` (or any request the client sent with a method that is not
+	 * idempotent) sent without an idempotency key.
 	 */
 	readonly retryableByDefault: boolean;
 	/** Whether the request runs in a browser (a `window` global exists). */
@@ -191,7 +192,11 @@ export interface FutureOptions {
 	 * {@link FetcherOptions.idempotencyKey}, `headers`, the target's
 	 * `originHeaders` or the client's own request step. A redirect hop to another
 	 * origin, which drops the key, counts against it; a hop that becomes a `GET`
-	 * needs none. Without a key, `retryOn` is told `retryableByDefault: false`
+	 * needs none. The method judged is the one each request is sent with: a
+	 * `GET` a client's request step sends as a `POST` is held to the key, and a
+	 * `POST` it sends as a `GET` is not. An attempt that failed before preparing
+	 * any request is judged by the call's own method. Without a key, `retryOn`
+	 * is told `retryableByDefault: false`
 	 * and decides; not even a connection failure is retried, since it does not
 	 * say whether the request arrived. `GET`, `HEAD`, `OPTIONS`, `PUT` and
 	 * `DELETE` keep the rule above.

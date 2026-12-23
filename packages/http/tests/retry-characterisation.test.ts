@@ -981,7 +981,7 @@ describe("retry decision characterisation", () => {
 				retryJitter: "none",
 				maxRetryDelay: Number.POSITIVE_INFINITY,
 				strictRetry: false,
-				hasIdempotencyKey: false,
+				keyedSend: undefined,
 			};
 			decideRetry(error, 0, policy, 0, undefined);
 			return told ?? "final";
