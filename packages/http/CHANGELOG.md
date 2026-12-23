@@ -16,6 +16,24 @@
   limitations under the License.
 -->
 
+## 3.4.0
+
+### Minor Changes
+
+- [#461](https://github.com/resq-software/npm/pull/461) [`6882023`](https://github.com/resq-software/npm/commit/68820236f808f14dc165c624909df67604162b99) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add `getResponse`, `postResponse`, `putResponse`, `patchResponse`, `delResponse`, `optionsResponse` and `headResponse`, which resolve to a `FetcherResponse` with the data, the final status and headers, the redacted request and final URLs, whether a redirect was followed, the call's duration, its attempts and its trace ID
+
+- [#465](https://github.com/resq-software/npm/pull/465) [`f0bbb3d`](https://github.com/resq-software/npm/commit/f0bbb3d42c8d07c3115e8c8f24f9f783ecd0a25e) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add makeFetcher, a client whose defaults merge into every call per option, so a call cannot lift the defaults' host lists, redaction names or future flags
+
+- [#462](https://github.com/resq-software/npm/pull/462) [`4bede2c`](https://github.com/resq-software/npm/commit/4bede2c47292813172a134b697ed26f9e2d7a63b) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add the responseType option to read a 2xx body as JSON, text, bytes or not at all, typed per literal on every verb
+
+- [#463](https://github.com/resq-software/npm/pull/463) [`6bbcfca`](https://github.com/resq-software/npm/commit/6bbcfca37a23a835884b382cc8c3b66eb32e770e) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add headers to status errors: an allow-list of response headers, such as etag and location, with the URLs in location and link redacted
+
+### Patch Changes
+
+- [#457](https://github.com/resq-software/npm/pull/457) [`37d63fe`](https://github.com/resq-software/npm/commit/37d63feeee43535a88e35e41f9cf800ba48dae7a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Read every option once per run, before a `baseUrl` function is called, so a getter or a `baseUrl` function that changes the options can no longer swap the `signal`, a hook, the headers or the schema after pre-flight checked them, or clear the host lists before a redirect hop is checked
+
+- [#458](https://github.com/resq-software/npm/pull/458) [`d28a61c`](https://github.com/resq-software/npm/commit/d28a61c9714c526df20966c50897f6048f2f246b) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Refuse under `future.strictUrls` an http(s) URL with whitespace or a control character before or inside its scheme as `invalid-url`, instead of joining it onto the base URL as a path
+
 ## 3.3.0
 
 ### Minor Changes
