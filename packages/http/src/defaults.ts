@@ -345,6 +345,8 @@ const CHECKS: { readonly [Name in DefaultName]: (value: unknown) => unknown } = 
 	onError: (value) => keepUnless(findInvalidHook("onError", value), value),
 	onAttemptError: (value) => keepUnless(findInvalidHook("onAttemptError", value), value),
 	onRetry: (value) => keepUnless(findInvalidHook("onRetry", value), value),
+	onAttempt: (value) => keepUnless(findInvalidHook("onAttempt", value), value),
+	onSettled: (value) => keepUnless(findInvalidHook("onSettled", value), value),
 	respectRetryAfter: (value) => {
 		if (typeof value === "boolean") return value;
 		throw refusal(`Invalid option "respectRetryAfter": expected a boolean, got ${kindOf(value)}`);
@@ -546,7 +548,7 @@ const combineSignals = (
  * - `headers` merge with names compared ignoring case, and `originHeaders` per
  *   origin; the call wins a clash.
  * - `future` flags turn on when either side turns them on.
- * - `onAttemptError` and `onRetry` compose: the default's runs first, then the
+ * - `onAttempt`, `onAttemptError`, `onRetry` and `onSettled` compose: the default's runs first, then the
  *   call's (see `composeObservers`); the default's own function runs once.
  *   `onError` composes too when the merged `future` has `terminalOnError`, under
  *   which it follows the hook rules; otherwise the call's replaces the default's.
@@ -595,8 +597,10 @@ export const mergeDefaults = <O extends object>(
 			case "originHeaders":
 				return mergeOriginHeaders(fallback as Readonly<Record<string, HeaderRecord>>, own);
 			// The same function as the default's runs once, not twice.
+			case "onAttempt":
 			case "onAttemptError":
 			case "onRetry":
+			case "onSettled":
 				return typeof own === "function" && own !== fallback
 					? composeObservers(fallback as Observer, own as Observer)
 					: own;
