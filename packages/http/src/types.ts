@@ -356,8 +356,12 @@ export interface FutureOptions {
 	 * - A hop to a scheme other than `http` or `https` fails as `redirect-refused`
 	 *   before it is sent.
 	 * - A `FetchHttpClient.RequestInit` with `redirect: "error"` or `"manual"`
-	 *   keeps its meaning: the request is left to the transport, which does not
-	 *   follow.
+	 *   keeps its meaning on every call: the request is left to the transport,
+	 *   and no hop is followed (the first request is still checked and
+	 *   prepared). `"manual"` ends as a `status` failure for the 3xx; `"error"`
+	 *   as the transport's failure, which is retried. This holds with host lists,
+	 *   origin-scoped headers or an idempotency key too, where without the flag
+	 *   the fetcher replaces that `redirect` and follows.
 	 * - A client that fails on non-2xx responses (`HttpClient.filterStatusOk`)
 	 *   now fails on every redirect, which reaches it before the fetcher can
 	 *   follow it.
