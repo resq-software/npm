@@ -120,6 +120,7 @@ export const executeFetch = <T>(
 		originEntries,
 		hasHostLists(options),
 		idempotencyKey !== undefined,
+		future.checkedRedirects,
 	);
 	// What each attempt sent, for the `POST`/`PATCH` rule of `future.strictRetry`;
 	// written only under the flag.
@@ -222,6 +223,7 @@ export const executeFetch = <T>(
 				strictRetry: future.strictRetry,
 				keyWitness,
 				bodyFreeMessages: future.bodyFreeMessages,
+				checkedRedirects: future.checkedRedirects,
 				// Under `future.terminalOnError` a schema failure inside the retry cycle
 				// is not reported: `onError` fires once, for the failure the call ends with.
 				onError: future.terminalOnError ? undefined : onError,

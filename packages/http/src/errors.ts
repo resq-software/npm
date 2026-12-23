@@ -163,6 +163,11 @@ export interface FetcherErrorMetadata {
 	readonly received?: number | undefined;
 	/** On a `too-large` failure, where `received` came from. */
 	readonly source?: FetcherErrorSizeSource | undefined;
+	/**
+	 * Under `future.checkedRedirects`, on a `redirect-limit` failure: where the
+	 * redirect not followed pointed, absolute and redacted like the request URL.
+	 */
+	readonly location?: string | undefined;
 }
 
 /**
@@ -204,6 +209,7 @@ export interface FetcherErrorSafeJSON {
 	readonly limit?: number;
 	readonly received?: number;
 	readonly source?: FetcherErrorSizeSource;
+	readonly location?: string;
 }
 
 /**
@@ -355,6 +361,7 @@ const copyBodyFree = (error: FetcherError, copying: Set<FetcherError>): FetcherE
 				limit: error.limit,
 				received: error.received,
 				source: error.source,
+				location: error.location,
 			},
 		),
 	);
@@ -533,6 +540,14 @@ export class FetcherValidationError extends Error {
  *   when `source` is `content-length` (no byte was read), or the bytes read when
  *   reading stopped, `stream` (the limit plus at most the chunk that crossed it).
  * @property source - On a `too-large` failure, where `received` came from.
+ * @property location - Under `future.checkedRedirects`, on a `redirect-limit`
+ *   failure: where the redirect the fetcher did not follow pointed, resolved
+ *   against the request's URL and redacted like {@link url} (userinfo, sensitive
+ *   and `redactedQueryParams` values). With `maxRedirects: 0` it is the redirect
+ *   to handle by hand; a value a redaction replaced cannot be followed. Its
+ *   target passed the checks a hop gets (http(s), the host lists). **The
+ *   server chose it**: a token in its path, or nested inside a parameter's
+ *   value, is not redacted, so treat it as sensitive in logs.
  */
 export class FetcherError extends Error {
 	readonly _tag = "FetcherError" as const;
@@ -549,6 +564,7 @@ export class FetcherError extends Error {
 	public readonly limit?: number;
 	public readonly received?: number;
 	public readonly source?: FetcherErrorSizeSource;
+	public readonly location?: string;
 
 	constructor(
 		message: string,
@@ -594,6 +610,9 @@ export class FetcherError extends Error {
 		if (metadata?.source !== undefined) {
 			this.source = metadata.source;
 		}
+		if (metadata?.location !== undefined) {
+			this.location = metadata.location;
+		}
 		Object.setPrototypeOf(this, FetcherError.prototype);
 	}
 
@@ -627,6 +646,7 @@ export class FetcherError extends Error {
 			...(this.limit === undefined ? {} : { limit: this.limit }),
 			...(this.received === undefined ? {} : { received: this.received }),
 			...(this.source === undefined ? {} : { source: this.source }),
+			...(this.location === undefined ? {} : { location: this.location }),
 		};
 	}
 

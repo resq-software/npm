@@ -338,6 +338,38 @@ export interface FutureOptions {
 	 *   `invalid-option`; `deadline: Infinity` does not count.
 	 */
 	readonly boundedDefaults?: boolean;
+	/**
+	 * Applies 4.0's redirect handling. Outside browser pages and workers (where
+	 * neither `window` nor `location` exists) the fetcher follows every redirect
+	 * itself, as it already does when host lists, origin-scoped headers or an
+	 * idempotency key are set:
+	 *
+	 * - `maxRedirects` applies to every call, and one redirect more fails the call
+	 *   as a final `redirect-limit` failure (`rejected`, never retried, `retryOn`
+	 *   not asked) instead of the transport's own error, which was retried.
+	 * - A client that never followed redirects (a Node `http` client, a test mock)
+	 *   now follows them. `maxRedirects: 0` keeps redirects for handling by hand.
+	 * - A `redirect-limit` failure carries {@link FetcherError.location}: where the
+	 *   redirect it did not follow pointed, redacted like the request URL. A
+	 *   redirect whose target a hop could not go to (another scheme, a host the
+	 *   host lists refuse) fails as `redirect-refused` instead, without one.
+	 * - A hop to a scheme other than `http` or `https` fails as `redirect-refused`
+	 *   before it is sent.
+	 * - A `FetchHttpClient.RequestInit` with `redirect: "error"` or `"manual"`
+	 *   keeps its meaning: the request is left to the transport, which does not
+	 *   follow.
+	 * - A client that fails on non-2xx responses (`HttpClient.filterStatusOk`)
+	 *   now fails on every redirect, which reaches it before the fetcher can
+	 *   follow it.
+	 * - A cross-origin hop drops `Authorization`, `Proxy-Authorization`, `Cookie`
+	 *   and `baggage`, as Effect's redirect follower does; other headers go to
+	 *   every hop. A `fetch` that follows drops only `Authorization`.
+	 * - Effect opens one client span per hop.
+	 *
+	 * In a page the browser's own following is kept: a manual redirect is opaque
+	 * there, and the browser sets the limit.
+	 */
+	readonly checkedRedirects?: boolean;
 }
 
 /**
@@ -634,7 +666,9 @@ export interface FetcherOptions<T = unknown> {
 	baseUrl?: BaseUrl;
 	/**
 	 * Most redirects followed when the fetcher follows them itself (see
-	 * {@link originHeaders}, {@link allowedHosts}); one more fails the call. A
+	 * {@link originHeaders}, {@link allowedHosts}, and
+	 * {@link FutureOptions.checkedRedirects}, under which it follows every
+	 * redirect outside browser pages); one more fails the call. A
 	 * non-negative integer; defaults to `20`, the Fetch standard's limit. `0`
 	 * fails on any redirect.
 	 */
@@ -671,9 +705,10 @@ export interface FetcherOptions<T = unknown> {
 	 * 4.0's retry rule, `terminalOnError` 4.0's `onError` (once per failed
 	 * call, following the hook rules), `bodyFreeMessages` 4.0's error text
 	 * (no upstream body in messages or serialised errors), `strictBody`
-	 * 4.0's request-body rules (sent as written, or refused), and
-	 * `boundedDefaults` 4.0's defaults (size limits, jittered and capped
-	 * backoff, no endless retries); see {@link FutureOptions}. Checked and read once in
+	 * 4.0's request-body rules (sent as written, or refused), `boundedDefaults`
+	 * 4.0's defaults (size limits, jittered and capped backoff, no endless
+	 * retries), and `checkedRedirects` 4.0's redirect handling (every redirect
+	 * followed and checked outside browser pages); see {@link FutureOptions}. Checked and read once in
 	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
 	 * may hold nothing but flags) or a getter that throws fails with
 	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in

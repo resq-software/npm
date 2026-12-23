@@ -236,6 +236,29 @@ export const clientForMode = (
 };
 
 /**
+ * The mode an attempt under `future.checkedRedirects` uses: `follow` gives way to
+ * `transport` when the caller's `FetchHttpClient.RequestInit` asks `fetch` not to
+ * follow (`redirect: "error"` or `"manual"`), so that choice keeps its meaning
+ * and no hop is followed by anyone. A `RequestInit` whose `redirect` cannot be
+ * read asks nothing.
+ *
+ * @internal
+ */
+export const honouringRequestInit = (mode: RedirectMode): Effect.Effect<RedirectMode> =>
+	mode !== "follow"
+		? Effect.succeed(mode)
+		: Effect.map(Effect.serviceOption(FetchHttpClient.RequestInit), (provided) => {
+				if (Option.isNone(provided)) return mode;
+				let redirect: unknown;
+				try {
+					redirect = provided.value.redirect;
+				} catch {
+					return mode;
+				}
+				return redirect === "error" || redirect === "manual" ? "transport" : mode;
+			});
+
+/**
  * Sends `request` through `client` under `mode`.
  *
  * Outside `transport` mode, `fetch` is asked not to follow redirects
@@ -244,7 +267,9 @@ export const clientForMode = (
  * caller's `RequestInit.headers` are moved onto the request (its own headers
  * still win): the transport would otherwise add them to every hop, `Authorization`
  * included, even after a hop leaves the origin, where the follower strips the
- * request's credentials.
+ * request's credentials. Their names join the redacted header names while the
+ * request is sent: only the transport saw them before, so a span attribute or
+ * error that names request headers must not show their values.
  *
  * Clients that are not fetch-based ignore `RequestInit`; Node's `http` client
  * never followed redirects, so in `follow` mode it now follows them, checked.
@@ -257,16 +282,20 @@ export const executeWithRedirectMode = <E, R>(
 	if (mode === "transport") return client.execute(request);
 	return Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (provided) => {
 		const { headers: initHeaders, ...init } = Option.getOrElse(provided, (): RequestInit => ({}));
-		const outgoing =
-			initHeaders === undefined
-				? request
-				: HttpClientRequest.setHeaders(
-						request,
-						Headers.merge(Headers.fromInput(initHeaders as Headers.Input), request.headers),
-					);
-		return Effect.provideService(client.execute(outgoing), FetchHttpClient.RequestInit, {
-			...init,
-			redirect: "manual",
+		const manual: RequestInit = { ...init, redirect: "manual" };
+		if (initHeaders === undefined) {
+			return Effect.provideService(client.execute(request), FetchHttpClient.RequestInit, manual);
+		}
+		const moved = Headers.fromInput(initHeaders as Headers.Input);
+		const outgoing = HttpClientRequest.setHeaders(request, Headers.merge(moved, request.headers));
+		return Effect.gen(function* () {
+			const names = yield* Headers.CurrentRedactedNames;
+			return yield* client
+				.execute(outgoing)
+				.pipe(
+					Effect.provideService(FetchHttpClient.RequestInit, manual),
+					Effect.provideService(Headers.CurrentRedactedNames, [...names, ...Object.keys(moved)]),
+				);
 		});
 	});
 };
