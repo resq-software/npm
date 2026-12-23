@@ -200,6 +200,59 @@ describe("future.strictUrls: inputs that name no other scheme", () => {
 	});
 });
 
+describe("future.strictUrls: an http(s) URL behind whitespace or a control character", () => {
+	const hidden = (input: string) =>
+		`Invalid URL ${JSON.stringify(input)}: whitespace or a control character comes before or inside its http(s) scheme`;
+
+	it.each([
+		" https://other.test/x",
+		"\thttps://other.test/x",
+		"\u0000http://other.test/x",
+		"\r\nHTTPS://other.test/x",
+		"ht\ttps://other.test/x",
+		"https\n://other.test/x",
+	])("is refused as an invalid URL: %j", async (input) => {
+		const result = await run(input, { baseUrl: ORIGIN, future: ON, retries: 2 });
+
+		const error = failureOf(result.exit);
+		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-url", attempt: 1 });
+		expect(error.message).toBe(hidden(input));
+		expect(result.requests).toHaveLength(0);
+		expect(result.seen).toEqual([error]);
+	});
+
+	it("redacts the input it quotes", async () => {
+		const input = " https://other.test/x?token=PRIVATE-TOKEN-TEXT";
+
+		const error = failureOf((await run(input, { baseUrl: ORIGIN, future: ON })).exit);
+
+		expect(error.reason).toBe("invalid-url");
+		expect(error.message).not.toContain("PRIVATE-TOKEN-TEXT");
+		expect(error.url).not.toContain("PRIVATE-TOKEN-TEXT");
+	});
+
+	it("is refused in a browser page, where the transport would read it as absolute", async () => {
+		const result = await inPage(() => run(" https://other.test/x", { future: ON }));
+
+		expect(failureOf(result.exit)).toMatchObject({ kind: "rejected", reason: "invalid-url" });
+		expect(result.requests).toHaveLength(0);
+	});
+
+	it("is joined onto the base as a path without the flag, as before", async () => {
+		const { exit, requests } = await run(" https://other.test/x", { baseUrl: ORIGIN });
+
+		expect(Exit.isSuccess(exit)).toBe(true);
+		expect(requests.map((request) => new URL(request.url).origin)).toEqual([ORIGIN]);
+	});
+
+	it("leaves an http(s) URL with nothing before its scheme alone", async () => {
+		const { exit, requests } = await run("https:other.test/x", { baseUrl: ORIGIN, future: ON });
+
+		expect(Exit.isSuccess(exit)).toBe(true);
+		expect(requests.map((request) => new URL(request.url).href)).toEqual(["https://other.test/x"]);
+	});
+});
+
 describe("future.strictUrls: on a server without a base URL", () => {
 	it.each([
 		["without the flag", {}],

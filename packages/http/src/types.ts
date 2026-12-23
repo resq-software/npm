@@ -381,7 +381,11 @@ export interface FutureOptions {
 	 * spaces and control characters, and any tab or newline, are ignored, and
 	 * letters are matched in any case. So `users:search` and `localhost:8080`
 	 * name a scheme; write a relative path with a colon in its first segment as
-	 * `./users:search` or `/users:search`. The options are checked first.
+	 * `./users:search` or `/users:search`. An http(s) URL with whitespace or a
+	 * control character before or inside its scheme (`" https://x.test/"`)
+	 * fails as `invalid-url`: the URL parser reads it as absolute, but without
+	 * the flag a server joins it onto the base as a path. The options are
+	 * checked first.
 	 */
 	readonly strictUrls?: boolean;
 }
