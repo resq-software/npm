@@ -99,6 +99,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
 | `signal` | `AbortSignal` | -- | Cancels the call when it fires (see [Cancellation](#cancellation)) |
 | `bodyType` | `"json" \| "text" \| "form" \| "raw" \| "urlencoded"` | `"json"` | Request body encoding (see [Request bodies](#request-bodies)). A body the type does not send fails fast |
+| `responseType` | `"json" \| "text" \| "bytes" \| "void"` | `"json"` | How a `2xx` body is read: parsed as JSON, decoded as text, kept as bytes, or not read (see [Response types](#response-types)) |
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
@@ -235,6 +236,29 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 - A response with no body (a `HEAD` response, `204`, `205`, `304`) reads as empty under any limit, `0` included.
 - Both accept a non-negative integer, or `Infinity` (the default). Anything else fails pre-flight as `rejected` with reason `invalid-option`.
 - With neither option set, bodies are read whole and parsed as before (without `future.boundedDefaults`; under it, the 10 MiB and 64 KiB defaults apply).
+
+### Response types
+
+`responseType` says how a `2xx` body is read. A status failure's body is read as before, whatever it says.
+
+```ts
+const csv = get("https://api.example.com/export.csv", { responseType: "text" }); // Effect<string, ...>
+const image = get("https://cdn.example.com/a.png", { responseType: "bytes" }); // Effect<Uint8Array, ...>
+const ack = post("https://api.example.com/events", event, { responseType: "void" }); // Effect<void, ...>
+```
+
+| Value | Result | Empty body |
+| --- | --- | --- |
+| `"json"` (default) | The parsed JSON; a body that is not JSON fails as `parse` | `null` |
+| `"text"` | A string, decoded with the `Content-Type`'s `charset` when `TextDecoder` knows the label, as UTF-8 otherwise | `""` |
+| `"bytes"` | A `Uint8Array` of its own, exactly the body's length | an empty array |
+| `"void"` | `undefined`; the body is not read | `undefined` |
+
+- `"json"`, `"text"` and `"bytes"` read within `maxResponseBytes`, and a larger body fails as `too-large` as before. `"void"` reads nothing, so the limit does not apply: a fetch body is cancelled at once, and on any other `HttpClient` backend the body goes when the attempt ends, as every response does.
+- `"text"` drops a leading byte-order mark and replaces malformed bytes. An unknown, empty or `replacement` label falls back to UTF-8.
+- A `schema` validates the value read: the parsed JSON, the string, the bytes or `undefined`. A schema's type is the call's type, so `get(url, { responseType: "text", schema: Schema.NumberFromString })` is an `Effect<number, ...>`.
+- With a literal `responseType` and no schema, every verb, `fetcher()` and the `*Response` verbs type the result as the type reads it. An explicit type argument (`get<User>(url, { responseType: "text" })`) is an unchecked assertion, as without the option. `headResponse()`'s `data` stays `undefined`.
+- Any other value fails pre-flight as `rejected` with reason `invalid-option`, before anything is sent.
 
 ### Opting into 4.0
 

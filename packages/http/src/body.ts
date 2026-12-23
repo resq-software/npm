@@ -45,6 +45,12 @@ export interface BodyLimit {
 	 * - `truncate`: stop and keep the first `maxBytes` bytes.
 	 */
 	readonly overflow: "fail" | "truncate";
+	/**
+	 * Whether the bytes must be a buffer of their own. A body read in one chunk is
+	 * otherwise that chunk, which the stream may share (a teed body's branches
+	 * get the same chunks) or view inside a larger buffer.
+	 */
+	readonly owned?: boolean;
 }
 
 /** A body that went over a `fail` limit. */
@@ -117,9 +123,9 @@ const unreadable = (
 		reason: new HttpClientError.DecodeError({ request: response.request, response, cause }),
 	});
 
-const concat = (chunks: ReadonlyArray<Uint8Array>, length: number): Uint8Array => {
+const concat = (chunks: ReadonlyArray<Uint8Array>, length: number, owned: boolean): Uint8Array => {
 	const [only] = chunks;
-	if (chunks.length === 1 && only !== undefined) return only;
+	if (chunks.length === 1 && only !== undefined) return owned ? only.slice() : only;
 	const bytes = new Uint8Array(length);
 	let offset = 0;
 	for (const chunk of chunks) {
@@ -199,10 +205,47 @@ export const readBody = (
 			Effect.flatMap(() =>
 				over && limit.overflow === "fail"
 					? Effect.fail(new BodyTooLarge(limit.maxBytes, received, "stream"))
-					: Effect.succeed({ bytes: concat(chunks, kept), truncated: over }),
+					: Effect.succeed({
+							bytes: concat(chunks, kept, limit.owned === true),
+							truncated: over,
+						}),
 			),
 		);
 	});
+
+/** The `charset` parameter of a `Content-Type`, unquoted; `undefined` when it has none. */
+const charsetOf = (contentType: string | undefined): string | undefined => {
+	if (contentType === undefined) return undefined;
+	for (const parameter of contentType.split(";").slice(1)) {
+		const equals = parameter.indexOf("=");
+		if (equals === -1 || parameter.slice(0, equals).trim().toLowerCase() !== "charset") continue;
+		const value = parameter.slice(equals + 1).trim();
+		return value.length >= 2 && value.startsWith('"') && value.endsWith('"')
+			? value.slice(1, -1)
+			: value;
+	}
+	return undefined;
+};
+
+/**
+ * A `2xx` body as text for `responseType: "text"`: decoded with the charset its
+ * `Content-Type` names when `TextDecoder` knows the label, and as UTF-8
+ * otherwise (an empty, unknown or `replacement` label included), a leading
+ * byte-order mark dropped and malformed bytes replaced.
+ */
+export const decodeText = (bytes: Uint8Array, contentType: string | undefined): string => {
+	const label = charsetOf(contentType);
+	let decoder: TextDecoder | undefined;
+	if (label !== undefined && label !== "") {
+		try {
+			decoder = new TextDecoder(label);
+		} catch {
+			// Not a label TextDecoder knows: UTF-8, as for no label.
+			decoder = undefined;
+		}
+	}
+	return (decoder ?? new TextDecoder()).decode(bytes);
+};
 
 /**
  * A body as text, decoded as Effect's `text` decodes it: UTF-8, a leading

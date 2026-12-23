@@ -27,7 +27,7 @@
 
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from "effect/http";
-import { BodyTooLarge, bodyText, readBody } from "./body.js";
+import { BodyTooLarge, bodyText, decodeText, readBody } from "./body.js";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
 import {
 	asBodyFree,
@@ -37,7 +37,8 @@ import {
 	statusMessage,
 	VALIDATION_FAILED_MESSAGE,
 } from "./errors.js";
-import type { ValidationMode } from "./options.js";
+import type { ResponseType, ValidationMode } from "./options.js";
+import { releaseBody } from "./redirect.js";
 import { resolveTraceId } from "./tracing.js";
 import type { SyncSchema } from "./types.js";
 import { collectValidationIssues } from "./validation-issues.js";
@@ -125,6 +126,8 @@ export interface BodyLimits {
 	 * happened instead of quoting the body.
 	 */
 	readonly bodyFreeMessages: boolean;
+	/** `responseType`: how a `2xx` body is read; a non-2xx body is read as before. */
+	readonly responseType: ResponseType;
 }
 
 /** JSON as Effect's `json` reads it: an empty body is `null`. Throws when it is not JSON. */
@@ -248,9 +251,18 @@ export const parseResponse = Effect.fnUntraced(function* (
 		);
 	}
 
+	const { responseType } = limits;
+	// Not read at all. A fetch body is cancelled now; any other backend's goes when
+	// the attempt's scope closes, as every response does.
+	if (responseType === "void") {
+		yield* releaseBody(response);
+		return undefined;
+	}
+
 	const read = yield* readBody(response, {
 		maxBytes: limits.maxResponseBytes,
 		overflow: "fail",
+		owned: responseType === "bytes",
 	}).pipe(
 		Effect.catch((error) =>
 			error instanceof BodyTooLarge
@@ -279,6 +291,9 @@ export const parseResponse = Effect.fnUntraced(function* (
 					),
 		),
 	);
+
+	if (responseType === "bytes") return read.bytes;
+	if (responseType === "text") return decodeText(read.bytes, response.headers["content-type"]);
 
 	const text = bodyText(read);
 	return yield* Effect.try({

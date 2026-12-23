@@ -36,13 +36,22 @@ import type {
 	QueryParams,
 	RawBody,
 	RequestBody,
+	ResponseData,
 	SyncSchema,
+	TypedResponseType,
 	UrlEncodedBody,
 } from "./types.js";
 
 //#region Public API
 
 // --- Overloaded function signatures for type safety with effect/Schema ---
+
+export function fetcher<R extends TypedResponseType>(
+	input: string,
+	method: "GET",
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -62,6 +71,14 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function fetcher<R extends TypedResponseType>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+	body?: RequestBody,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function fetcher<T = unknown>(
 	input: string,
 	method: "POST" | "PUT" | "PATCH",
@@ -81,6 +98,17 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	FetcherError | FetcherValidationError,
 	HttpClient.HttpClient
 >;
+
+export function fetcher<R extends TypedResponseType>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "raw";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+	body?: RawBody,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -102,6 +130,17 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function fetcher<R extends TypedResponseType>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "urlencoded";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+	body?: UrlEncodedBody,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function fetcher<T = unknown>(
 	input: string,
 	method: "POST" | "PUT" | "PATCH",
@@ -121,6 +160,13 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	FetcherError | FetcherValidationError,
 	HttpClient.HttpClient
 >;
+
+export function fetcher<R extends TypedResponseType>(
+	input: string,
+	method: "DELETE" | "OPTIONS" | "HEAD",
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -199,6 +245,12 @@ export function fetcher<T = unknown>(
 	return dataOf(runFetch(input, method, options, params, body));
 }
 
+export function get<R extends TypedResponseType>(
+	url: string,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function get<T = unknown>(
 	url: string,
 	options?: FetcherOptions<T>,
@@ -232,6 +284,13 @@ export function get<T = unknown>(url: string, options?: FetcherOptions<T>, param
 	return fetcher<T>(url, "GET", options, params);
 }
 
+export function post<R extends TypedResponseType>(
+	url: string,
+	body: RequestBody | undefined,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function post<T = unknown>(
 	url: string,
 	body?: RequestBody,
@@ -250,6 +309,16 @@ export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function post<R extends TypedResponseType>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "raw";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function post<T = unknown>(
 	url: string,
 	body: RawBody,
@@ -267,6 +336,16 @@ export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	FetcherError | FetcherValidationError,
 	HttpClient.HttpClient
 >;
+
+export function post<R extends TypedResponseType>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "urlencoded";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function post<T = unknown>(
 	url: string,
@@ -304,6 +383,13 @@ export function post<T = unknown>(
 	return dataOf(runFetch(url, "POST", options, params, body));
 }
 
+export function put<R extends TypedResponseType>(
+	url: string,
+	body: RequestBody | undefined,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function put<T = unknown>(
 	url: string,
 	body?: RequestBody,
@@ -322,6 +408,16 @@ export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function put<R extends TypedResponseType>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "raw";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function put<T = unknown>(
 	url: string,
 	body: RawBody,
@@ -339,6 +435,16 @@ export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	FetcherError | FetcherValidationError,
 	HttpClient.HttpClient
 >;
+
+export function put<R extends TypedResponseType>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "urlencoded";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function put<T = unknown>(
 	url: string,
@@ -371,6 +477,13 @@ export function put<T = unknown>(
 	return dataOf(runFetch(url, "PUT", options, params, body));
 }
 
+export function patch<R extends TypedResponseType>(
+	url: string,
+	body: RequestBody | undefined,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function patch<T = unknown>(
 	url: string,
 	body?: RequestBody,
@@ -389,6 +502,16 @@ export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function patch<R extends TypedResponseType>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "raw";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function patch<T = unknown>(
 	url: string,
 	body: RawBody,
@@ -406,6 +529,16 @@ export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	FetcherError | FetcherValidationError,
 	HttpClient.HttpClient
 >;
+
+export function patch<R extends TypedResponseType>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly bodyType: "urlencoded";
+		readonly responseType: R;
+	},
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function patch<T = unknown>(
 	url: string,
@@ -438,6 +571,12 @@ export function patch<T = unknown>(
 	return dataOf(runFetch(url, "PATCH", options, params, body));
 }
 
+export function del<R extends TypedResponseType>(
+	url: string,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
 export function del<T = unknown>(
 	url: string,
 	options?: FetcherOptions<T>,
@@ -461,6 +600,12 @@ export function del<S extends SyncSchema<Schema.Schema.Type<S>>>(
 export function del<T = unknown>(url: string, options?: FetcherOptions<T>, params?: QueryParams) {
 	return fetcher<T>(url, "DELETE", options, params);
 }
+
+export function options<R extends TypedResponseType>(
+	url: string,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function options<T = unknown>(
 	url: string,
@@ -490,6 +635,12 @@ export function options<T = unknown>(
 ) {
 	return fetcher<T>(url, "OPTIONS", options, params);
 }
+
+export function head<R extends TypedResponseType>(
+	url: string,
+	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	params?: QueryParams,
+): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function head<T = unknown>(
 	url: string,

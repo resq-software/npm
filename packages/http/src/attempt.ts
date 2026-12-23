@@ -37,7 +37,7 @@ import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
 import { asBodyFree, bodyFreeCopy, FetcherError, type FetcherErrorReason } from "./errors.js";
 import type { KeyWitness } from "./idempotency.js";
 import { redactUrlWithPatterns } from "./observability.js";
-import type { ValidationMode } from "./options.js";
+import type { ResponseType, ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
 import {
 	clientForMode,
@@ -89,6 +89,8 @@ export interface AttemptPlan<T> {
 	readonly maxResponseBytes: number;
 	/** Most bytes of a non-2xx body to read for the error; the rest is cancelled. */
 	readonly maxErrorBodyBytes: number;
+	/** How a `2xx` body is read: `responseType`, read once in pre-flight. */
+	readonly responseType: ResponseType;
 	readonly schema: SyncSchema<T> | undefined;
 	/** How the schema reports a rejected body: the first issue, or all of them. */
 	readonly validationErrors: ValidationMode;
@@ -351,6 +353,7 @@ const attemptOnce = <T>(
 							maxResponseBytes: plan.maxResponseBytes,
 							maxErrorBodyBytes: plan.maxErrorBodyBytes,
 							bodyFreeMessages: plan.bodyFreeMessages,
+							responseType: plan.responseType,
 						});
 						// Read once the body is: `toWeb` stops a collected wrapper from
 						// aborting its request, which the attempt's scope does anyway.
