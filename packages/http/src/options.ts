@@ -261,7 +261,11 @@ export const resolveTracing = (options: {
 export type ResolvedFuture = { readonly [Flag in keyof Required<FutureOptions>]: boolean };
 
 /** Every flag off: the option left out, or an empty object. */
-const FUTURE_OFF: ResolvedFuture = Object.freeze({ strictRetry: false, terminalOnError: false });
+const FUTURE_OFF: ResolvedFuture = Object.freeze({
+	strictRetry: false,
+	terminalOnError: false,
+	bodyFreeMessages: false,
+});
 
 /**
  * The keys `FetcherOptions.future` accepts, in the order its message lists them.
@@ -271,6 +275,7 @@ const FUTURE_OFF: ResolvedFuture = Object.freeze({ strictRetry: false, terminalO
 const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"strictRetry",
 	"terminalOnError",
+	"bodyFreeMessages",
 ]);
 
 /** A refused flag value as the message names it: by type, never its text. */
@@ -345,9 +350,15 @@ export const resolveFuture = (options: {
 	if (!strictRetry.ok) return strictRetry;
 	const terminalOnError = readFlag(value, "terminalOnError", expected);
 	if (!terminalOnError.ok) return terminalOnError;
+	const bodyFreeMessages = readFlag(value, "bodyFreeMessages", expected);
+	if (!bodyFreeMessages.ok) return bodyFreeMessages;
 	return {
 		ok: true,
-		future: Object.freeze({ strictRetry: strictRetry.on, terminalOnError: terminalOnError.on }),
+		future: Object.freeze({
+			strictRetry: strictRetry.on,
+			terminalOnError: terminalOnError.on,
+			bodyFreeMessages: bodyFreeMessages.on,
+		}),
 	};
 };
 

@@ -38,6 +38,14 @@ describe("future option type", () => {
 		get(URL, { future: flags });
 	});
 
+	it("accepts bodyFreeMessages as a boolean, alone or with the other flags", () => {
+		get(URL, { future: { bodyFreeMessages: true } });
+		get(URL, { future: { bodyFreeMessages: false } });
+		get(URL, { future: { strictRetry: true, terminalOnError: true, bodyFreeMessages: true } });
+		const flags: FutureOptions = { bodyFreeMessages: true };
+		get(URL, { future: flags });
+	});
+
 	it("accepts terminalOnError as a boolean, alone or with strictRetry", () => {
 		get(URL, { future: { terminalOnError: true } });
 		get(URL, { future: { terminalOnError: false } });
@@ -51,6 +59,8 @@ describe("future option type", () => {
 		get(URL, { future: { strictRetry: "true" } });
 		// @ts-expect-error: terminalOnError is a boolean.
 		get(URL, { future: { terminalOnError: 1 } });
+		// @ts-expect-error: bodyFreeMessages is a boolean.
+		get(URL, { future: { bodyFreeMessages: "yes" } });
 		// @ts-expect-error: the option is an object, not a boolean.
 		get(URL, { future: true });
 		// @ts-expect-error: an unknown flag is refused (and at run time too).
@@ -62,6 +72,7 @@ describe("future option type", () => {
 		expectTypeOf<FutureOptions>().toEqualTypeOf<{
 			readonly strictRetry?: boolean;
 			readonly terminalOnError?: boolean;
+			readonly bodyFreeMessages?: boolean;
 		}>();
 	});
 });

@@ -234,25 +234,124 @@ export interface FetcherValidationErrorSafeJSON {
 export const VALIDATION_FAILED_MESSAGE = "Response validation failed";
 
 /**
+ * The message of a `status` failure that quotes no body: `HTTP 503`.
+ *
+ * @internal
+ */
+export const statusMessage = (status: number | undefined): string =>
+	status === undefined ? "HTTP error" : `HTTP ${status}`;
+
+/**
+ * The message of a `parse` failure that quotes no body: `Response is not valid
+ * JSON (status 200, content-type text/html)`, naming what it knows.
+ *
+ * @internal
+ */
+export const parseMessage = (
+	status: number | undefined,
+	contentType: string | undefined,
+): string => {
+	const details = [
+		status === undefined ? undefined : `status ${status}`,
+		contentType === undefined ? undefined : `content-type ${contentType}`,
+	].filter((detail): detail is string => detail !== undefined);
+	return details.length === 0
+		? "Response is not valid JSON"
+		: `Response is not valid JSON (${details.join(", ")})`;
+};
+
+/**
  * A message for `error` without body text. Only `status` and `parse` messages
  * quote the body, so only those are rebuilt, from the status and content type.
  */
 const safeMessage = (error: FetcherError): string => {
 	switch (error.kind) {
 		case "status":
-			return error.status === undefined ? "HTTP error" : `HTTP ${error.status}`;
-		case "parse": {
-			const details = [
-				error.status === undefined ? undefined : `status ${error.status}`,
-				error.contentType === undefined ? undefined : `content-type ${error.contentType}`,
-			].filter((detail): detail is string => detail !== undefined);
-			return details.length === 0
-				? "Response is not valid JSON"
-				: `Response is not valid JSON (${details.join(", ")})`;
-		}
+			return statusMessage(error.status);
+		case "parse":
+			return parseMessage(error.status, error.contentType);
 		default:
 			return error.message;
 	}
+};
+
+/**
+ * Makes `error` serialise as its `toSafeJSON()`, as every error does in 4.0,
+ * for a call made with `future.bodyFreeMessages`. The `toJSON` it adds is an own
+ * property that is not enumerable, so it is no field of the error: `Object.keys`
+ * and spreads leave it out. Called on an error the fetcher has just built,
+ * before anything else can see it. Calling it again changes nothing.
+ *
+ * @returns `error`, for chaining.
+ * @internal
+ */
+export const asBodyFree = <E extends FetcherError | FetcherValidationError>(error: E): E => {
+	if (!Object.hasOwn(error, "toJSON")) {
+		Object.defineProperty(error, "toJSON", {
+			value: () => error.toSafeJSON(),
+			enumerable: false,
+			writable: true,
+			configurable: true,
+		});
+	}
+	return error;
+};
+
+/**
+ * A copy of `error`, a `FetcherError` the fetcher did not build (one a custom
+ * client raised, from a nested call made without the flag, say), as a call made
+ * with `future.bodyFreeMessages` would have built it: its message is the one
+ * `toSafeJSON()` reports, a `FetcherError` in its `cause` chain is copied the same
+ * way (a chain that loops back is cut there), and it serialises as its
+ * `toSafeJSON()`. Every other field is kept, `responseData` and `bodyExcerpt`
+ * included; a `cause` that is not a `FetcherError` is kept as it is.
+ *
+ * `error` itself is never touched, so a frozen error, or one its owner still
+ * holds, stays as it was.
+ *
+ * @internal
+ */
+export const bodyFreeCopy = (error: FetcherError): FetcherError => copyBodyFree(error, new Set());
+
+/** `value` when it is a `FetcherError`; a revoked `Proxy`, which throws on `instanceof`, is not. */
+const asFetcherError = (value: unknown): FetcherError | undefined => {
+	try {
+		return value instanceof FetcherError ? value : undefined;
+	} catch {
+		return undefined;
+	}
+};
+
+const copyBodyFree = (error: FetcherError, copying: Set<FetcherError>): FetcherError => {
+	copying.add(error);
+	const { cause } = error;
+	const nested = asFetcherError(cause);
+	const copiedCause =
+		nested === undefined ? cause : copying.has(nested) ? undefined : copyBodyFree(nested, copying);
+	return asBodyFree(
+		new FetcherError(
+			safeMessage(error),
+			error.url,
+			error.status,
+			error.responseData,
+			error.attempt,
+			{
+				traceId: error.traceId,
+				retryAfterMs: error.retryAfterMs,
+				cause: copiedCause,
+				kind: error.kind,
+				reason: error.reason,
+				timeoutMs: error.timeoutMs,
+				deadlineMs: error.deadlineMs,
+				abortReason: error.abortReason,
+				bodyExcerpt: error.bodyExcerpt,
+				contentType: error.contentType,
+				limit: error.limit,
+				received: error.received,
+				source: error.source,
+			},
+		),
+	);
 };
 
 //#endregion
@@ -352,6 +451,7 @@ export class FetcherValidationError extends Error {
 	 * (`responseData`) or the schema's problem text (`problems`), either of which
 	 * can quote response data. The message is the fixed phrase the fetcher uses;
 	 * {@link issues} and {@link issuesTruncated} say what the schema rejected.
+	 * Under `future.bodyFreeMessages`, `JSON.stringify(error)` gives this object.
 	 *
 	 * @returns A new object on each call; fields the error does not have are left out.
 	 */
@@ -396,7 +496,8 @@ export class FetcherValidationError extends Error {
  * @property responseData - Best-effort capture of the response body
  *   (parsed when possible, otherwise the raw text). **May contain sensitive
  *   upstream data**: it is not redacted, so do not log or forward it blindly. For
- *   non-2xx responses the `message` also embeds the upstream body text.
+ *   non-2xx responses the `message` also embeds the upstream body text, unless
+ *   the call set `future.bodyFreeMessages`.
  * @property cause - On a deadline error, the last attempt's failure; on a
  *   request-body serialisation failure, the serialisation error.
  * @property attempt - Attempt number (1-indexed) at which the failure
@@ -497,7 +598,9 @@ export class FetcherError extends Error {
 	 * message of a `status` or `parse` failure, which quotes the body, is rebuilt
 	 * from its status and content type. Every other kind keeps its message: the
 	 * fetcher builds those without body text (a `FetcherError` a custom client
-	 * constructs keeps whatever message it was given).
+	 * constructs keeps whatever message it was given). Under
+	 * `future.bodyFreeMessages` the error's own `message` is already this one,
+	 * and `JSON.stringify(error)` gives this object.
 	 *
 	 * @returns A new object on each call; fields the error does not have are left out.
 	 */

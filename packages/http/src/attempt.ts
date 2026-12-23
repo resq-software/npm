@@ -34,7 +34,7 @@ import {
 	UrlParams,
 } from "effect/http";
 import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
-import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import { asBodyFree, bodyFreeCopy, FetcherError, type FetcherErrorReason } from "./errors.js";
 import type { KeyWitness } from "./idempotency.js";
 import type { ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
@@ -101,6 +101,11 @@ export interface AttemptPlan<T> {
 	readonly strictRetry: boolean;
 	/** Where, under {@link strictRetry}, the attempt records whether it sent its key. */
 	readonly keyWitness: KeyWitness;
+	/**
+	 * `future.bodyFreeMessages`: status and parse messages quote no body, and
+	 * every failure of the attempt serialises as its `toSafeJSON()`.
+	 */
+	readonly bodyFreeMessages: boolean;
 	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
 	readonly safeUrl: string;
@@ -121,7 +126,9 @@ interface ReceivedHead {
 //#region Internal
 
 /**
- * Runs attempt number `attempt` (1-based) of a call.
+ * Runs attempt number `attempt` (1-based) of a call. Under
+ * `future.bodyFreeMessages` its failure serialises as its `toSafeJSON()`, before
+ * any hook sees it.
  *
  * @internal
  */
@@ -129,6 +136,12 @@ export const runAttempt = <T>(
 	plan: AttemptPlan<T>,
 	attempt: number,
 ): Effect.Effect<T, AttemptFailure> =>
+	plan.bodyFreeMessages
+		? Effect.mapError(attemptOnce(plan, attempt), (error) => asBodyFree(error))
+		: attemptOnce(plan, attempt);
+
+/** {@link runAttempt}'s attempt, as it fails today. */
+const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T, AttemptFailure> =>
 	Effect.gen(function* () {
 		const { redirectMode, maxRedirects, safeUrl } = plan;
 		if (attempt > 1) {
@@ -157,6 +170,9 @@ export const runAttempt = <T>(
 		// none. Inside another call's send step it is the predicate that call's
 		// override replaced, so this call follows its own `tracing` option.
 		const ambientDisabledWhen = yield* HttpClient.TracerDisabledWhen;
+		/** A FetcherError the client raised, as this call hands it on. */
+		const passOn = (error: FetcherError): FetcherError =>
+			plan.bodyFreeMessages ? bodyFreeCopy(error) : error;
 		const callerDisabledWhen = yield* callerTracerDisabledWhen;
 		const override = plan.clientSpan ? undefined : skippingEveryRequest(callerDisabledWhen);
 		const finish =
@@ -201,10 +217,12 @@ export const runAttempt = <T>(
 						// A FetcherError the client raised itself (a custom client that calls the
 						// fetcher, say) passes through unchanged, and the built-in rule classifies
 						// it by its own `kind`: a nested `deadline` or `rejected` failure is final.
-						// Through `asHttpClient` it arrives inside the client's rejection.
-						if (error instanceof FetcherError) return Effect.fail(error);
+						// Through `asHttpClient` it arrives inside the client's rejection. Under
+						// `future.bodyFreeMessages` it passes on as a body-free copy instead: the
+						// client's own object may quote the body, be frozen, or still be in use.
+						if (error instanceof FetcherError) return Effect.fail(passOn(error));
 						const nested = clientRejectionOf(error)?.nested;
-						if (nested !== undefined) return Effect.fail(nested);
+						if (nested !== undefined) return Effect.fail(passOn(nested));
 						// A 3xx that is not a redirect, carried past the follower.
 						const held = heldResponseOf(error);
 						if (held !== undefined) return Effect.succeed(held);
@@ -256,6 +274,7 @@ export const runAttempt = <T>(
 							maxBodyChars: plan.maxErrorBodyChars,
 							maxResponseBytes: plan.maxResponseBytes,
 							maxErrorBodyBytes: plan.maxErrorBodyBytes,
+							bodyFreeMessages: plan.bodyFreeMessages,
 						});
 					}),
 				),
@@ -277,6 +296,7 @@ export const runAttempt = <T>(
 			plan.onError,
 			traceId,
 			plan.validationErrors,
+			plan.bodyFreeMessages,
 		);
 	});
 

@@ -28,7 +28,7 @@ import { Effect } from "effect";
 import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/http";
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
-import { FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { asBodyFree, FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
@@ -103,6 +103,10 @@ export const executeFetch = <T>(
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
 	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;
+	// An error this run builds outside an attempt (deadline, abort, body encoding),
+	// as `future.bodyFreeMessages` would have it: serialising as its `toSafeJSON()`.
+	const finish = <E extends AttemptFailure>(error: E): E =>
+		future.bodyFreeMessages ? asBodyFree(error) : error;
 	const redirectMode = redirectModeFor(
 		originEntries,
 		hasHostLists(options),
@@ -162,12 +166,14 @@ export const executeFetch = <T>(
 				// and never echoes the body.
 				const traceId = yield* currentTraceId;
 				return yield* failPreflight(
-					new FetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
-						traceId,
-						kind: "rejected",
-						reason: encoded.reason,
-						...(encoded.cause === undefined ? {} : { cause: encoded.cause }),
-					}),
+					finish(
+						new FetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
+							traceId,
+							kind: "rejected",
+							reason: encoded.reason,
+							...(encoded.cause === undefined ? {} : { cause: encoded.cause }),
+						}),
+					),
 					onError,
 					// Inside the package span, so a failure of `onError` is recorded there.
 					future.terminalOnError ? { record: true } : undefined,
@@ -206,6 +212,7 @@ export const executeFetch = <T>(
 				clientSpan,
 				strictRetry: future.strictRetry,
 				keyWitness,
+				bodyFreeMessages: future.bodyFreeMessages,
 				// Under `future.terminalOnError` a schema failure inside the retry cycle
 				// is not reported: `onError` fires once, for the failure the call ends with.
 				onError: future.terminalOnError ? undefined : onError,
@@ -247,20 +254,22 @@ export const executeFetch = <T>(
 					const last =
 						lastFailure !== undefined && isFetcherError(lastFailure) ? lastFailure : undefined;
 					return yield* Effect.fail(
-						new FetcherError(
-							"Request exceeded deadline",
-							safeUrl,
-							last?.status,
-							last?.responseData,
-							attempt,
-							{
-								traceId,
-								retryAfterMs: last?.retryAfterMs,
-								bodyExcerpt: last?.bodyExcerpt,
-								cause: lastFailure,
-								kind: "deadline",
-								deadlineMs: deadline,
-							},
+						finish(
+							new FetcherError(
+								"Request exceeded deadline",
+								safeUrl,
+								last?.status,
+								last?.responseData,
+								attempt,
+								{
+									traceId,
+									retryAfterMs: last?.retryAfterMs,
+									bodyExcerpt: last?.bodyExcerpt,
+									cause: lastFailure,
+									kind: "deadline",
+									deadlineMs: deadline,
+								},
+							),
 						),
 					);
 				});
@@ -277,14 +286,16 @@ export const executeFetch = <T>(
 									const traceId = yield* currentTraceId;
 									yield* Effect.annotateCurrentSpan({ "resq.http.aborted": true });
 									return yield* Effect.fail(
-										new FetcherError(
-											"Request aborted",
-											safeUrl,
-											undefined,
-											undefined,
-											// Before the first attempt, report 1, like any failure before a send.
-											Math.max(attempt, 1),
-											{ traceId, kind: "aborted", abortReason: readAbortReason(signal) },
+										finish(
+											new FetcherError(
+												"Request aborted",
+												safeUrl,
+												undefined,
+												undefined,
+												// Before the first attempt, report 1, like any failure before a send.
+												Math.max(attempt, 1),
+												{ traceId, kind: "aborted", abortReason: readAbortReason(signal) },
+											),
 										),
 									);
 								}),
