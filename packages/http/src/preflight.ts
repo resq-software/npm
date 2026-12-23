@@ -33,7 +33,6 @@ import {
 	type BodyType,
 	findInvalidHook,
 	findInvalidJitter,
-	findInvalidNumericOption,
 	type NumericOptions,
 	findInvalidSignal,
 	type ResolvedFuture,
@@ -124,6 +123,11 @@ export type Preflight =
 			 * runs is what pre-flight checked.
 			 */
 			readonly numbers: NumericOptions;
+			/**
+			 * `retryJitter`, read once and validated here, like {@link numbers};
+			 * `undefined` when unset.
+			 */
+			readonly retryJitter: FetcherOptions["retryJitter"];
 	  }
 	| {
 			readonly _tag: "Rejected";
@@ -215,10 +219,16 @@ const checkPreflight = (
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
 
-	const numbers = readNumericOptions(options);
+	// The numeric options, then `retryJitter`: each read once, in this order, up
+	// to the first refusal; execution uses these values, not `options`.
+	const numeric = readNumericOptions(options);
+	if (!numeric.ok) {
+		return rejectPreflight(numeric.message, safeInput, "invalid-option");
+	}
+	const { numbers } = numeric;
+	const { retryJitter } = options;
 	const invalidOption =
-		findInvalidNumericOption(numbers) ??
-		findInvalidJitter(options.retryJitter) ??
+		findInvalidJitter(retryJitter) ??
 		findInvalidSignal(options.signal) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
 		findInvalidHook("onRetry", options.onRetry) ??
@@ -320,8 +330,9 @@ const checkPreflight = (
 		bodyType: body.bodyType,
 		clientSpan: tracing.clientSpan,
 		future: future.future,
-		// Every entry passed `findInvalidNumericOption` above: a number, or unset.
-		numbers: numbers as NumericOptions,
+		numbers,
+		// `findInvalidJitter` accepted it above: "none", "full" or unset.
+		retryJitter,
 	};
 };
 

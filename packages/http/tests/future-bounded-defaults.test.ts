@@ -303,7 +303,40 @@ describe("future.boundedDefaults: retries: Infinity", () => {
 	});
 });
 
-describe("future.boundedDefaults: retries and deadline are read once", () => {
+describe("future.boundedDefaults: the options it bounds are read once", () => {
+	it("stops at the first invalid option, never reading a later one", async () => {
+		for (const future of [ON, {}]) {
+			const reads: string[] = [];
+			const notified: unknown[] = [];
+			const options = {
+				future,
+				retries: -1,
+				get timeout(): number {
+					reads.push("timeout");
+					throw new Error("unavailable");
+				},
+				get retryJitter(): "none" {
+					reads.push("retryJitter");
+					throw new Error("unavailable");
+				},
+				onError: (error: unknown) => {
+					notified.push(error);
+				},
+			};
+
+			const { exit, requests } = await run(options, flaky(0));
+
+			const error = failureOf(exit);
+			expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
+			expect(error.message).toBe(
+				'Invalid option "retries": expected a non-negative integer or Infinity, got -1',
+			);
+			expect(notified).toEqual([error]);
+			expect(reads).toEqual([]);
+			expect(requests).toBe(0);
+		}
+	});
+
 	it("refuses a retries getter that answers Infinity first, reading it once", async () => {
 		let reads = 0;
 		const options = {
@@ -376,10 +409,31 @@ describe("future.boundedDefaults: retries and deadline are read once", () => {
 		expect(requests).toBe(2);
 	});
 
-	it("reads every numeric option once, with or without the flag", async () => {
+	it("runs the retryJitter pre-flight saw when a baseUrl function changes it", async () => {
+		for (const future of [ON, {}]) {
+			const random = fixedRandom(0.5);
+			const options: MutableOptions = {
+				future,
+				retries: 2,
+				retryDelay: 100,
+				retryJitter: "none",
+			};
+			options.baseUrl = () => {
+				options.retryJitter = "full";
+				return "https://api.test";
+			};
+
+			const { waits } = await run(options, flaky(2), random.service);
+
+			expect(waits).toEqual([100, 200]);
+			expect(random.draws()).toBe(0);
+		}
+	});
+
+	it("reads every numeric option and retryJitter once, with or without the flag", async () => {
 		for (const future of [ON, {}]) {
 			const reads = new Map<string, number>();
-			const counted = (name: string, value: number) => ({
+			const counted = (name: string, value: unknown) => ({
 				get: () => {
 					reads.set(name, (reads.get(name) ?? 0) + 1);
 					return value;
@@ -397,6 +451,7 @@ describe("future.boundedDefaults: retries and deadline are read once", () => {
 				maxResponseBytes: counted("maxResponseBytes", MIB),
 				maxErrorBodyBytes: counted("maxErrorBodyBytes", KIB),
 				maxRedirects: counted("maxRedirects", 3),
+				retryJitter: counted("retryJitter", "none"),
 			});
 
 			const { requests } = await run(options, flaky(1));
@@ -413,6 +468,7 @@ describe("future.boundedDefaults: retries and deadline are read once", () => {
 				maxResponseBytes: 1,
 				maxErrorBodyBytes: 1,
 				maxRedirects: 1,
+				retryJitter: 1,
 			});
 		}
 	});

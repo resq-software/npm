@@ -59,56 +59,57 @@ export type NumericOptionName = keyof typeof NUMERIC_RULES;
 /** The numeric options as pre-flight validated them: each a number, or unset. */
 export type NumericOptions = Readonly<Partial<Record<NumericOptionName, number>>>;
 
-/**
- * Reads each numeric option from `options` once, into a frozen record that
- * pre-flight validates and execution then uses. A getter, or a `baseUrl`
- * function that changes `options` after validation, cannot hand execution a
- * value pre-flight did not check (a `retries: Infinity` it would have refused
- * without a deadline, say). A getter that throws propagates, as it did when
- * pre-flight read it directly.
- *
- * @internal
- */
-export const readNumericOptions = (
-	options: Readonly<Partial<Record<NumericOptionName, unknown>>>,
-): Readonly<Partial<Record<NumericOptionName, unknown>>> => {
-	const values: Partial<Record<NumericOptionName, unknown>> = {};
-	for (const name of Object.keys(NUMERIC_RULES) as NumericOptionName[]) {
-		values[name] = options[name];
-	}
-	return Object.freeze(values);
-};
-
 const describeRule = (rule: NumericRule): string =>
 	`a non-negative ${rule.integer ? "integer" : "number"}${rule.infinite ? " or Infinity" : ""}`;
 
 const describeValue = (value: unknown): string =>
 	typeof value === "number" ? String(value) : typeof value;
 
+/** Whether `value` is a number `rule` accepts. */
+const isAcceptedNumber = (value: unknown, rule: NumericRule): value is number =>
+	typeof value === "number" &&
+	!Number.isNaN(value) &&
+	value >= 0 &&
+	(Number.isFinite(value) ? !rule.integer || Number.isInteger(value) : rule.infinite);
+
+/** {@link readNumericOptions}'s result: the validated values, or why one was refused. */
+export type NumericRead =
+	| { readonly ok: true; readonly numbers: NumericOptions }
+	| { readonly ok: false; readonly message: string };
+
 /**
- * Finds the first numeric option whose value is not accepted.
+ * Reads and validates the numeric options in a fixed order, each read once, and
+ * stops at the first value that is not accepted, so a later option is never read
+ * (a getter there that throws cannot stand in for the refusal). The accepted
+ * values go into a frozen record that execution then uses instead of `options`:
+ * a getter, or a `baseUrl` function that changes `options` after pre-flight,
+ * cannot hand execution a value pre-flight did not check (a `retries: Infinity`
+ * it would have refused without a deadline, say). A getter that throws
+ * propagates, as it did when pre-flight read it directly.
  *
- * @param values - Option values as passed; `undefined` means "use the default".
- * @returns A message naming the option, what it accepts and what it got, or
- *   `undefined` when every value is valid.
+ * @param options - The options as passed; an option set to `undefined` is unset
+ *   and gets its default.
+ * @returns The record, or a message naming the first refused option, what it
+ *   accepts and what it got.
+ * @internal
  */
-export const findInvalidNumericOption = (
-	values: Readonly<Partial<Record<NumericOptionName, unknown>>>,
-): string | undefined => {
+export const readNumericOptions = (
+	options: Readonly<Partial<Record<NumericOptionName, unknown>>>,
+): NumericRead => {
+	const numbers: Partial<Record<NumericOptionName, number>> = {};
 	for (const name of Object.keys(NUMERIC_RULES) as NumericOptionName[]) {
-		const value = values[name];
+		const value = options[name];
 		if (value === undefined) continue;
 		const rule: NumericRule = NUMERIC_RULES[name];
-		const valid =
-			typeof value === "number" &&
-			!Number.isNaN(value) &&
-			value >= 0 &&
-			(Number.isFinite(value) ? !rule.integer || Number.isInteger(value) : rule.infinite);
-		if (!valid) {
-			return `Invalid option "${name}": expected ${describeRule(rule)}, got ${describeValue(value)}`;
+		if (!isAcceptedNumber(value, rule)) {
+			return {
+				ok: false,
+				message: `Invalid option "${name}": expected ${describeRule(rule)}, got ${describeValue(value)}`,
+			};
 		}
+		numbers[name] = value;
 	}
-	return undefined;
+	return { ok: true, numbers: Object.freeze(numbers) };
 };
 
 /** Longest string value quoted in full in an invalid-option message. */

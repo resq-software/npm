@@ -627,7 +627,9 @@ export interface FetcherOptions<T = unknown> {
 	 * web worker; otherwise `VITE_SITE_URL`, `SITE_URL`, then
 	 * `http://localhost:5173`). A base
 	 * with a path keeps it: `"https://api.example.com/v1"` + `"/users"` requests
-	 * `/v1/users`. See {@link BaseUrl}.
+	 * `/v1/users`. See {@link BaseUrl}. The run reads the numeric options and
+	 * {@link retryJitter} before it calls a function here, so a function that
+	 * changes them affects the next run, not the current one.
 	 */
 	baseUrl?: BaseUrl;
 	/**

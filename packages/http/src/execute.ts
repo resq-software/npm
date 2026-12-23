@@ -95,8 +95,9 @@ export const executeFetch = <T>(
 		maxErrorBodyBytes = bounded ? BOUNDED_DEFAULTS.maxErrorBodyBytes : Number.POSITIVE_INFINITY,
 		maxRedirects = DEFAULT_MAX_REDIRECTS,
 	} = preflight.numbers;
+	// Like the numbers, `retryJitter` comes from pre-flight, which validated it.
+	const retryJitter = preflight.retryJitter ?? (bounded ? BOUNDED_DEFAULTS.retryJitter : "none");
 	const {
-		retryJitter = bounded ? BOUNDED_DEFAULTS.retryJitter : "none",
 		onError,
 		onAttemptError,
 		onRetry,
