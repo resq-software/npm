@@ -43,6 +43,7 @@
  */
 
 export type {
+	FetcherErrorHeaders,
 	FetcherErrorKind,
 	FetcherErrorMetadata,
 	FetcherErrorReason,
@@ -50,9 +51,10 @@ export type {
 	FetcherErrorSizeSource,
 	FetcherValidationErrorMetadata,
 	FetcherValidationErrorSafeJSON,
+	StatusErrorHeaderName,
 } from "./errors.js";
 export { asHttpClient, provideHttpClient } from "./client.js";
-export { FetcherError, FetcherValidationError } from "./errors.js";
+export { FetcherError, FetcherValidationError, STATUS_ERROR_HEADERS } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 export {
 	delResponse,

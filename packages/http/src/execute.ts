@@ -293,6 +293,7 @@ export const executeFetch = <T>(
 									traceId,
 									retryAfterMs: last?.retryAfterMs,
 									bodyExcerpt: last?.bodyExcerpt,
+									headers: last?.headers,
 									cause: lastFailure,
 									kind: "deadline",
 									deadlineMs: deadline,
