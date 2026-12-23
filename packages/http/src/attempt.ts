@@ -24,13 +24,13 @@
  * @module @resq-systems/http/attempt
  */
 
-import { Duration, Effect, pipe } from "effect";
+import { Duration, Effect, Option, pipe } from "effect";
 import {
 	Headers as HttpHeaders,
 	HttpClient,
 	HttpClientError,
-	type HttpClientRequest,
-	type HttpClientResponse,
+	HttpClientRequest,
+	HttpClientResponse,
 	UrlParams,
 } from "effect/http";
 import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
@@ -44,7 +44,9 @@ import {
 	executeWithRedirectMode,
 	heldResponseOf,
 	honouringRequestInit,
+	type PrepareRequest,
 	type RedirectMode,
+	RedirectRefusal,
 	redirectRefusalOf,
 	releaseBody,
 } from "./redirect.js";
@@ -128,6 +130,33 @@ interface ReceivedHead {
 	readonly retryAfterMs: number | undefined;
 }
 
+/**
+ * What a successful attempt resolves to: the decoded body and the response it
+ * came from. Execution turns it into the call's `FetcherResponse`.
+ *
+ * @internal
+ */
+export interface AttemptSuccess<T> {
+	readonly data: T;
+	readonly status: number;
+	readonly headers: HttpHeaders.Headers;
+	/** The URL the data came from (see {@link responseOrigin}), not yet redacted. */
+	readonly finalUrl: string;
+	readonly redirected: boolean;
+	readonly traceId: string | undefined;
+	/** This attempt's number, so the call's attempt count. */
+	readonly attempt: number;
+}
+
+/** The parsed body of an attempt's response, with what the response says about where it came from. */
+interface ParsedAttempt {
+	readonly raw: unknown;
+	readonly status: number;
+	readonly headers: HttpHeaders.Headers;
+	readonly finalUrl: string;
+	readonly redirected: boolean;
+}
+
 //#endregion
 
 //#region Internal
@@ -142,13 +171,16 @@ interface ReceivedHead {
 export const runAttempt = <T>(
 	plan: AttemptPlan<T>,
 	attempt: number,
-): Effect.Effect<T, AttemptFailure> =>
+): Effect.Effect<AttemptSuccess<T>, AttemptFailure> =>
 	plan.bodyFreeMessages
 		? Effect.mapError(attemptOnce(plan, attempt), (error) => asBodyFree(error))
 		: attemptOnce(plan, attempt);
 
 /** {@link runAttempt}'s attempt, as it fails today. */
-const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T, AttemptFailure> =>
+const attemptOnce = <T>(
+	plan: AttemptPlan<T>,
+	attempt: number,
+): Effect.Effect<AttemptSuccess<T>, AttemptFailure> =>
 	Effect.gen(function* () {
 		const { maxRedirects, safeUrl } = plan;
 		// Under `future.checkedRedirects`, a `RequestInit` that asks fetch not to follow
@@ -206,15 +238,27 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 			// Only where the fetcher follows: a page keeps its handling.
 			plan.checkedRedirects && redirectMode === "follow",
 		);
+		// Only under the flag, so a call without it sends exactly as before.
+		const preparing = plan.strictRetry ? witnessingKeys(prepare, plan.keyWitness) : prepare;
+		// Every request the fetcher hands to the client passes this step, after the
+		// client's own `preprocess` (a `mapRequest` rewrite) and before its follower:
+		// where the fetcher follows, every hop does. What it saw tells whether a
+		// redirect was followed (see `responseOrigin`). It returns the request it is
+		// given, so with no other step it changes nothing that is sent.
+		const seen: SeenRequests = { count: 0, given: undefined, last: undefined };
+		const recording: PrepareRequest = (request) => {
+			const prepared = preparing === undefined ? request : preparing(request);
+			if (!(prepared instanceof RedirectRefusal)) {
+				// A client that retries on its own runs this step again with the same
+				// request; a hop is always a new one, so only a new request counts.
+				if (request !== seen.given) seen.count++;
+				seen.given = request;
+				seen.last = prepared;
+			}
+			return prepared;
+		};
 		const sender = HttpClient.withScope(
-			clientForMode(
-				plan.client,
-				redirectMode,
-				maxRedirects,
-				// Only under the flag, so a call without it sends exactly as before.
-				plan.strictRetry ? witnessingKeys(prepare, plan.keyWitness) : prepare,
-				finish,
-			),
+			clientForMode(plan.client, redirectMode, maxRedirects, recording, finish),
 		);
 		const send = executeWithRedirectMode(sender, plan.request, redirectMode).pipe(
 			Effect.provideService(UrlParams.CurrentRedactedNames, plan.redactedQueryNames),
@@ -225,7 +269,7 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 		// headers and then stalls the body must still fail the attempt.
 		let received: ReceivedHead = { status: undefined, retryAfterMs: undefined };
 		let receivedHeaders: HttpHeaders.Headers | undefined;
-		const rawData: unknown = yield* pipe(
+		const parsed: ParsedAttempt = yield* pipe(
 			pipe(
 				// Every hop of the attempt runs under it, so under `clientSpan: false`
 				// Effect makes no client span (whose exit would hold the raw response)
@@ -302,12 +346,16 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 						if (response.status < 200 || response.status >= 300) {
 							received = { status: response.status, retryAfterMs };
 						}
-						return yield* parseResponse(response, safeUrl, attempt, retryAfterMs, {
+						const raw = yield* parseResponse(response, safeUrl, attempt, retryAfterMs, {
 							maxBodyChars: plan.maxErrorBodyChars,
 							maxResponseBytes: plan.maxResponseBytes,
 							maxErrorBodyBytes: plan.maxErrorBodyBytes,
 							bodyFreeMessages: plan.bodyFreeMessages,
 						});
+						// Read once the body is: `toWeb` stops a collected wrapper from
+						// aborting its request, which the attempt's scope does anyway.
+						const origin = responseOrigin(response, seen);
+						return { raw, status: response.status, headers: response.headers, ...origin };
 					}),
 				),
 				// When the attempt ends (parsed, failed or timed out), every response it
@@ -320,8 +368,8 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 
 		const traceId = yield* resolveTraceId(receivedHeaders);
 
-		return yield* validateResponse(
-			rawData,
+		const data = yield* validateResponse(
+			parsed.raw,
 			attempt,
 			safeUrl,
 			plan.schema,
@@ -330,11 +378,64 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 			plan.validationErrors,
 			plan.bodyFreeMessages,
 		);
+		return {
+			data,
+			status: parsed.status,
+			headers: parsed.headers,
+			finalUrl: parsed.finalUrl,
+			redirected: parsed.redirected,
+			traceId,
+			attempt,
+		};
 	});
 
 //#endregion
 
 //#region Helpers
+
+/**
+ * The requests an attempt handed to its client: how many distinct ones, the last
+ * one it was given and the last one it handed over (after the prepare step).
+ */
+interface SeenRequests {
+	count: number;
+	given: HttpClientRequest.HttpClientRequest | undefined;
+	last: HttpClientRequest.HttpClientRequest | undefined;
+}
+
+/** A request's full URL (its query parameters included), without the fragment. */
+const sentUrl = (request: HttpClientRequest.HttpClientRequest): string | undefined => {
+	const url = Option.getOrUndefined(HttpClientRequest.toUrl(request));
+	if (url === undefined) return undefined;
+	url.hash = "";
+	return url.href;
+};
+
+/**
+ * Where a response came from. Its URL is the transport's final URL (a Web
+ * `Response`'s `url`), or else the full URL of the request it answers: the last
+ * hop's, whoever followed. A redirect was followed when the fetcher sent more
+ * than one distinct request (a client's own retry resends the same one), when
+ * fetch says it followed (`Response.redirected`), or when
+ * the request the response answers is not the last one the fetcher handed over,
+ * as when a client follows on its own. A client's rewrite of the URL happens
+ * before the fetcher sees the request, so it is never taken for a redirect.
+ */
+const responseOrigin = (
+	response: HttpClientResponse.HttpClientResponse,
+	seen: SeenRequests,
+): { readonly finalUrl: string; readonly redirected: boolean } => {
+	// Effect's `url` falls back to the request's full URL; it is empty only when
+	// that cannot be parsed, and a client provided with a cast may not set it.
+	const reported: unknown = response.url;
+	const finalUrl =
+		typeof reported === "string" && reported !== "" ? reported : response.request.url;
+	if (seen.count > 1) return { finalUrl, redirected: true };
+	const web = Option.getOrUndefined(HttpClientResponse.toWeb(response));
+	if (web?.redirected === true) return { finalUrl, redirected: true };
+	const handed = seen.last === undefined ? undefined : sentUrl(seen.last);
+	return { finalUrl, redirected: handed !== undefined && sentUrl(response.request) !== handed };
+};
 
 /**
  * Why the HttpClient failed: what a client provided through `asHttpClient`

@@ -54,12 +54,22 @@ export type {
 export { asHttpClient, provideHttpClient } from "./client.js";
 export { FetcherError, FetcherValidationError } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+export {
+	delResponse,
+	getResponse,
+	headResponse,
+	optionsResponse,
+	patchResponse,
+	postResponse,
+	putResponse,
+} from "./response-verbs.js";
 export { DEFAULT_RETRY_STATUSES } from "./retry.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
 	AttemptErrorContext,
 	FetcherHookResult,
 	FetcherOptions,
+	FetcherResponse,
 	FutureOptions,
 	Headers,
 	HttpMethod,
