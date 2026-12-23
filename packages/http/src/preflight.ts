@@ -31,6 +31,8 @@ import { runObserver } from "./hooks.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import {
 	type BodyType,
+	CLIENT_POLICY,
+	type ClientPolicy,
 	findInvalidHook,
 	findInvalidJitter,
 	type NumericOptions,
@@ -99,7 +101,10 @@ export type PreflightOptions = Pick<
 	| "tracing"
 	| "idempotencyKey"
 	| "future"
->;
+> & {
+	/** A `makeFetcher` client's host lists and redaction names, when the call is one of its. */
+	readonly [CLIENT_POLICY]?: ClientPolicy;
+};
 
 /**
  * Result of {@link runPreflight}: a request ready to send, or why it must not be.
@@ -163,7 +168,8 @@ const EMPTY = "";
 /**
  * The query-parameter names one call redacts wherever it reports a URL: the
  * fiber's `UrlParams.CurrentRedactedNames` (which `createHttpRedactionLayer`
- * extends), the package defaults and the call's own `redactedQueryParams`.
+ * extends), the package defaults, a `makeFetcher` client's `redactedQueryParams`
+ * and the call's own.
  *
  * Read once per run, before pre-flight, and handed to both pre-flight and
  * execution, so rejections, attempt errors, transport messages and span
@@ -173,10 +179,12 @@ const EMPTY = "";
  */
 export const currentQueryRedactionNames = (
 	perCall: ReadonlyArray<string | RegExp> | undefined,
+	client: ClientPolicy | undefined = undefined,
 ): Effect.Effect<ReadonlyArray<string | RegExp>> =>
 	Effect.map(UrlParams.CurrentRedactedNames, (fiberNames) => [
 		...fiberNames,
 		...DEFAULT_REDACTED_QUERY_PARAMS,
+		...(client?.redactedQueryParams ?? []),
 		...(perCall ?? []),
 	]);
 
@@ -347,7 +355,12 @@ const checkPreflight = (
 				"scheme-not-allowed",
 			);
 		}
-		const verdict = checkHostPolicy(target.parsed.hostname, allowedHosts, blockedHosts);
+		const verdict = checkHostPolicies(
+			target.parsed.hostname,
+			options[CLIENT_POLICY],
+			allowedHosts,
+			blockedHosts,
+		);
 		if (verdict !== undefined) {
 			const hostname = target.parsed.hostname;
 			return verdict === "blocked"
@@ -399,8 +412,34 @@ const foreignScheme = (scheme: string): string | undefined => {
  *
  * @internal
  */
-export const hasHostLists = (options: PreflightOptions): boolean =>
-	(options.allowedHosts?.length ?? 0) > 0 || (options.blockedHosts?.length ?? 0) > 0;
+export const hasHostLists = (options: PreflightOptions): boolean => {
+	const client = options[CLIENT_POLICY];
+	return (
+		(options.allowedHosts?.length ?? 0) > 0 ||
+		(options.blockedHosts?.length ?? 0) > 0 ||
+		(client !== undefined && (client.allowedHosts.length > 0 || client.blockedHosts.length > 0))
+	);
+};
+
+/**
+ * Applies a `makeFetcher` client's host lists, then the call's own. The
+ * client's come first, so a host they refuse is refused whatever the call's
+ * lists hold, even one that is not a list. A host must be on both allow-lists,
+ * when both have entries, and on neither block list.
+ *
+ * @returns `undefined` when the host passes, otherwise why it was rejected.
+ * @internal
+ */
+export const checkHostPolicies = (
+	hostname: string,
+	client: ClientPolicy | undefined,
+	allowedHosts: PreflightOptions["allowedHosts"],
+	blockedHosts: PreflightOptions["blockedHosts"],
+): ReturnType<typeof checkHostPolicy> =>
+	(client === undefined
+		? undefined
+		: checkHostPolicy(hostname, client.allowedHosts, client.blockedHosts)) ??
+	checkHostPolicy(hostname, allowedHosts, blockedHosts);
 
 /**
  * Fails with `error` after notifying `onError` (if any). Used for failures that

@@ -28,11 +28,16 @@
 
 import type { FetcherOptions, FutureOptions, ResponseType } from "./types.js";
 
+/** The name of an option of {@link FetcherOptions}. */
+export type OptionName = keyof FetcherOptions;
+
 /**
  * Every option's name. `satisfies` fails the type check when an option is added
  * to {@link FetcherOptions} and not here, so {@link readOnce} cannot miss one.
+ *
+ * @internal
  */
-const OPTION_NAMES = Object.keys({
+export const OPTION_NAMES = Object.keys({
 	retries: true,
 	retryDelay: true,
 	retryJitter: true,
@@ -63,7 +68,30 @@ const OPTION_NAMES = Object.keys({
 	responseType: true,
 	allowedHosts: true,
 	blockedHosts: true,
-} satisfies Record<keyof FetcherOptions, true>);
+} satisfies Record<OptionName, true>) as ReadonlyArray<OptionName>;
+
+/**
+ * The part of a `makeFetcher` client's defaults that a call's options are
+ * checked against on top of its own: the host lists and the query parameter
+ * names to redact. Pre-flight and every redirect hop read it from the run's
+ * options under {@link CLIENT_POLICY}, so a call that sets its own list, an
+ * empty one or one that is not a list, still gets the defaults' checks.
+ *
+ * @internal
+ */
+export interface ClientPolicy {
+	readonly allowedHosts: NonNullable<FetcherOptions["allowedHosts"]>;
+	readonly blockedHosts: NonNullable<FetcherOptions["blockedHosts"]>;
+	readonly redactedQueryParams: NonNullable<FetcherOptions["redactedQueryParams"]>;
+}
+
+/**
+ * The key the run's options carry a {@link ClientPolicy} under. It is not
+ * exported from the package, so a caller's own object cannot hold one.
+ *
+ * @internal
+ */
+export const CLIENT_POLICY: unique symbol = Symbol("@resq-systems/http/client-policy");
 
 /** {@link readOnce}'s result. */
 export interface OptionsReadOnce<O> {
@@ -99,8 +127,12 @@ export const readOnce = <O extends object>(options: O): OptionsReadOnce<O> => {
 	};
 	return {
 		// Only `get` is trapped: `in`, `Object.keys` and descriptors see the caller's
-		// object (the fetcher uses none of them on the options).
-		options: new Proxy(options, { get: (_target, key) => read(key) }),
+		// object (the fetcher uses none of them on the options). A caller's object
+		// never holds a client policy, so that key is not read from it: an options
+		// `Proxy` that throws on keys it does not know keeps working.
+		options: new Proxy(options, {
+			get: (_target, key) => (key === CLIENT_POLICY ? undefined : read(key)),
+		}),
 		readAll: () => {
 			for (const name of OPTION_NAMES) read(name);
 		},
@@ -278,8 +310,9 @@ const OBJECT_PROTOTYPE_KEYS: ReadonlySet<string> = new Set(
  * @returns The key, `undefined` when there is none, or `"unreadable"` when a key
  *   list or prototype cannot be read (a revoked `Proxy`, a trap that throws) or
  *   the chain is longer than {@link MAX_PROTOTYPE_DEPTH}.
+ * @internal
  */
-const findUnknownKey = (
+export const findUnknownKey = (
 	value: object,
 	allowed: ReadonlyArray<string>,
 ): { readonly key: string } | undefined | "unreadable" => {
@@ -410,8 +443,10 @@ const FUTURE_OFF: ResolvedFuture = Object.freeze({
  * The keys `FetcherOptions.future` accepts, in the order its message lists them.
  * A flag missing here is refused as unknown; one missing from
  * {@link resolveFuture}'s result is a type error.
+ *
+ * @internal
  */
-const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
+export const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"strictRetry",
 	"terminalOnError",
 	"bodyFreeMessages",

@@ -33,7 +33,8 @@ import {
 	isIdempotentMethod,
 	type KeyWitness,
 } from "./idempotency.js";
-import { hasHostLists, type PreflightOptions } from "./preflight.js";
+import { CLIENT_POLICY } from "./options.js";
+import { checkHostPolicies, hasHostLists, type PreflightOptions } from "./preflight.js";
 import {
 	isRedirectStatus,
 	type PrepareRequest,
@@ -43,7 +44,6 @@ import {
 import { hasPageContext } from "./runtime.js";
 import {
 	type CompiledOriginHeaders,
-	checkHostPolicy,
 	headersForOrigin,
 	isHttpProtocol,
 	type RequestTarget,
@@ -183,7 +183,12 @@ const refuseTarget = (
 				)
 			: new RedirectRefusal(`URL scheme '${url.protocol}' is not allowed`, "scheme-not-allowed");
 	}
-	const verdict = checkHostPolicy(url.hostname, options.allowedHosts, options.blockedHosts);
+	const verdict = checkHostPolicies(
+		url.hostname,
+		options[CLIENT_POLICY],
+		options.allowedHosts,
+		options.blockedHosts,
+	);
 	if (verdict === undefined) return undefined;
 	const outcome = verdict === "blocked" ? "blocked" : "not allowed";
 	if (isHop) {

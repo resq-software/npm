@@ -426,10 +426,15 @@ export function headResponse(
 	options: Omit<FetcherOptions<unknown>, "schema"> = {},
 	params?: QueryParams,
 ): ResponseEffect<void> {
-	return Effect.map(
-		runFetch<unknown>(url, "HEAD", options, params, undefined),
-		(response): FetcherResponse<void> => ({ ...response, data: undefined }),
-	);
+	return withoutData(runFetch<unknown>(url, "HEAD", options, params, undefined));
 }
+
+/**
+ * A `HEAD` response as {@link headResponse} resolves to it: with no data.
+ *
+ * @internal
+ */
+export const withoutData = (response: ResponseEffect<unknown>): ResponseEffect<void> =>
+	Effect.map(response, (resolved): FetcherResponse<void> => ({ ...resolved, data: undefined }));
 
 //#endregion
