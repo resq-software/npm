@@ -630,7 +630,9 @@ export interface FetcherOptions<T = unknown> {
 	 *
 	 * Anything but an array of names and `RegExp`s (or `null`, for none) fails the
 	 * call as `invalid-option` before anything is sent. The array is read once,
-	 * by index, and copied.
+	 * by index, and copied, each `RegExp` as a new `RegExp` with the same source
+	 * and flags: one that only looks like a `RegExp` (a `Proxy` around one, say)
+	 * is refused, and one whose `exec` was replaced matches as a plain one.
 	 */
 	redactedQueryParams?: readonly (string | RegExp)[];
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */

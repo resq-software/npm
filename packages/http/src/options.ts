@@ -488,13 +488,39 @@ const readFlag = (
 };
 
 /**
+ * One `redactedQueryParams` entry as the fetcher keeps it: a name as given, or a
+ * new `RegExp` made from a `RegExp`'s own source and flags. Matching (Effect's
+ * `isRedactedName` calls `name.search(pattern)`) then cannot throw while a URL
+ * is redacted, whatever the caller passed: a `Proxy` around a `RegExp`, an
+ * object that only inherits from `RegExp.prototype`, or a `RegExp` whose `exec`
+ * was replaced. `new RegExp` copies a real one from its internal slots and
+ * throws for the others, so they are refused (`unreadable`), as a revoked
+ * `Proxy` is, whose `instanceof` check throws.
+ *
+ * @internal
+ */
+export const copyRedactedName = (
+	entry: unknown,
+):
+	| { readonly ok: true; readonly name: string | RegExp }
+	| { readonly ok: false; readonly unreadable: boolean } => {
+	if (typeof entry === "string") return { ok: true, name: entry };
+	try {
+		if (!(entry instanceof RegExp)) return { ok: false, unreadable: false };
+		return { ok: true, name: new RegExp(entry) };
+	} catch {
+		return { ok: false, unreadable: true };
+	}
+};
+
+/**
  * Reads `redactedQueryParams` once, inside a guard, and checks it before any URL
  * is redacted with it: `undefined` or `null` (none), or an array of names and
  * `RegExp`s. A getter that throws, anything but an array, an array that cannot
  * be read and an entry of any other kind are refused, so a mistaken list fails
  * the call as an invalid option rather than as a defect. The array is read by
- * index, never through its iterator, and copied: the run redacts with the
- * names it checked.
+ * index, never through its iterator, and copied, each `RegExp` too (see
+ * {@link copyRedactedName}): the run redacts with the names it checked.
  *
  * @internal
  */
@@ -511,7 +537,14 @@ export const readRedactedQueryParams = (options: {
 		return { ok: false, message: `${invalid}: got a value that cannot be read` };
 	}
 	if (value === undefined || value === null) return { ok: true, names: undefined };
-	if (!isArraySafely(value)) {
+	let isArray: boolean;
+	try {
+		isArray = Array.isArray(value);
+	} catch {
+		// A revoked `Proxy`.
+		return { ok: false, message: `${invalid}: got a value that cannot be read` };
+	}
+	if (!isArray) {
 		return {
 			ok: false,
 			message: `${invalid}: expected an array of names or RegExps, got ${showKind(value)}`,
@@ -524,15 +557,20 @@ export const readRedactedQueryParams = (options: {
 	} catch {
 		return { ok: false, message: `${invalid}: got an array that cannot be read` };
 	}
+	const names: Array<string | RegExp> = [];
 	for (const entry of entries) {
-		if (typeof entry !== "string" && !(entry instanceof RegExp)) {
+		const copied = copyRedactedName(entry);
+		if (!copied.ok) {
 			return {
 				ok: false,
-				message: `${invalid}: expected names or RegExps, got ${showKind(entry)} in the list`,
+				message: copied.unreadable
+					? `${invalid}: got an entry that cannot be read in the list`
+					: `${invalid}: expected names or RegExps, got ${showKind(entry)} in the list`,
 			};
 		}
+		names.push(copied.name);
 	}
-	return { ok: true, names: Object.freeze(entries as Array<string | RegExp>) };
+	return { ok: true, names: Object.freeze(names) };
 };
 
 /**

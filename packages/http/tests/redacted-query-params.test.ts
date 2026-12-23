@@ -120,6 +120,47 @@ const throwingOn = (key: string, rest: Record<string, unknown> = {}) =>
 
 const INVALID = 'Invalid option "redactedQueryParams"';
 
+/**
+ * Entries that pass for a `RegExp`, or cannot be asked, but that a URL could not
+ * be matched against without throwing.
+ */
+const unmatchableEntries = (): unknown[] => {
+	const revoked = Proxy.revocable(/token/, {});
+	revoked.revoke();
+	return [
+		revoked.proxy,
+		new Proxy(/token/, {}),
+		Object.create(RegExp.prototype),
+		new Proxy(
+			{},
+			{
+				getPrototypeOf: () => {
+					throw new Error(MARKER);
+				},
+			},
+		),
+	];
+};
+
+/** Real `RegExp`s whose own matching would throw, if it were used. */
+const overriddenRegExps = (): RegExp[] => {
+	const replacedExec = /^mine$/;
+	Object.defineProperty(replacedExec, "exec", {
+		value: () => {
+			throw new Error(MARKER);
+		},
+	});
+	class ThrowingSearch extends RegExp {
+		override [Symbol.search](): number {
+			throw new Error(MARKER);
+		}
+	}
+	// `g` and `y` make a RegExp's own matching depend on `lastIndex`.
+	const stateful = /^x-/giy;
+	stateful.lastIndex = 3;
+	return [replacedExec, new ThrowingSearch("^mine$"), stateful];
+};
+
 //#endregion
 
 describe("redactedQueryParams is checked before anything is sent", () => {
@@ -172,6 +213,37 @@ describe("redactedQueryParams is checked before anything is sent", () => {
 		expect(error.message).toBe(`${INVALID}: got an array that cannot be read`);
 		expect(error.message).not.toContain(MARKER);
 	});
+
+	it.each(CALLS)("%s refuses an entry it cannot read or match with", async (_name, call) => {
+		for (const entry of unmatchableEntries()) {
+			const { exit, sent } = await run(call(URL_, { redactedQueryParams: ["mine", entry] }));
+			expect(sent).toHaveLength(0);
+			const error = failureOf(exit);
+			expect(error.reason).toBe("invalid-option");
+			expect(error.message).toBe(`${INVALID}: got an entry that cannot be read in the list`);
+		}
+		const { proxy, revoke } = Proxy.revocable(["token"], {});
+		revoke();
+		const { exit } = await run(call(URL_, { redactedQueryParams: proxy }));
+		expect(failureOf(exit).message).toBe(`${INVALID}: got a value that cannot be read`);
+	});
+
+	it.each(CALLS)(
+		"%s matches with a copy of each RegExp, whatever it overrides",
+		async (_name, call) => {
+			const { exit } = await run(
+				call(`${URL_}?mine=${MARKER}&x-id=${MARKER}&page=2`, {
+					retries: 0,
+					redactedQueryParams: overriddenRegExps(),
+				}),
+				500,
+			);
+			const error = failureOf(exit);
+			expect(error.status).toBe(500);
+			expect(error.url).toBe(`${URL_}?mine=REDACTED&x-id=REDACTED&page=2`);
+			expect(error.message).not.toContain(MARKER);
+		},
+	);
 
 	it.each(CALLS)("%s still redacts the refusal with every other name", async (_name, call) => {
 		const secretUrl = `${URL_}?token=${MARKER}&mine=visible`;
@@ -231,6 +303,24 @@ describe("redactedQueryParams is checked before anything is sent", () => {
 		expect(error.status).toBe(500);
 		expect(error.url).toBe(`${URL_}?mine=REDACTED&x-id=REDACTED`);
 		expect(reads).toBe(1);
+	});
+
+	it("a client refuses an entry it cannot read or match with, and copies its RegExps", async () => {
+		for (const entry of unmatchableEntries()) {
+			expect(() => makeFetcher({ redactedQueryParams: ["mine", entry as RegExp] })).toThrow(
+				new TypeError(
+					'makeFetcher: Invalid option "redactedQueryParams": got an entry that cannot be read in the list',
+				),
+			);
+		}
+		const api = makeFetcher({ redactedQueryParams: overriddenRegExps() });
+		const { exit } = await run(
+			(api.get as (u: string, o: unknown) => AnyEffect)(`${URL_}?mine=${MARKER}&x-id=${MARKER}`, {
+				retries: 0,
+			}),
+			500,
+		);
+		expect(failureOf(exit).url).toBe(`${URL_}?mine=REDACTED&x-id=REDACTED`);
 	});
 
 	it("a client's names still redact a call whose own list is refused", async () => {

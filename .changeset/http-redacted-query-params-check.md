@@ -18,4 +18,4 @@
 "@resq-systems/http": patch
 ---
 
-Fix a redactedQueryParams that is not an array of names and RegExps, or cannot be read, failing as a defect instead of an invalid-option rejection
+Fix a redactedQueryParams that is not an array of names and RegExps, or holds an entry that cannot be read or matched with, failing as a defect instead of an invalid-option rejection
