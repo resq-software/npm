@@ -65,8 +65,9 @@ export type EncodedRequest =
  * and it is not `null` or `undefined`, and drops it otherwise. Under
  * `future.strictBody` (`strict`), 4.0's: only `undefined` is no body, a `GET` or
  * `HEAD` body is refused (`body-not-allowed`), any other method sends it, and
- * {@link refuseNonPlain} refuses a body `"json"` or `"text"` would not send as
- * written.
+ * {@link checkStrictBody} refuses a body `"json"` or `"text"` would not send as
+ * written; what it decided is handed to the encoder, which does not decide
+ * again.
  *
  * @param url - The wire URL (no fragment).
  * @param strict - `future.strictBody`.
@@ -93,7 +94,10 @@ export const encodeRequest = (
 			message: `A ${method} request cannot carry a body`,
 		};
 	}
-	return refuseNonPlain(body, bodyType) ?? encodeBody(request, body, bodyType);
+	const checked = checkStrictBody(body, bodyType);
+	return checked._tag === "Refused"
+		? checked
+		: encodeBody(request, body, bodyType, checked.formData);
 };
 
 //#endregion
@@ -125,15 +129,23 @@ const serializeJson = (
  * back as a fixed phrase with the original error as `cause`: the error's own
  * message can quote the body (a cycle's path, a `toJSON` that throws), so it
  * never reaches `message`.
+ *
+ * @param formData - Whether `body` is a `FormData`, when
+ *   {@link checkStrictBody} has already decided it: that decision is used, so
+ *   a `getPrototypeOf` trap is not read a second time and cannot answer
+ *   differently. `undefined` to decide here.
  */
 const encodeBody = (
 	req: HttpClientRequest.HttpClientRequest,
 	body: EncodableBody,
 	bodyType: BodyType,
+	formData?: boolean,
 ): EncodedRequest => {
 	// Real FormData: safe to encode as multipart, regardless of bodyType.
-	if (isFormData(body)) {
-		return { _tag: "Encoded", request: HttpClientRequest.bodyFormData(body)(req) };
+	// `formData` is the strict check's decision (FormData.prototype on the body's
+	// chain, as `instanceof` decides), which TypeScript cannot narrow by itself.
+	if (formData ?? isFormData(body)) {
+		return { _tag: "Encoded", request: HttpClientRequest.bodyFormData(body as FormData)(req) };
 	}
 	// The remaining discriminant is `bodyType`; an exhaustive switch makes adding a
 	// future body type a compile error (via assertNever) rather than a silent JSON
@@ -186,6 +198,17 @@ const encodeBody = (
 	}
 };
 
+/** A strict-body refusal. */
+type StrictRefusal = Extract<EncodedRequest, { readonly _tag: "Refused" }>;
+
+/**
+ * What {@link checkStrictBody} decided: a refusal, or that the body may be
+ * encoded, with whether it is a `FormData` (`undefined` when the check did not
+ * look, for a `bodyType` other than `"json"` or `"text"`).
+ */
+type StrictCheck =
+	StrictRefusal | { readonly _tag: "Checked"; readonly formData: boolean | undefined };
+
 /**
  * Under `future.strictBody`, refuses a body that `bodyType` `"json"` or `"text"`
  * would not send as written: a function or a symbol (text would send its
@@ -198,11 +221,13 @@ const encodeBody = (
  * refused as `body-encoding` with the thrown error as `cause`, the way the
  * encoder reports a body it cannot read, rather than sent unchecked. The
  * prototype is read once, here, and everything is decided from that one read,
- * so no helper can swallow its error and read again.
+ * so no helper can swallow its error and read again; whether the body is a
+ * `FormData` goes to the encoder with the result, so it does not read again
+ * either.
  */
-const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest | undefined => {
-	if (bodyType !== "json" && bodyType !== "text") return undefined;
-	const mismatch: EncodedRequest = {
+const checkStrictBody = (body: EncodableBody, bodyType: BodyType): StrictCheck => {
+	if (bodyType !== "json" && bodyType !== "text") return { _tag: "Checked", formData: undefined };
+	const mismatch: StrictRefusal = {
 		_tag: "Refused",
 		reason: "body-type-mismatch",
 		message: `bodyType '${bodyType}' requires a plain object, an array, a string, a number, a boolean, null or a FormData body`,
@@ -210,11 +235,13 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
 	// `EncodableBody` has no function or symbol, but a JavaScript caller can pass one.
 	const kind: string = typeof body;
 	if (kind === "function" || kind === "symbol") return mismatch;
-	if (typeof body !== "object" || body === null) return undefined;
+	if (typeof body !== "object" || body === null) return { _tag: "Checked", formData: false };
+	let formData: boolean;
 	let plain: boolean;
 	try {
 		const proto: unknown = Object.getPrototypeOf(body);
-		plain = isFormDataPrototype(proto) || isSendableAsJson(body, proto);
+		formData = isFormDataPrototype(proto);
+		plain = formData || isSendableAsJson(body, proto);
 	} catch (cause) {
 		return {
 			_tag: "Refused",
@@ -223,7 +250,7 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
 			cause,
 		};
 	}
-	return plain ? undefined : mismatch;
+	return plain ? { _tag: "Checked", formData } : mismatch;
 };
 
 /**
@@ -244,9 +271,9 @@ const isPrototypeOf: (this: object, value: object) => boolean = Object.prototype
  * up the chain does.
  */
 const isFormDataPrototype = (proto: unknown): boolean => {
-	if (typeof FormData !== "function" || typeof proto !== "object" || proto === null) {
-		return false;
-	}
+	if (typeof FormData !== "function" || proto === null) return false;
+	// A function can sit on a FormData's chain too, and `instanceof` accepts it.
+	if (typeof proto !== "object" && typeof proto !== "function") return false;
 	const formData: object = FormData.prototype;
 	return proto === formData || isPrototypeOf.call(formData, proto);
 };

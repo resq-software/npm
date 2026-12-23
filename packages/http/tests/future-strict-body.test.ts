@@ -556,8 +556,70 @@ describe("future.strictBody: object bodies", () => {
 		);
 
 		expect(encoded._tag).toBe("Encoded");
-		// One read to check it; the encoder's own FormData test reads it once more.
-		expect(reads).toBe(2);
+		// One read decides it; the encoder uses that decision rather than reading again.
+		expect(reads).toBe(1);
+	});
+
+	it("encodes a body as the check decided, even when a second prototype read would throw", () => {
+		const trapError = new Error("no prototype the second time");
+		let reads = 0;
+		const body = new Proxy(
+			{ id: 7 },
+			{
+				getPrototypeOf: (inner) => {
+					reads += 1;
+					if (reads > 1) throw trapError;
+					return Reflect.getPrototypeOf(inner);
+				},
+			},
+		);
+
+		const encoded = encodeRequest(
+			"POST",
+			"https://api.test/x",
+			body as EncodableBody,
+			"json",
+			true,
+		);
+
+		expect(encoded._tag).toBe("Encoded");
+		expect(reads).toBe(1);
+	});
+
+	it("does not JSON-encode a body the check took for a FormData when a later read says otherwise", () => {
+		let reads = 0;
+		const body = new Proxy(new Date(0), {
+			getPrototypeOf: () => {
+				reads += 1;
+				return reads === 1 ? FormData.prototype : Date.prototype;
+			},
+		});
+
+		const encoded = encodeRequest(
+			"POST",
+			"https://api.test/x",
+			body as unknown as EncodableBody,
+			"json",
+			true,
+		);
+
+		// One decision: the check said FormData, so the body goes as one and is never
+		// JSON-encoded past the plain-object check.
+		expect(encoded._tag === "Encoded" ? encoded.request.body._tag : encoded._tag).toBe("FormData");
+		expect(reads).toBe(1);
+	});
+
+	it("sends a FormData with a function on its prototype chain as a FormData, as instanceof does", () => {
+		const form = new FormData();
+		form.set("note", "kept");
+		const intermediate = function Intermediate() {};
+		Object.setPrototypeOf(intermediate, FormData.prototype);
+		Object.setPrototypeOf(form, intermediate);
+
+		expect(form instanceof FormData).toBe(true);
+		const encoded = encodeRequest("POST", "https://api.test/x", form, "json", true);
+
+		expect(encoded._tag === "Encoded" ? encoded.request.body._tag : encoded._tag).toBe("FormData");
 	});
 
 	it("still sends a FormData subclass's instance as a FormData", () => {
