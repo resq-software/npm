@@ -261,14 +261,17 @@ export const resolveTracing = (options: {
 export type ResolvedFuture = { readonly [Flag in keyof Required<FutureOptions>]: boolean };
 
 /** Every flag off: the option left out, or an empty object. */
-const FUTURE_OFF: ResolvedFuture = Object.freeze({ strictRetry: false });
+const FUTURE_OFF: ResolvedFuture = Object.freeze({ strictRetry: false, terminalOnError: false });
 
 /**
  * The keys `FetcherOptions.future` accepts, in the order its message lists them.
  * A flag missing here is refused as unknown; one missing from
  * {@link resolveFuture}'s result is a type error.
  */
-const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze(["strictRetry"]);
+const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
+	"strictRetry",
+	"terminalOnError",
+]);
 
 /** A refused flag value as the message names it: by type, never its text. */
 const showKind = (value: unknown): string =>
@@ -340,7 +343,12 @@ export const resolveFuture = (options: {
 	}
 	const strictRetry = readFlag(value, "strictRetry", expected);
 	if (!strictRetry.ok) return strictRetry;
-	return { ok: true, future: Object.freeze({ strictRetry: strictRetry.on }) };
+	const terminalOnError = readFlag(value, "terminalOnError", expected);
+	if (!terminalOnError.ok) return terminalOnError;
+	return {
+		ok: true,
+		future: Object.freeze({ strictRetry: strictRetry.on, terminalOnError: terminalOnError.on }),
+	};
 };
 
 /** How a request body is sent: `FetcherOptions.bodyType` with its default applied. */
@@ -438,7 +446,7 @@ export const findInvalidSignal = (signal: unknown): string | undefined =>
  *   value is absent or a function.
  */
 export const findInvalidHook = (
-	name: "onAttemptError" | "onRetry",
+	name: "onAttemptError" | "onRetry" | "onError" | "retryOn",
 	hook: unknown,
 ): string | undefined =>
 	hook === undefined || typeof hook === "function"

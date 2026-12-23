@@ -28,7 +28,7 @@ import { assertNever } from "@resq-systems/types";
 import { Clock, Duration, Effect, Option, Random, Result } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
-import { runObserver } from "./hooks.js";
+import { recordHookFailure, runObserver } from "./hooks.js";
 import { isIdempotentMethod } from "./idempotency.js";
 import { isBrowser } from "./runtime.js";
 import type { FetcherOptions, HttpMethod, RetryContext } from "./types.js";
@@ -61,6 +61,12 @@ export interface RetryPolicy {
 	 * case {@link method} decides.
 	 */
 	readonly keyedSend: boolean | undefined;
+	/**
+	 * `future.terminalOnError`: a throw from {@link retryOn} is isolated like a
+	 * hook's failure (the attempt is not retried and the call fails with its own
+	 * error) instead of ending the call as a defect.
+	 */
+	readonly terminalOnError: boolean;
 }
 
 /**
@@ -126,6 +132,12 @@ export interface AbortWatch {
 export interface RetryHooks {
 	readonly onAttemptError?: FetcherOptions["onAttemptError"];
 	readonly onRetry?: FetcherOptions["onRetry"];
+	/**
+	 * The call's `onError`, set only under `future.terminalOnError`: run once,
+	 * as a hook, with the failure the run ends with. Its wait counts against the
+	 * deadline and ends with the signal, like the hooks between attempts.
+	 */
+	readonly onError?: (error: AttemptFailure) => unknown;
 }
 
 //#endregion
@@ -354,6 +366,17 @@ const jitterShare = (sample: number): number =>
 	Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 1;
 
 /**
+ * Carries a throw from {@link FetcherOptions.retryOn} out of {@link decideRetry},
+ * so the run can tell it apart from a throw of its own or of the jitter
+ * sampler. The run unwraps it, so it never reaches a caller.
+ *
+ * @internal
+ */
+export class RetryOnThrew {
+	constructor(readonly thrown: unknown) {}
+}
+
+/**
  * Decides whether to retry after a failure. Exponential backoff doubles from
  * `retryDelay` per retry, capped at `maxRetryDelay` and, under `retryJitter:
  * "full"`, scaled by a random share; a server `Retry-After` raises the wait to
@@ -367,7 +390,8 @@ const jitterShare = (sample: number): number =>
  * @param deadlineAt - Absolute deadline in clock milliseconds, when one is set.
  * @param sample - Draws the jitter share in `[0, 1)`. Called at most once, and
  *   only when a wait is computed under full jitter.
- * @throws Whatever {@link FetcherOptions.retryOn} throws.
+ * @throws A {@link RetryOnThrew} holding whatever {@link FetcherOptions.retryOn}
+ *   throws, so the run can tell it from a throw of its own or of `sample`.
  * @internal
  */
 export const decideRetry = (
@@ -382,17 +406,23 @@ export const decideRetry = (
 	const verdict = defaultVerdict(error, policy);
 	if (verdict === "final") return STOP;
 	const retryableByDefault = verdict === "retry";
-	const retry =
-		policy.retryOn === undefined
-			? retryableByDefault
-			: policy.retryOn({
-					error,
-					status: isFetcherError(error) ? error.status : undefined,
-					method: policy.method,
-					attempt: retriesDone + 1,
-					retryableByDefault,
-					isBrowser: isBrowser(),
-				});
+	const { retryOn } = policy;
+	let retry = retryableByDefault;
+	if (retryOn !== undefined) {
+		const context = {
+			error,
+			status: isFetcherError(error) ? error.status : undefined,
+			method: policy.method,
+			attempt: retriesDone + 1,
+			retryableByDefault,
+			isBrowser: isBrowser(),
+		};
+		try {
+			retry = retryOn(context);
+		} catch (thrown) {
+			throw new RetryOnThrew(thrown);
+		}
+	}
 	if (!retry) return STOP;
 	const retryAfterMs =
 		policy.respectRetryAfter &&
@@ -490,9 +520,21 @@ export const runWithRetries = <T>(
 								random.nextDoubleUnsafe(),
 							);
 						} catch (defect) {
-							// A throwing `retryOn` still ends the call as that defect; the
-							// hook sees the attempt's failure first.
-							return Effect.andThen(reportFailure(false), Effect.die(defect));
+							// Under `future.terminalOnError` a throw from `retryOn` is isolated
+							// like a hook's: recorded by name, the attempt not retried, the call
+							// failing with its own error. Otherwise, and for any other throw (a
+							// caller's `Random`, say), the call still ends as that defect. Either
+							// way `onAttemptError` sees the attempt's failure first.
+							if (defect instanceof RetryOnThrew && policy.terminalOnError) {
+								return recordHookFailure("retryOn").pipe(
+									Effect.andThen(reportFailure(false)),
+									Effect.andThen(Effect.fail(error)),
+								);
+							}
+							return Effect.andThen(
+								reportFailure(false),
+								Effect.die(defect instanceof RetryOnThrew ? defect.thrown : defect),
+							);
 						}
 						switch (decision._tag) {
 							case "Stop":
@@ -536,9 +578,12 @@ export const runWithRetries = <T>(
 				}),
 			);
 
-		const retried = Effect.flatMap(Clock.currentTimeMillis, (startedAt) =>
-			attemptWithRetries(0, deadlineMs === undefined ? undefined : startedAt + deadlineMs),
-		);
+		// When the deadline ends: set once the first attempt starts.
+		let deadlineAt: number | undefined;
+		const retried = Effect.flatMap(Clock.currentTimeMillis, (startedAt) => {
+			deadlineAt = deadlineMs === undefined ? undefined : startedAt + deadlineMs;
+			return attemptWithRetries(0, deadlineAt);
+		});
 
 		const bounded =
 			deadlineMs === undefined
@@ -552,13 +597,39 @@ export const runWithRetries = <T>(
 							}),
 						),
 					);
-		if (abort === undefined) return bounded;
 
-		const aborted = Effect.suspend(() => abort.failure({ attempt, lastFailure }));
-		// Checked before the race starts: a first attempt forked by the race could
-		// send before the listener reports a signal that has already fired.
-		if (abort.signal.aborted) return aborted;
-		return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
+		const ended = ((): Effect.Effect<T, AttemptFailure> => {
+			if (abort === undefined) return bounded;
+			const aborted = Effect.suspend(() => abort.failure({ attempt, lastFailure }));
+			// Checked before the race starts: a first attempt forked by the race could
+			// send before the listener reports a signal that has already fired.
+			if (abort.signal.aborted) return aborted;
+			return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
+		})();
+
+		const { onError } = hooks;
+		if (onError === undefined) return ended;
+		// Within what is left of the deadline and until the signal fires, so the call
+		// never outlives its deadline for the hook. Once the deadline has passed or
+		// the signal has fired, the wait is cut off at once, after the hook has
+		// started. A `deadline` failure decided early (the next wait would not fit)
+		// leaves the hook the time up to the deadline.
+		const withinCall = (wait: Effect.Effect<void>): Effect.Effect<void> =>
+			Effect.flatMap(Clock.currentTimeMillis, (now) => {
+				const timed =
+					deadlineAt === undefined
+						? wait
+						: deadlineAt - now <= 0
+							? Effect.raceFirst(wait, Effect.void)
+							: Effect.asVoid(Effect.timeoutOption(wait, Duration.millis(deadlineAt - now)));
+				return abort === undefined ? timed : Effect.raceFirst(timed, whenAborted(abort.signal));
+			});
+		return Effect.catch(ended, (error) =>
+			Effect.andThen(
+				runObserver("onError", () => onError(error), { limitWait: withinCall }),
+				Effect.fail(error),
+			),
+		);
 	});
 
 /**

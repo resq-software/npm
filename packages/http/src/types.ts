@@ -116,7 +116,8 @@ export interface RetryEvent {
  * What {@link FetcherOptions.onAttemptError} and {@link FetcherOptions.onRetry}
  * may return: nothing, a promise, or an Effect that needs no services. The
  * fetcher waits for a promise or an Effect before it goes on, unlike
- * {@link FetcherOptions.onError}, which is never awaited. What either resolves
+ * {@link FetcherOptions.onError}, which is never awaited (except under
+ * {@link FutureOptions.terminalOnError}). What either resolves
  * to is ignored, and a rejection or failure is handled like a throw.
  *
  * Any other value is refused by the type, so an Effect that still needs a
@@ -217,6 +218,43 @@ export interface FutureOptions {
 	 * `network` failure; provide such a client through `asHttpClient`.
 	 */
 	readonly strictRetry?: boolean;
+	/**
+	 * Applies 4.0's {@link FetcherOptions.onError}: it fires exactly once for a
+	 * call that fails with a `FetcherError` or `FetcherValidationError`, with the
+	 * failure the call ends with (a pre-flight rejection included), after the
+	 * last {@link FetcherOptions.onAttemptError}, and never for a call that
+	 * succeeds. A call that ends as a defect (a custom client's, say) or is
+	 * interrupted reaches no `onError`, as today. Today it also fires for each schema
+	 * failure inside the retry cycle, so a final schema failure is reported
+	 * twice; a failure of each attempt is `onAttemptError`'s to see.
+	 *
+	 * `onError` then follows the hook rules of `onAttemptError` and `onRetry`. A
+	 * promise it returns is awaited and an Effect run, within the call and inside
+	 * the package's span. A throw, rejection, failure or defect of it is
+	 * recorded on that span by the hook's name only (`resq.http.hook_failed`)
+	 * and dropped, so the call still fails with its own error. Like the other
+	 * hooks' Effects, one it returns must need no services: one that needs a
+	 * service dies for the missing service, which is recorded and dropped the
+	 * same way. Its wait counts against the {@link FetcherOptions.deadline} and
+	 * ends with the {@link FetcherOptions.signal}: the call never outlives the
+	 * deadline for it, so a `deadline` failure decided early (the next wait
+	 * would not fit) leaves it the time up to the deadline. Once the deadline
+	 * passes or the signal fires (at once, if either already has), the call
+	 * stops waiting, interrupts the hook's Effect in the background and fails
+	 * with its own error; the hook's synchronous part has always run by then. A call rejected before its first attempt (in
+	 * pre-flight, or for a body that cannot be encoded) has no deadline or
+	 * signal running yet, so it waits for `onError` however long that takes. One
+	 * rejected in pre-flight has no span of its own either: a failure of
+	 * `onError` there is dropped without a record, rather than marked on a span
+	 * of the caller's.
+	 *
+	 * A throw from {@link FetcherOptions.retryOn} is isolated the same way: the
+	 * attempt is not retried, the call fails with that attempt's own error, and
+	 * the span records `retryOn`. `onError` and `retryOn`, when set, must then be
+	 * functions, as the other hooks must: anything else fails pre-flight with
+	 * `invalid-option` instead of failing when the call first reaches it.
+	 */
+	readonly terminalOnError?: boolean;
 }
 
 /**
@@ -277,7 +315,10 @@ export interface FetcherOptions<T = unknown> {
 	 * redirect). It runs synchronously; if it throws, the call ends with that
 	 * exception as a defect, as for {@link onError}. The package's span records
 	 * only a fixed phrase for it, so an exception that quotes the upstream body
-	 * never reaches a tracer.
+	 * never reaches a tracer. Under `future.terminalOnError` a throw is isolated
+	 * instead: the attempt is not retried, the call fails with that attempt's own
+	 * error, and the span records the hook's name only (see
+	 * {@link FutureOptions.terminalOnError}).
 	 *
 	 * A `3xx` that reaches it (a `304` or another `3xx` that is not a redirect, a
 	 * redirect with no `Location`, or any `3xx` from a client that does not follow
@@ -304,6 +345,13 @@ export interface FetcherOptions<T = unknown> {
 	 * never awaited, so a rejection from an `async` callback goes unhandled: catch
 	 * inside it. Throwing from it propagates out of the fetch as a defect; the
 	 * package's span records only a fixed phrase for it.
+	 *
+	 * Under `future.terminalOnError` it fires exactly once for a call that fails
+	 * with a typed error, with the failure the call ends with, and follows the
+	 * hook rules of
+	 * {@link onAttemptError}: what it returns is waited for within the call, and
+	 * a failure of it is recorded by name and dropped (see
+	 * {@link FutureOptions.terminalOnError}).
 	 */
 	onError?: (error: unknown) => void;
 	/**
@@ -530,7 +578,8 @@ export interface FetcherOptions<T = unknown> {
 	tracing?: TracingOptions;
 	/**
 	 * Opt-ins to 4.0 behaviour, each `false` by default. `strictRetry` applies
-	 * 4.0's retry rule; see {@link FutureOptions}. Checked and read once in
+	 * 4.0's retry rule, and `terminalOnError` 4.0's `onError` (once per failed
+	 * call, following the hook rules); see {@link FutureOptions}. Checked and read once in
 	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
 	 * may hold nothing but flags) or a getter that throws fails with
 	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in

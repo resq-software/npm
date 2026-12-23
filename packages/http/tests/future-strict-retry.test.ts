@@ -1032,7 +1032,7 @@ describe("future: the option", () => {
 		});
 		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option", attempt: 1 });
 		expect(error.message).toBe(
-			`Invalid option "future": expected { strictRetry?: boolean }, got ${got}`,
+			`Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean }, got ${got}`,
 		);
 		expect(attempts).toHaveLength(0);
 		expect(sent).toHaveLength(0);
@@ -1056,7 +1056,7 @@ describe("future: the option", () => {
 		);
 		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
 		expect(error.message).toBe(
-			'Invalid option "future": expected { strictRetry?: boolean }, got a value that cannot be read',
+			'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean }, got a value that cannot be read',
 		);
 		expect(sent).toHaveLength(0);
 	});
@@ -1095,6 +1095,7 @@ describe("decideRetry under strictRetry", () => {
 		maxRetryDelay: Number.POSITIVE_INFINITY,
 		strictRetry: true,
 		keyedSend: undefined,
+		terminalOnError: false,
 		...overrides,
 	});
 

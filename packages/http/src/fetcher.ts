@@ -165,8 +165,8 @@ export function fetcher<T = unknown>(
  * a retried call can outlive a single `timeout` window. As side
  * effects, a run performs network I/O, reads the runtime environment
  * and base-URL globals (or calls `options.baseUrl`), and invokes
- * `options.onError` — possibly more than once (see
- * {@link FetcherOptions.onError}).
+ * `options.onError` — possibly more than once, or exactly once per failed
+ * call under `future.terminalOnError` (see {@link FetcherOptions.onError}).
  *
  * @typeParam T - Response shape inferred from `options.schema` when
  *   provided, otherwise `unknown`.
@@ -216,7 +216,16 @@ const runFetch = <T>(
 			currentQueryRedactionNames(options.redactedQueryParams),
 			(redactedQueryNames) => {
 				const preflight = runPreflight(input, options, params, redactedQueryNames);
-				if (preflight._tag === "Rejected") return failPreflight(preflight.error, options.onError);
+				// A pre-flight rejection has no package span: under
+				// `future.terminalOnError` a failure of `onError` there is not recorded
+				// on whatever span the caller is in.
+				if (preflight._tag === "Rejected") {
+					return failPreflight(
+						preflight.error,
+						options.onError,
+						preflight.terminalOnError ? { record: false } : undefined,
+					);
+				}
 				return executeFetch(preflight, method, options, body, redactedQueryNames);
 			},
 		),
