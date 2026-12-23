@@ -16,6 +16,16 @@
   limitations under the License.
 -->
 
+## 3.5.0
+
+### Minor Changes
+
+- [#466](https://github.com/resq-software/npm/pull/466) [`c4a8377`](https://github.com/resq-software/npm/commit/c4a8377972fcfbac09f153872405d129e10235c2) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add request() and requestResponse() for calls given as one options object, and options.body on del() and options(), both sending bodies under 4.0's rules
+
+### Patch Changes
+
+- [#466](https://github.com/resq-software/npm/pull/466) [`c4a8377`](https://github.com/resq-software/npm/commit/c4a8377972fcfbac09f153872405d129e10235c2) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fix a redactedQueryParams that is not an array of names and RegExps, or holds an entry that cannot be read or matched with, failing as a defect instead of an invalid-option rejection
+
 ## 3.4.0
 
 ### Minor Changes
