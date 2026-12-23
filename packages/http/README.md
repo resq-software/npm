@@ -398,7 +398,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
 
 ### Convenience Methods
 
-All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`.
+All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`; each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)).
 
 | Function | Signature |
 |----------|-----------|
@@ -410,7 +410,7 @@ All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.H
 | `options` | `(url, options?, params?) => Effect` |
 | `head` | `(url, options?, params?) => Effect` |
 
-A response with an empty body resolves to `null`: every `head()` call, a `204`, and any other `2xx` without a body (with a `schema`, `null` is what gets validated). `head()` does not return the response headers, so it serves as an existence or reachability check (a non-2xx status fails with `status` set), not to read `Content-Length` or `ETag`.
+A response with an empty body resolves to `null`: every `head()` call, a `204`, and any other `2xx` without a body (with a `schema`, `null` is what gets validated). `head()` does not return the response headers, so it serves as an existence or reachability check (a non-2xx status fails with `status` set); to read `Content-Length` or `ETag`, use `headResponse()` (see [Response metadata](#response-metadata)).
 
 All methods support schema overloads for compile-time type safety:
 
@@ -422,6 +422,36 @@ const UserSchema = Schema.Struct({ id: Schema.Number, name: Schema.String });
 const user = get("/api/users/1", { schema: UserSchema });
 // Type: Effect<{ id: number; name: string }, ...>
 ```
+
+### Response metadata
+
+Each verb has a `*Response` twin that sends the same request and resolves to a `FetcherResponse` instead of the data alone: `getResponse`, `postResponse`, `putResponse`, `patchResponse`, `delResponse`, `optionsResponse` and `headResponse`. They take the same arguments and overloads, `schema` and `bodyType` included, and fail the same way. Every verb runs through one path, and the plain verbs resolve to its `data`.
+
+```ts
+import { getResponse, headResponse } from "@resq-systems/http";
+
+const { data, status, headers, finalUrl, attempts } = yield* getResponse("/api/users", {
+	schema: UserListSchema,
+});
+const etag = headers.etag;
+
+const { headers: file } = yield* headResponse("/files/report.pdf");
+const size = Number(file["content-length"]);
+```
+
+| Field | What it is |
+|-------|------------|
+| `data` | The decoded body, validated against `schema` when one is set. `headResponse` has none (`undefined`) and takes no `schema` |
+| `status` | The final response's status, after any redirect |
+| `headers` | The final response's headers, as Effect's `Headers`: every value is readable, and inspecting the object (logging it, `toJSON`) masks the names Effect redacts |
+| `url` | The request URL, redacted as `FetcherError.url` is, fragment included |
+| `finalUrl` | The URL the data came from, redacted the same way, without a fragment: the last hop's when a redirect was followed, otherwise the request URL (or the one your client rewrote it to) |
+| `redirected` | Whether a redirect was followed on the way, by the fetcher, by `fetch` or by your client. A client's rewrite of the URL is not a redirect |
+| `durationMs` | How long the whole call took, from the first attempt to the decoded body, backoff included, read from Effect's `Clock` |
+| `attempts` | The attempts the call made, the successful one included |
+| `traceId` | From the response's `traceparent` when it has one, otherwise the current span's, as on `FetcherError.traceId` |
+
+A redirect's target was chosen by the server: `finalUrl` redacts userinfo, sensitive and `redactedQueryParams` values, but a token in its path or nested inside a parameter's value is not redacted, so treat it as sensitive in logs, as `FetcherError.location` is.
 
 ### Schema Helpers
 

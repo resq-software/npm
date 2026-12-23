@@ -24,7 +24,7 @@
  * @module @resq-systems/http/execute
  */
 
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/http";
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
@@ -45,7 +45,7 @@ import {
 	runWithRetries,
 } from "./retry.js";
 import { currentTraceId, withSanitizedSpan } from "./tracing.js";
-import type { FetcherOptions, HttpMethod } from "./types.js";
+import type { FetcherOptions, FetcherResponse, HttpMethod } from "./types.js";
 import { isAbsoluteHttpUrl, stripFragment } from "./url.js";
 
 //#region Internal
@@ -66,6 +66,8 @@ const readAbortReason = (signal: AbortSignal): unknown => {
 /**
  * Sends a pre-flighted request: encodes the body, runs the attempts with retry,
  * the deadline and the final `onError`, all inside the sanitised client span.
+ * Resolves to the call's {@link FetcherResponse}, which every verb maps over: the
+ * plain verbs to its `data`.
  *
  * @param redactedQueryNames - Names redacted wherever the call reports its URL
  *   (see `currentQueryRedactionNames`); the same list pre-flight used.
@@ -77,7 +79,11 @@ export const executeFetch = <T>(
 	options: FetcherOptions<T>,
 	body: EncodableBody | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> => {
+): Effect.Effect<
+	FetcherResponse<T>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+> => {
 	// Under `future.boundedDefaults`, the defaults of the options it bounds; a value
 	// the caller set, `Infinity` included, is used as it is.
 	const bounded = preflight.future.boundedDefaults;
@@ -166,6 +172,8 @@ export const executeFetch = <T>(
 			);
 
 		return yield* Effect.gen(function* () {
+			// `durationMs` covers the whole call from here, backoff included.
+			const startedAt = yield* Clock.currentTimeMillis;
 			const client = yield* HttpClient.HttpClient;
 
 			const encoded = encodeRequest(method, wireUrl, body, bodyType, future.strictBody);
@@ -312,7 +320,7 @@ export const executeFetch = <T>(
 								}),
 						};
 
-			return yield* runWithRetries(
+			const success = yield* runWithRetries(
 				(attempt) => runAttempt(plan, attempt),
 				retryPolicy,
 				deadline,
@@ -339,6 +347,19 @@ export const executeFetch = <T>(
 					}),
 				),
 			);
+			const endedAt = yield* Clock.currentTimeMillis;
+			const response: FetcherResponse<T> = {
+				data: success.data,
+				status: success.status,
+				headers: success.headers,
+				url: safeUrl,
+				finalUrl: redactUrlWithPatterns(success.finalUrl, redactedQueryNames),
+				redirected: success.redirected,
+				durationMs: endedAt - startedAt,
+				attempts: success.attempt,
+				traceId: success.traceId,
+			};
+			return response;
 		}).pipe(
 			withSanitizedSpan(method, {
 				kind: "client",

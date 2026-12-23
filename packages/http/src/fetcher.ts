@@ -25,13 +25,11 @@
  * @module @resq-systems/http/fetcher
  */
 
-import { Effect, type Schema } from "effect";
+import type { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
-import { executeFetch } from "./execute.js";
-import { readOnce } from "./options.js";
 import type { EncodableBody } from "./request-body.js";
-import { currentQueryRedactionNames, failPreflight, runPreflight } from "./preflight.js";
+import { dataOf, runFetch } from "./run-fetch.js";
 import type {
 	FetcherOptions,
 	HttpMethod,
@@ -198,46 +196,8 @@ export function fetcher<T = unknown>(
 	params?: QueryParams,
 	body?: EncodableBody,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
-	return runFetch(input, method, options, params, body);
+	return dataOf(runFetch(input, method, options, params, body));
 }
-
-/**
- * The call every public function makes. The overloads above decide which body
- * goes with which `bodyType` for a typed caller; this takes any body, and the
- * encoder checks it when the call runs.
- */
-const runFetch = <T>(
-	input: string,
-	method: HttpMethod,
-	options: FetcherOptions<T>,
-	params: QueryParams | undefined,
-	body: EncodableBody | undefined,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> =>
-	// Everything happens when the effect runs, never when it is built: the base URL
-	// (environment, globals, a `baseUrl` function) is read on every run, and nothing
-	// here can throw synchronously, even in runtimes without `process`.
-	Effect.suspend(() => {
-		// Each run reads every option once, and the whole run (pre-flight, every
-		// attempt and redirect hop, the rejection path) uses the values it read.
-		const { options: once, readAll } = readOnce(options);
-		return Effect.flatMap(
-			currentQueryRedactionNames(once.redactedQueryParams),
-			(redactedQueryNames) => {
-				const preflight = runPreflight(input, once, params, redactedQueryNames, readAll);
-				// A pre-flight rejection has no package span: under
-				// `future.terminalOnError` a failure of `onError` there is not recorded
-				// on whatever span the caller is in.
-				if (preflight._tag === "Rejected") {
-					return failPreflight(
-						preflight.error,
-						once.onError,
-						preflight.terminalOnError ? { record: false } : undefined,
-					);
-				}
-				return executeFetch(preflight, method, once, body, redactedQueryNames);
-			},
-		);
-	});
 
 export function get<T = unknown>(
 	url: string,
@@ -341,7 +301,7 @@ export function post<T = unknown>(
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
-	return runFetch(url, "POST", options, params, body);
+	return dataOf(runFetch(url, "POST", options, params, body));
 }
 
 export function put<T = unknown>(
@@ -408,7 +368,7 @@ export function put<T = unknown>(
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
-	return runFetch(url, "PUT", options, params, body);
+	return dataOf(runFetch(url, "PUT", options, params, body));
 }
 
 export function patch<T = unknown>(
@@ -475,7 +435,7 @@ export function patch<T = unknown>(
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
-	return runFetch(url, "PATCH", options, params, body);
+	return dataOf(runFetch(url, "PATCH", options, params, body));
 }
 
 export function del<T = unknown>(

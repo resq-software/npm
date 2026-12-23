@@ -24,6 +24,7 @@
  */
 
 import { type Effect, Schema } from "effect";
+import type { Headers as HttpHeaders } from "effect/http";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 // Type-only, for the {@link} targets in the docs below; erased at runtime.
 import type { fetcher } from "./fetcher.js";
@@ -808,6 +809,53 @@ export interface FetcherOptions<T = unknown> {
 	 * unless such filtering is enabled at the lower network transport or HttpClient layer.
 	 */
 	blockedHosts?: readonly HostPattern[];
+}
+
+/**
+ * What the `*Response` verbs (`getResponse`, `postResponse`, ..., `headResponse`)
+ * resolve to: the decoded body with the response it came from. The plain verbs
+ * resolve to its `data`; every verb runs through the same path, so the two never
+ * disagree.
+ *
+ * @typeParam T - The decoded body: the schema's type with a `schema`, `void` for
+ *   `headResponse`.
+ * @typeParam S - The status type; `number` here.
+ */
+export interface FetcherResponse<T, S extends number = number> {
+	/** The decoded body, validated against `schema` when one is set; `undefined` for `headResponse`. */
+	readonly data: T;
+	/** The final response's status, after any redirect was followed. */
+	readonly status: S;
+	/**
+	 * The final response's headers, as Effect's `Headers`: every value stays
+	 * readable, and inspecting the object (logging it, `toJSON`) masks the names
+	 * Effect redacts in the inspecting fiber.
+	 */
+	readonly headers: HttpHeaders.Headers;
+	/** The request URL, redacted as {@link FetcherError.url} is, fragment included. */
+	readonly url: string;
+	/**
+	 * The URL of the response the data came from, redacted like `url`, without a
+	 * fragment: the last hop's when a redirect was followed (by the fetcher, the
+	 * transport or the client), otherwise the request URL. **A redirect's target
+	 * was chosen by the server**: a token in its path, or nested inside a
+	 * parameter's value, is not redacted.
+	 */
+	readonly finalUrl: string;
+	/** Whether a redirect was followed on the way to the final response. */
+	readonly redirected: boolean;
+	/**
+	 * How long the whole call took, in milliseconds, from the first attempt to the
+	 * decoded body, backoff included. It is read from Effect's `Clock`.
+	 */
+	readonly durationMs: number;
+	/** The attempts the call made, the successful one included. */
+	readonly attempts: number;
+	/**
+	 * The trace ID: from the response's `traceparent` when it has one, otherwise
+	 * the current span's, as on {@link FetcherError.traceId}.
+	 */
+	readonly traceId?: string | undefined;
 }
 
 /**
