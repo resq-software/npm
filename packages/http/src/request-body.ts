@@ -46,7 +46,10 @@ export type EncodedRequest =
 	| { readonly _tag: "Encoded"; readonly request: HttpClientRequest.HttpClientRequest }
 	| {
 			readonly _tag: "Refused";
-			readonly reason: Extract<FetcherErrorReason, "body-encoding" | "body-type-mismatch">;
+			readonly reason: Extract<
+				FetcherErrorReason,
+				"body-encoding" | "body-type-mismatch" | "body-not-allowed"
+			>;
 			readonly message: string;
 			readonly cause?: unknown;
 	  };
@@ -56,10 +59,17 @@ export type EncodedRequest =
 //#region Internal
 
 /**
- * Builds the request for `method` and `url` and attaches `body` when the method
- * carries one (`POST`, `PUT`, `PATCH`) and it is not `null` or `undefined`.
+ * Builds the request for `method` and `url` and attaches `body`.
+ *
+ * Today's rule attaches it when the method carries one (`POST`, `PUT`, `PATCH`)
+ * and it is not `null` or `undefined`, and drops it otherwise. Under
+ * `future.strictBody` (`strict`), 4.0's: only `undefined` is no body, a `GET` or
+ * `HEAD` body is refused (`body-not-allowed`), any other method sends it, and
+ * {@link refuseNonPlain} refuses a body `"json"` or `"text"` would not send as
+ * written.
  *
  * @param url - The wire URL (no fragment).
+ * @param strict - `future.strictBody`.
  * @internal
  */
 export const encodeRequest = (
@@ -67,11 +77,23 @@ export const encodeRequest = (
 	url: string,
 	body: EncodableBody | undefined,
 	bodyType: BodyType,
+	strict = false,
 ): EncodedRequest => {
 	const request = buildRequest(method, url);
-	return body != null && (method === "POST" || method === "PUT" || method === "PATCH")
-		? encodeBody(request, body, bodyType)
-		: { _tag: "Encoded", request };
+	if (!strict) {
+		return body != null && (method === "POST" || method === "PUT" || method === "PATCH")
+			? encodeBody(request, body, bodyType)
+			: { _tag: "Encoded", request };
+	}
+	if (body === undefined) return { _tag: "Encoded", request };
+	if (method === "GET" || method === "HEAD") {
+		return {
+			_tag: "Refused",
+			reason: "body-not-allowed",
+			message: `A ${method} request cannot carry a body`,
+		};
+	}
+	return refuseNonPlain(body, bodyType) ?? encodeBody(request, body, bodyType);
 };
 
 //#endregion
@@ -162,6 +184,43 @@ const encodeBody = (
 		default:
 			return assertNever(bodyType);
 	}
+};
+
+/**
+ * Under `future.strictBody`, refuses a body that `bodyType` `"json"` or `"text"`
+ * would not send as written: a function or a symbol (text would send its
+ * source or `Symbol(...)`), or an object that is not a plain object, an array
+ * or a `FormData` of this realm: a `Blob`, a buffer, a `Date`, a `Map`, a class
+ * instance. JSON would turn it into something the caller did not mean (`{}`, a
+ * date string, its own fields). Only the body itself is checked. `undefined` to
+ * encode it as usual. A body whose prototype cannot be read (a revoked `Proxy`,
+ * or one whose `getPrototypeOf` trap throws) is refused as `body-encoding` with
+ * the thrown error as `cause`, the way the encoder reports a body it cannot
+ * read, rather than sent unchecked.
+ */
+const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest | undefined => {
+	if (bodyType !== "json" && bodyType !== "text") return undefined;
+	const mismatch: EncodedRequest = {
+		_tag: "Refused",
+		reason: "body-type-mismatch",
+		message: `bodyType '${bodyType}' requires a plain object, an array, a string, a number, a boolean, null or a FormData body`,
+	};
+	// `EncodableBody` has no function or symbol, but a JavaScript caller can pass one.
+	const kind: string = typeof body;
+	if (kind === "function" || kind === "symbol") return mismatch;
+	if (typeof body !== "object" || body === null || isFormData(body)) return undefined;
+	let plain: boolean;
+	try {
+		plain = Array.isArray(body) || isPlainRecord(body);
+	} catch (cause) {
+		return {
+			_tag: "Refused",
+			reason: "body-encoding",
+			message: `Failed to serialize request body as ${bodyType === "json" ? "JSON" : "text"}`,
+			cause,
+		};
+	}
+	return plain ? undefined : mismatch;
 };
 
 /** `application/x-www-form-urlencoded`, the content type of a URL-encoded body. */

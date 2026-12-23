@@ -1025,7 +1025,7 @@ describe("future.terminalOnError: option validation", () => {
 
 		const failure = failureOf(exit);
 		expect(failure.message).toBe(
-			'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean }, got { terminalOnError: string }',
+			'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean }, got { terminalOnError: string }',
 		);
 		expect(terminal.seen).toEqual([failure]);
 	});
@@ -1042,7 +1042,7 @@ describe("future.terminalOnError: option validation", () => {
 		const { exit } = await run(options, [noContent]);
 
 		expect(failureOf(exit).message).toBe(
-			`Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean }, got { terminalOnError: ${got} }`,
+			`Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean }, got { terminalOnError: ${got} }`,
 		);
 	});
 

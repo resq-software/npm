@@ -756,7 +756,7 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 
 describe("future.bodyFreeMessages: option validation", () => {
 	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean }';
+		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean }';
 
 	it.each([
 		["yes", "string"],

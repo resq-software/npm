@@ -58,7 +58,7 @@ Core HTTP function. All convenience methods delegate to this.
 | `method` | `HttpMethod` | `"GET"` | HTTP method |
 | `options` | `FetcherOptions<T>` | `{}` | Request options |
 | `params` | `QueryParams` | -- | Query parameters |
-| `body` | `RequestBody` (`RawBody` with `bodyType: "raw"`, `UrlEncodedBody` with `"urlencoded"`) | -- | Request body (POST/PUT/PATCH only) |
+| `body` | `RequestBody` (`RawBody` with `bodyType: "raw"`, `UrlEncodedBody` with `"urlencoded"`) | -- | Request body (POST/PUT/PATCH; also DELETE/OPTIONS under `future.strictBody`) |
 
 Returns `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`.
 
@@ -91,7 +91,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
 | `tracing` | `{ clientSpan?: boolean }` | `{ clientSpan: true }` | `clientSpan: false` turns off Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
-| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
+| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it. Under `future.terminalOnError` it fires once per failed call and follows the [hook rules](#retry-hooks) instead (see [Opting into 4.0](#opting-into-40)) |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
@@ -133,7 +133,7 @@ post("https://api.example.com/payments", payment, { retries: 3, idempotencyKey: 
 
 ### Request bodies
 
-A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both mean no body.
+A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both mean no body. Under `future.strictBody`, only `undefined` means no body, a `GET` or `HEAD` body is refused and a `DELETE` or `OPTIONS` body is sent (see [Opting into 4.0](#opting-into-40)).
 
 - `bodyType: "json"` (the default) sends `JSON.stringify(body)` as `application/json`.
 - `bodyType: "text"` sends `JSON.stringify` of an object or array, or `String(...)` of a primitive, as `text/plain`.
@@ -242,7 +242,7 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 post("https://api.example.com/payments", payment, {
   retries: 3,
   idempotencyKey: true,
-  future: { strictRetry: true, terminalOnError: true, bodyFreeMessages: true },
+  future: { strictRetry: true, terminalOnError: true, bodyFreeMessages: true, strictBody: true },
 });
 ```
 
@@ -253,6 +253,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 | `strictRetry` | Only failures that can recover are retried, `POST` and `PATCH` only with an idempotency key, and a failure of the client itself is final |
 | `terminalOnError` | `onError` fires once per failed call and follows the hook rules; a throw from `retryOn` is isolated |
 | `bodyFreeMessages` | No upstream body text in error messages or in `JSON.stringify(error)`; the body stays on `responseData` and `bodyExcerpt` |
+| `strictBody` | A body is sent as written or refused: `null` is sent, a `GET`/`HEAD` body is refused, a `DELETE`/`OPTIONS` body is sent, an object JSON would mangle (or a function or symbol) is refused |
 
 **`strictRetry`** replaces the built-in retry rule with 4.0's:
 
@@ -277,6 +278,13 @@ The option is checked and read once, before anything is sent. Anything but an ob
 - **The body stays where you read it on purpose:** `responseData` (the parsed body, or the value a schema rejected), `bodyExcerpt`, and a validation error's `problems` (Effect's text, which can quote values). Anything that lists an error's fields instead of calling `toJSON`, such as Node's `util.inspect` (which `console` printing uses), still shows them, so log `JSON.stringify(error)` or `toSafeJSON()`.
 - **A `FetcherError` a custom client raises** (from a nested call made without the flag, say) is handed on as a body-free copy built the same way, a `FetcherError` in its `cause` chain included, rather than as the client's own object. The client's object is left as it was, even when frozen. Any other `cause` it carries is kept as it is.
 - Errors you build yourself are never changed.
+
+**`strictBody`** applies 4.0's request-body rules: a body is sent as written, or the call fails before anything is sent (`rejected`, `attempt: 1`, passed to `onError`, never retried). The typed overloads already keep a body off `GET`, `HEAD`, `DELETE` and `OPTIONS`, so this matters for JavaScript callers and for methods chosen at run time:
+
+- **Only `undefined` means "no body".** `null` is sent as the JSON document `null` (the text `null` with `bodyType: "text"`). `"form"`, `"raw"` and `"urlencoded"` refuse it as `body-type-mismatch`.
+- **A `GET` or `HEAD` body is refused** with `body-not-allowed`, a `null` body included, rather than dropped. `fetch` itself refuses one.
+- **A `DELETE` or `OPTIONS` body is sent,** encoded as for any other method, rather than dropped.
+- **A body that would not be sent as written is refused.** With `bodyType` `"json"` or `"text"`, a function, a symbol, or an object that is not a plain object (of any realm, or with no prototype), an array or a `FormData` of this realm fails with `body-type-mismatch`. That covers a `Blob`, `ArrayBuffer`, typed array, `URLSearchParams`, `ReadableStream`, `Date`, `Map` or class instance, which JSON would turn into `{}`, a date string or its own fields, and a `FormData` from another realm or a polyfill. Send those with `bodyType: "raw"` or `"urlencoded"`, or convert them first. Only the body itself is checked, not the values inside it. A body whose prototype cannot be read (a revoked `Proxy`, or a throwing `getPrototypeOf` trap) fails with `body-encoding`, its `cause` the thrown error.
 
 ### Composing with Effect
 
@@ -413,7 +421,7 @@ Thrown for every failure other than a schema rejection. Tell them apart by `kind
 | `parse` | a `2xx` body arrived and is not valid JSON | -- | yes |
 | `too-large` | a `2xx` body went over `maxResponseBytes`; see `limit`, `received` and `source` | -- | never, and `retryOn` is not asked |
 | `aborted` | the call's `signal` fired; the signal's `reason` is on `abortReason` | -- | never, and `retryOn` is not asked |
-| `rejected` | refused before a send, or at a redirect hop, or by the client itself under `future.strictRetry` | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit`; under `future.strictRetry` also `client-error`, `circuit-open` and `rate-limited` | never, and `retryOn` is not asked |
+| `rejected` | refused before a send, or at a redirect hop, or by the client itself under `future.strictRetry` | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit`; under `future.strictRetry` also `client-error`, `circuit-open` and `rate-limited`, and under `future.strictBody` also `body-not-allowed` | never, and `retryOn` is not asked |
 
 More reasons may be added in minor releases. The last column is today's rule; [`future.strictRetry`](#opting-into-40) applies 4.0's.
 

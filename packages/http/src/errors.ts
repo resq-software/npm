@@ -69,7 +69,12 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * - `body-encoding`: the body has no JSON form (a cycle, a `BigInt`), or its
  *   bytes or fields cannot be read (a detached buffer, a getter that throws).
  * - `body-type-mismatch`: the body is not one `bodyType` sends (`"form"`
- *   without a `FormData`; `"raw"` or `"urlencoded"` with anything else).
+ *   without a `FormData`; `"raw"` or `"urlencoded"` with anything else; under
+ *   `future.strictBody`, `null` for those three, or a function, a symbol or
+ *   an object that is not a plain object, an array or a `FormData` for
+ *   `"json"` and `"text"`).
+ * - `body-not-allowed`: under `future.strictBody`, a `GET` or `HEAD` call was
+ *   given a body.
  *
  * Rejected at a redirect:
  * - `redirect-refused`: the hop's scheme or host was refused.
@@ -107,6 +112,7 @@ export type FetcherErrorReason =
 	| "scheme-not-allowed"
 	| "body-encoding"
 	| "body-type-mismatch"
+	| "body-not-allowed"
 	| "redirect-refused"
 	| "redirect-unfollowable"
 	| "redirect-invalid-location"
