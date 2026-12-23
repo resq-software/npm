@@ -24,19 +24,25 @@
 
 import { compileDefaults, type FetcherDefaults } from "./defaults.js";
 import type { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+import type { request, requestResponse } from "./request.js";
 import type { EncodableBody } from "./request-body.js";
-import {
-	type delResponse,
-	type getResponse,
-	type headResponse,
-	type optionsResponse,
-	type patchResponse,
-	type postResponse,
-	type putResponse,
-	withoutData,
+import type {
+	delResponse,
+	getResponse,
+	headResponse,
+	optionsResponse,
+	patchResponse,
+	postResponse,
+	putResponse,
 } from "./response-verbs.js";
-import { dataOf, runFetch } from "./run-fetch.js";
-import type { FetcherOptions, HttpMethod, QueryParams } from "./types.js";
+import { BODY_OPTION, dataOf, runFetch, runRequest, withoutData } from "./run-fetch.js";
+import type {
+	BodyOptions,
+	FetcherOptions,
+	FetcherRequest,
+	HttpMethod,
+	QueryParams,
+} from "./types.js";
 
 /**
  * The verbs of a {@link makeFetcher} client. Each takes what the package's verb
@@ -59,6 +65,8 @@ export interface Fetcher {
 	readonly delResponse: typeof delResponse;
 	readonly optionsResponse: typeof optionsResponse;
 	readonly headResponse: typeof headResponse;
+	readonly request: typeof request;
+	readonly requestResponse: typeof requestResponse;
 }
 
 /**
@@ -81,8 +89,9 @@ export interface Fetcher {
  * - `idempotencyKey: true` makes a new key for every call; a key is never shared.
  * - Every other option, `retryOn` included, is replaced by the call's.
  *
- * `schema`, `responseType` and `bodyType` type one call's result or body, so
- * they are set on the call, not here. The defaults are checked and copied when
+ * `schema`, `responseType` and `bodyType` type one call's result or body, and
+ * `url`, `method`, `params` and `body` are one call's request, so they are set on
+ * the call, not here. The defaults are checked and copied when
  * the client is made: changing the object afterwards changes nothing.
  *
  * Headers in `headers` go to every host a call reaches. Put credentials in
@@ -114,7 +123,7 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 		method: HttpMethod,
 		callOptions: FetcherOptions<T> | undefined,
 		params: QueryParams | undefined,
-		body: EncodableBody | undefined,
+		body: EncodableBody | undefined | typeof BODY_OPTION,
 	) => runFetch<T>(url, method, callOptions ?? {}, params, body, client);
 	return Object.freeze({
 		fetcher: (<T>(
@@ -144,10 +153,13 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			callOptions?: FetcherOptions<T>,
 			params?: QueryParams,
 		) => dataOf(run(url, "PATCH", callOptions, params, body))) as typeof patch,
-		del: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
-			dataOf(run(url, "DELETE", callOptions, params, undefined))) as typeof del,
-		options: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
-			dataOf(run(url, "OPTIONS", callOptions, params, undefined))) as typeof options,
+		del: (<T>(url: string, callOptions?: FetcherOptions<T> & BodyOptions, params?: QueryParams) =>
+			dataOf(run(url, "DELETE", callOptions, params, BODY_OPTION))) as typeof del,
+		options: (<T>(
+			url: string,
+			callOptions?: FetcherOptions<T> & BodyOptions,
+			params?: QueryParams,
+		) => dataOf(run(url, "OPTIONS", callOptions, params, BODY_OPTION))) as typeof options,
 		head: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
 			dataOf(run(url, "HEAD", callOptions, params, undefined))) as typeof head,
 		getResponse: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
@@ -170,14 +182,24 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			callOptions?: FetcherOptions<T>,
 			params?: QueryParams,
 		) => run(url, "PATCH", callOptions, params, body)) as typeof patchResponse,
-		delResponse: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
-			run(url, "DELETE", callOptions, params, undefined)) as typeof delResponse,
-		optionsResponse: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
-			run(url, "OPTIONS", callOptions, params, undefined)) as typeof optionsResponse,
+		delResponse: (<T>(
+			url: string,
+			callOptions?: FetcherOptions<T> & BodyOptions,
+			params?: QueryParams,
+		) => run(url, "DELETE", callOptions, params, BODY_OPTION)) as typeof delResponse,
+		optionsResponse: (<T>(
+			url: string,
+			callOptions?: FetcherOptions<T> & BodyOptions,
+			params?: QueryParams,
+		) => run(url, "OPTIONS", callOptions, params, BODY_OPTION)) as typeof optionsResponse,
 		headResponse: ((
 			url: string,
 			callOptions?: Omit<FetcherOptions<unknown>, "schema">,
 			params?: QueryParams,
 		) => withoutData(run(url, "HEAD", callOptions, params, undefined))) as typeof headResponse,
+		request: (<T>(init: FetcherRequest<T>) =>
+			dataOf(runRequest<T>(init, client, false))) as typeof request,
+		requestResponse: (<T>(init: FetcherRequest<T>) =>
+			runRequest<T>(init, client, true)) as typeof requestResponse,
 	});
 };

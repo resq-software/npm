@@ -29,8 +29,9 @@ import type { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 import type { EncodableBody } from "./request-body.js";
-import { dataOf, runFetch } from "./run-fetch.js";
+import { BODY_OPTION, dataOf, runFetch } from "./run-fetch.js";
 import type {
+	BodyOptions,
 	FetcherOptions,
 	HttpMethod,
 	ModeFromOptions,
@@ -606,22 +607,23 @@ export function patch<T = unknown>(
 
 export function del<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & {
-		readonly responseType: R;
-		readonly schema?: undefined;
-	},
+	options: FetcherOptions<ResponseData<R>> &
+		BodyOptions & {
+			readonly responseType: R;
+			readonly schema?: undefined;
+		},
 	params?: QueryParams,
 ): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function del<T = unknown>(
 	url: string,
-	options?: FetcherOptions<T>,
+	options?: FetcherOptions<T> & BodyOptions,
 	params?: QueryParams,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function del<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
-	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
+	options: FetcherOptions<Schema.Schema.Type<S>> & BodyOptions & { schema: S },
 	params?: QueryParams,
 ): Effect.Effect<
 	Schema.Schema.Type<S>,
@@ -632,29 +634,44 @@ export function del<S extends SyncSchema<Schema.Schema.Type<S>>>(
 /**
  * Issue an HTTP DELETE. Named `del` because `delete` is a reserved
  * keyword. Convenience wrapper around {@link fetcher}.
+ *
+ * A body goes in `options.body`, typed by `options.bodyType` (see
+ * {@link BodyOptions}), and is sent under 4.0's rules whatever
+ * `future.strictBody` says: only `undefined` means "no body", and `null` is sent
+ * as the JSON document `null`.
+ *
+ * @example
+ * ```ts
+ * yield* del("/api/sessions", { body: { ids: [1, 2] } });
+ * ```
  */
-export function del<T = unknown>(url: string, options?: FetcherOptions<T>, params?: QueryParams) {
-	return fetcher<T>(url, "DELETE", options, params);
+export function del<T = unknown>(
+	url: string,
+	options: FetcherOptions<T> & BodyOptions = {},
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	return dataOf(runFetch(url, "DELETE", options, params, BODY_OPTION));
 }
 
 export function options<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & {
-		readonly responseType: R;
-		readonly schema?: undefined;
-	},
+	options: FetcherOptions<ResponseData<R>> &
+		BodyOptions & {
+			readonly responseType: R;
+			readonly schema?: undefined;
+		},
 	params?: QueryParams,
 ): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function options<T = unknown>(
 	url: string,
-	options?: FetcherOptions<T>,
+	options?: FetcherOptions<T> & BodyOptions,
 	params?: QueryParams,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
 
 export function options<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
-	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
+	options: FetcherOptions<Schema.Schema.Type<S>> & BodyOptions & { schema: S },
 	params?: QueryParams,
 ): Effect.Effect<
 	Schema.Schema.Type<S>,
@@ -666,13 +683,15 @@ export function options<S extends SyncSchema<Schema.Schema.Type<S>>>(
  * Issue an HTTP OPTIONS. Used for CORS pre-flight discovery and
  * server-supported-method probes. Convenience wrapper around
  * {@link fetcher}.
+ *
+ * A body goes in `options.body`, typed and sent as {@link del} sends one.
  */
 export function options<T = unknown>(
 	url: string,
-	options?: FetcherOptions<T>,
+	options: FetcherOptions<T> & BodyOptions = {},
 	params?: QueryParams,
-) {
-	return fetcher<T>(url, "OPTIONS", options, params);
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	return dataOf(runFetch(url, "OPTIONS", options, params, BODY_OPTION));
 }
 
 export function head<R extends TypedResponseType, _Mode extends ModeFromOptions>(

@@ -168,6 +168,8 @@ describe("makeFetcher: creation", () => {
 				"postResponse",
 				"put",
 				"putResponse",
+				"request",
+				"requestResponse",
 			].sort(),
 		);
 		for (const verb of Object.values(client)) expect(typeof verb).toBe("function");

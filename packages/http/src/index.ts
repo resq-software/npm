@@ -58,6 +58,7 @@ export { asHttpClient, provideHttpClient } from "./client.js";
 export { FetcherError, FetcherValidationError, STATUS_ERROR_HEADERS } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 export { type Fetcher, makeFetcher } from "./make-fetcher.js";
+export { request, requestResponse } from "./request.js";
 export {
 	delResponse,
 	getResponse,
@@ -71,8 +72,10 @@ export { DEFAULT_RETRY_STATUSES } from "./retry.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
 	AttemptErrorContext,
+	BodyOptions,
 	FetcherHookResult,
 	FetcherOptions,
+	FetcherRequest,
 	FetcherResponse,
 	FutureOptions,
 	Headers,

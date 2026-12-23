@@ -25,10 +25,11 @@
  * @module @resq-systems/http/response-verbs
  */
 
-import { Effect, type Schema } from "effect";
+import type { Schema } from "effect";
 import type { EncodableBody } from "./request-body.js";
-import { type ResponseEffect, runFetch } from "./run-fetch.js";
+import { BODY_OPTION, type ResponseEffect, runFetch, withoutData } from "./run-fetch.js";
 import type {
+	BodyOptions,
 	FetcherOptions,
 	FetcherResponse,
 	ModeFromOptions,
@@ -347,66 +348,70 @@ export function patchResponse<T = unknown>(
 
 export function delResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & {
-		readonly responseType: R;
-		readonly schema?: undefined;
-	},
+	options: FetcherOptions<ResponseData<R>> &
+		BodyOptions & {
+			readonly responseType: R;
+			readonly schema?: undefined;
+		},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
 export function delResponse<T = unknown>(
 	url: string,
-	options?: FetcherOptions<T>,
+	options?: FetcherOptions<T> & BodyOptions,
 	params?: QueryParams,
 ): ResponseEffect<T>;
 
 export function delResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
-	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
+	options: FetcherOptions<Schema.Schema.Type<S>> & BodyOptions & { schema: S },
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
 /**
- * Issue an HTTP DELETE, as {@link del} does, and resolve to the {@link FetcherResponse}.
+ * Issue an HTTP DELETE, as {@link del} does (a body goes in `options.body`), and
+ * resolve to the {@link FetcherResponse}.
  */
 export function delResponse<T = unknown>(
 	url: string,
-	options: FetcherOptions<T> = {},
+	options: FetcherOptions<T> & BodyOptions = {},
 	params?: QueryParams,
 ): ResponseEffect<T> {
-	return runFetch(url, "DELETE", options, params, undefined);
+	return runFetch(url, "DELETE", options, params, BODY_OPTION);
 }
 
 export function optionsResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & {
-		readonly responseType: R;
-		readonly schema?: undefined;
-	},
+	options: FetcherOptions<ResponseData<R>> &
+		BodyOptions & {
+			readonly responseType: R;
+			readonly schema?: undefined;
+		},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
 export function optionsResponse<T = unknown>(
 	url: string,
-	options?: FetcherOptions<T>,
+	options?: FetcherOptions<T> & BodyOptions,
 	params?: QueryParams,
 ): ResponseEffect<T>;
 
 export function optionsResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
-	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
+	options: FetcherOptions<Schema.Schema.Type<S>> & BodyOptions & { schema: S },
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
 /**
- * Issue an HTTP OPTIONS, as {@link options} does, and resolve to the {@link FetcherResponse}.
+ * Issue an HTTP OPTIONS, as {@link options} does (a body goes in `options.body`),
+ * and resolve to the {@link FetcherResponse}.
  */
 export function optionsResponse<T = unknown>(
 	url: string,
-	options: FetcherOptions<T> = {},
+	options: FetcherOptions<T> & BodyOptions = {},
 	params?: QueryParams,
 ): ResponseEffect<T> {
-	return runFetch(url, "OPTIONS", options, params, undefined);
+	return runFetch(url, "OPTIONS", options, params, BODY_OPTION);
 }
 
 /**
@@ -428,13 +433,5 @@ export function headResponse(
 ): ResponseEffect<void> {
 	return withoutData(runFetch<unknown>(url, "HEAD", options, params, undefined));
 }
-
-/**
- * A `HEAD` response as {@link headResponse} resolves to it: with no data.
- *
- * @internal
- */
-export const withoutData = (response: ResponseEffect<unknown>): ResponseEffect<void> =>
-	Effect.map(response, (resolved): FetcherResponse<void> => ({ ...resolved, data: undefined }));
 
 //#endregion

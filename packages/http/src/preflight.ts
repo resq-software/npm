@@ -214,14 +214,40 @@ export const runPreflight = (
 	// after the options checked before it.
 	const future = resolveFuture(options);
 	const checked = checkPreflight(input, options, params, redactedQueryNames, future, readAll);
-	if (checked._tag === "Ready") return checked;
-	// Under `future.bodyFreeMessages` the rejection serialises as its
-	// `toSafeJSON()`, before `onError` sees it. An invalid `future` leaves it as
-	// it is, like every other flag.
+	return checked._tag === "Ready" ? checked : asRejection(checked.error, future);
+};
+
+/**
+ * Rejects a call whose own arguments cannot be used before pre-flight checks
+ * its options: what `request()` takes beside them (`url`, `method`, `params`,
+ * `body`), or `options.body`. The rejection is pre-flight's: `rejected`, the
+ * first attempt, nothing sent, and `onError` runs as `future` says.
+ *
+ * @param url - The redacted URL to report, or `""` when there is none.
+ * @internal
+ */
+export const rejectCall = (
+	options: PreflightOptions,
+	message: string,
+	url: string,
+	reason: Extract<PreflightReason, "invalid-option" | "invalid-url">,
+): Extract<Preflight, { readonly _tag: "Rejected" }> =>
+	asRejection(rejectPreflight(message, url, reason).error, resolveFuture(options));
+
+/**
+ * A rejection as pre-flight reports it, once `future` is read. Under
+ * `future.bodyFreeMessages` the error serialises as its `toSafeJSON()`, before
+ * `onError` sees it. An invalid `future` leaves it as it is, like every other
+ * flag, and keeps today's `onError`.
+ */
+const asRejection = (
+	error: FetcherError,
+	future: ReturnType<typeof resolveFuture>,
+): Extract<Preflight, { readonly _tag: "Rejected" }> => {
 	const flags = future.ok ? future.future : undefined;
 	return {
-		...checked,
-		error: flags?.bodyFreeMessages === true ? asBodyFree(checked.error) : checked.error,
+		_tag: "Rejected",
+		error: flags?.bodyFreeMessages === true ? asBodyFree(error) : error,
 		terminalOnError: flags?.terminalOnError === true,
 	};
 };
@@ -488,7 +514,7 @@ const rejectPreflight = (
 	url: string,
 	reason: PreflightReason,
 	cause?: unknown,
-): Checked => ({
+): Extract<Checked, { readonly _tag: "Rejected" }> => ({
 	_tag: "Rejected",
 	error: new FetcherError(message, url, undefined, undefined, 1, {
 		kind: "rejected",

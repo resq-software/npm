@@ -84,7 +84,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in a non-2xx error message, in `bodyExcerpt`, and in `responseData.responseText` of an unparseable 2xx body (`Infinity` keeps all) |
 | `maxResponseBytes` | `number` | `Infinity` (10 MiB under `future.boundedDefaults`) | Most bytes of a `2xx` body read; a larger body is cancelled and fails as `too-large` (see [Response size limits](#response-size-limits)) |
 | `maxErrorBodyBytes` | `number` | `Infinity` (64 KiB under `future.boundedDefaults`) | Most bytes of a non-2xx body read for the error; the rest is cancelled and the call still fails as the status (see [Response size limits](#response-size-limits)) |
-| `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
+| `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults. Anything but an array of names and `RegExp`s fails the call as `invalid-option`, before anything is sent. Each `RegExp` is copied from its source and flags, so one that only looks like a `RegExp` (a `Proxy`) is refused, and one whose `exec` was replaced matches as a plain `RegExp` |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
 | `idempotencyKey` | `string \| true` | -- | Sends an `Idempotency-Key` header, the same on every retry and kept to the first request's origin; `true` makes a v4 UUID (see [Idempotency keys](#idempotency-keys)) |
@@ -136,7 +136,7 @@ post("https://api.example.com/payments", payment, { retries: 3, idempotencyKey: 
 
 ### Request bodies
 
-A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both mean no body. Under `future.strictBody`, only `undefined` means no body, a `GET` or `HEAD` body is refused and a `DELETE` or `OPTIONS` body is sent (see [Opting into 4.0](#opting-into-40)).
+A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both mean no body. Under `future.strictBody`, only `undefined` means no body, a `GET` or `HEAD` body is refused and a `DELETE` or `OPTIONS` body is sent (see [Opting into 4.0](#opting-into-40)). A body given to `request()`, or to `del()` and `options()` as `options.body`, always follows those rules (see [One-object calls](#one-object-calls-request)).
 
 - `bodyType: "json"` (the default) sends `JSON.stringify(body)` as `application/json`.
 - `bodyType: "text"` sends `JSON.stringify` of an object or array, or `String(...)` of a primitive, as `text/plain`.
@@ -316,7 +316,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 - **A `FetcherError` a custom client raises** (from a nested call made without the flag, say) is handed on as a body-free copy built the same way, a `FetcherError` in its `cause` chain included, rather than as the client's own object. The client's object is left as it was, even when frozen. Any other `cause` it carries is kept as it is.
 - Errors you build yourself are never changed.
 
-**`strictBody`** applies 4.0's request-body rules: a body is sent as written, or the call fails before anything is sent (`rejected`, `attempt: 1`, passed to `onError`, never retried). The typed overloads already keep a body off `GET`, `HEAD`, `DELETE` and `OPTIONS`, so this matters for JavaScript callers and for methods chosen at run time:
+**`strictBody`** applies 4.0's request-body rules: a body is sent as written, or the call fails before anything is sent (`rejected`, `attempt: 1`, passed to `onError`, never retried). The positional overloads already keep a body off `GET`, `HEAD`, `DELETE` and `OPTIONS`, so this matters for JavaScript callers and for methods chosen at run time. A body given to `request()`, or to `del()` and `options()` as `options.body`, follows these rules without the flag:
 
 - **Only `undefined` means "no body".** `null` is sent as the JSON document `null` (the text `null` with `bodyType: "text"`). `"form"`, `"raw"` and `"urlencoded"` refuse it as `body-type-mismatch`.
 - **A `GET` or `HEAD` body is refused** with `body-not-allowed`, a `null` body included, rather than dropped. `fetch` itself refuses one.
@@ -433,6 +433,9 @@ All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.H
 | `del` | `(url, options?, params?) => Effect` |
 | `options` | `(url, options?, params?) => Effect` |
 | `head` | `(url, options?, params?) => Effect` |
+| `request` | `({ url, method?, params?, body?, ...options }) => Effect` |
+
+`del` and `options` take a body as `options.body`, typed by `options.bodyType` (see [One-object calls](#one-object-calls-request)).
 
 A response with an empty body resolves to `null`: every `head()` call, a `204`, and any other `2xx` without a body (with a `schema`, `null` is what gets validated). `head()` does not return the response headers, so it serves as an existence or reachability check (a non-2xx status fails with `status` set); to read `Content-Length` or `ETag`, use `headResponse()` (see [Response metadata](#response-metadata)).
 
@@ -446,6 +449,28 @@ const UserSchema = Schema.Struct({ id: Schema.Number, name: Schema.String });
 const user = get("/api/users/1", { schema: UserSchema });
 // Type: Effect<{ id: number; name: string }, ...>
 ```
+
+### One-object calls (`request`)
+
+`request(init)` takes the whole call as one object: `url`, `method` (`"GET"` when left out), `params` and `body`, beside any option. `requestResponse(init)` is its `*Response` twin. Both run the verbs' path, so a call resolves and fails as the verb for its method does, with the same pre-flight, retries, redirects and hooks. A `HEAD` call resolves as `head()` and `headResponse()` do: `requestResponse()` leaves out `data`.
+
+```ts
+import { request } from "@resq-systems/http";
+
+const user = yield* request<User>({
+	method: "PATCH",
+	url: "/api/users/7",
+	body: { name: "Ada" },
+	retries: 2,
+});
+yield* request({ method: "DELETE", url: "/api/sessions", body: { ids: [1, 2] } });
+```
+
+- **The body follows 4.0's rules,** whatever `future.strictBody` says (see [Opting into 4.0](#opting-into-40)): only `undefined` means no body, `null` is sent as the JSON document `null`, a `GET` or `HEAD` body fails with `body-not-allowed`, a `DELETE` or `OPTIONS` body is sent, and `"json"` and `"text"` refuse a body JSON would mangle (`body-type-mismatch`). A new entry point can start on 4.0's rules, so 4.0 will not change what it sends.
+- **The types follow the method.** A `GET` or `HEAD` call takes no `body`, a `HEAD` call takes no `schema`, and a body is typed by `bodyType` as `post`'s is. The object's type is exported as `FetcherRequest`, and the body pairing as `BodyOptions`.
+- **The object is read when the effect runs,** each field once per run and before the options are checked, so the same effect can run again, and replacing a field (in a `baseUrl` function, say) changes the next run, not this one. The `body` and `params` objects themselves are not copied, as the verbs' are not, so changing what is inside them can still change what is sent, up to the point each is read: `params` becomes the query string in pre-flight, just after a `baseUrl` function runs, and `body` is encoded once, after pre-flight and before the first attempt. Later changes do not reach the call, and a retry sends the same body. A call fails as `rejected`, before anything is sent, when it gets anything but an object, a `url` that is not a string (`invalid-url`), a `method` the package does not send, `params` that are not an object, or a field whose getter throws (`invalid-option`). Methods are upper case: `"get"` is refused, not converted. The failure is passed to `onError`, a client's included. Its message names the field and the type of the value, and quotes a method only when it is a short word, so a URL passed there by mistake is never shown.
+
+`del()` and `options()`, and their `*Response` twins, take a body the same way, as `options.body`, under the same rules: `del("/api/sessions", { body: { ids: [1, 2] } })`. The other verbs never read `options.body`: `post`, `put` and `patch` take their body as an argument, and `get` and `head` send none.
 
 ### Response metadata
 
@@ -479,7 +504,7 @@ A redirect's target was chosen by the server: `finalUrl` redacts userinfo, sensi
 
 ### Clients with defaults (`makeFetcher`)
 
-`makeFetcher(defaults)` returns the verbs above, `fetcher` and every `*Response` twin included, with `defaults` merged into each call's options. The merge happens before pre-flight, so a client's host lists, origin headers and redirect checks apply to every call it makes, and its verbs take the same arguments and overloads as the package's.
+`makeFetcher(defaults)` returns the verbs above, `fetcher`, `request` and every `*Response` twin included, with `defaults` merged into each call's options. The merge happens before pre-flight, so a client's host lists, origin headers and redirect checks apply to every call it makes, and its verbs take the same arguments and overloads as the package's.
 
 ```ts
 import { makeFetcher } from "@resq-systems/http";
@@ -511,7 +536,7 @@ Each option merges in its own way, and a call cannot take away a default's prote
 | `idempotencyKey` | A default can only be `true`, which makes a new key for every call. A call can still pass its own key |
 | Everything else, `retryOn` included | The call's value replaces the default's; leaving it unset or `undefined` keeps the default |
 
-`schema`, `responseType` and `bodyType` type one call's result or body, so they are set on the call: `makeFetcher` refuses them as defaults, at compile time and at run time. It also refuses every other mistake in the defaults when the client is made: an unknown or misspelt option, a value of the wrong type, a header name that is not a token, a header value with a line break, an `Idempotency-Key` header (every call would share it), or a header name set twice in different cases. It throws a `TypeError` that names the option and never quotes a header value. The defaults are copied when the client is made, so changing the object afterwards changes nothing.
+`schema`, `responseType` and `bodyType` type one call's result or body, and `url`, `method`, `params` and `body` are one call's request, so they are set on the call: `makeFetcher` refuses them as defaults, at compile time and at run time. It also refuses every other mistake in the defaults when the client is made: an unknown or misspelt option, a value of the wrong type, a header name that is not a token, a header value with a line break, an `Idempotency-Key` header (every call would share it), or a header name set twice in different cases. It throws a `TypeError` that names the option and never quotes a header value. The defaults are copied when the client is made, so changing the object afterwards changes nothing.
 
 `headers` go to every host a call reaches, a redirect's target included: across origins only `Authorization`, `Proxy-Authorization` and `Cookie` are dropped (see [Redirects](#redirects)). Put credentials in `originHeaders`, keyed by the origin that should see them.
 

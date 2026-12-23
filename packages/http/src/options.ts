@@ -456,8 +456,12 @@ export const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"strictUrls",
 ]);
 
-/** A refused flag value as the message names it: by type, never its text. */
-const showKind = (value: unknown): string =>
+/**
+ * A refused value as the message names it: by type, never its text.
+ *
+ * @internal
+ */
+export const showKind = (value: unknown): string =>
 	value === null ? "null" : isArraySafely(value) ? "array" : typeof value;
 
 /**
@@ -481,6 +485,92 @@ const readFlag = (
 	if (value === undefined) return { ok: true, on: false };
 	if (typeof value === "boolean") return { ok: true, on: value };
 	return { ok: false, message: `${expected}, got { ${flag}: ${showKind(value)} }` };
+};
+
+/**
+ * One `redactedQueryParams` entry as the fetcher keeps it: a name as given, or a
+ * new `RegExp` made from a `RegExp`'s own source and flags. Matching (Effect's
+ * `isRedactedName` calls `name.search(pattern)`) then cannot throw while a URL
+ * is redacted, whatever the caller passed: a `Proxy` around a `RegExp`, an
+ * object that only inherits from `RegExp.prototype`, or a `RegExp` whose `exec`
+ * was replaced. `new RegExp` copies a real one from its internal slots and
+ * throws for the others, so they are refused (`unreadable`), as a revoked
+ * `Proxy` is, whose `instanceof` check throws.
+ *
+ * @internal
+ */
+export const copyRedactedName = (
+	entry: unknown,
+):
+	| { readonly ok: true; readonly name: string | RegExp }
+	| { readonly ok: false; readonly unreadable: boolean } => {
+	if (typeof entry === "string") return { ok: true, name: entry };
+	try {
+		if (!(entry instanceof RegExp)) return { ok: false, unreadable: false };
+		return { ok: true, name: new RegExp(entry) };
+	} catch {
+		return { ok: false, unreadable: true };
+	}
+};
+
+/**
+ * Reads `redactedQueryParams` once, inside a guard, and checks it before any URL
+ * is redacted with it: `undefined` or `null` (none), or an array of names and
+ * `RegExp`s. A getter that throws, anything but an array, an array that cannot
+ * be read and an entry of any other kind are refused, so a mistaken list fails
+ * the call as an invalid option rather than as a defect. The array is read by
+ * index, never through its iterator, and copied, each `RegExp` too (see
+ * {@link copyRedactedName}): the run redacts with the names it checked.
+ *
+ * @internal
+ */
+export const readRedactedQueryParams = (options: {
+	readonly redactedQueryParams?: unknown;
+}):
+	| { readonly ok: true; readonly names: ReadonlyArray<string | RegExp> | undefined }
+	| { readonly ok: false; readonly message: string } => {
+	const invalid = 'Invalid option "redactedQueryParams"';
+	let value: unknown;
+	try {
+		value = options.redactedQueryParams;
+	} catch {
+		return { ok: false, message: `${invalid}: got a value that cannot be read` };
+	}
+	if (value === undefined || value === null) return { ok: true, names: undefined };
+	let isArray: boolean;
+	try {
+		isArray = Array.isArray(value);
+	} catch {
+		// A revoked `Proxy`.
+		return { ok: false, message: `${invalid}: got a value that cannot be read` };
+	}
+	if (!isArray) {
+		return {
+			ok: false,
+			message: `${invalid}: expected an array of names or RegExps, got ${showKind(value)}`,
+		};
+	}
+	const entries: unknown[] = [];
+	try {
+		const list = value as ArrayLike<unknown>;
+		for (let index = 0; index < list.length; index++) entries.push(list[index]);
+	} catch {
+		return { ok: false, message: `${invalid}: got an array that cannot be read` };
+	}
+	const names: Array<string | RegExp> = [];
+	for (const entry of entries) {
+		const copied = copyRedactedName(entry);
+		if (!copied.ok) {
+			return {
+				ok: false,
+				message: copied.unreadable
+					? `${invalid}: got an entry that cannot be read in the list`
+					: `${invalid}: expected names or RegExps, got ${showKind(entry)} in the list`,
+			};
+		}
+		names.push(copied.name);
+	}
+	return { ok: true, names: Object.freeze(names) };
 };
 
 /**

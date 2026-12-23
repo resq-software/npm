@@ -32,6 +32,7 @@ import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observab
 import {
 	CLIENT_POLICY,
 	type ClientPolicy,
+	copyRedactedName,
 	FUTURE_FLAGS,
 	findInvalidHook,
 	findInvalidJitter,
@@ -104,6 +105,12 @@ type Observer = (...args: ReadonlyArray<unknown>) => unknown;
 //#region Constants
 
 const PER_CALL: ReadonlySet<string> = new Set(PER_CALL_OPTIONS);
+
+/**
+ * What `request()` takes beside the options, and `del()` and `options()` take as
+ * `options.body`: one call's request, so never a default.
+ */
+const REQUEST_FIELDS: ReadonlySet<string> = new Set(["url", "method", "params", "body"]);
 
 const isDefaultName = (key: PropertyKey): key is DefaultName =>
 	typeof key === "string" && OPTION_NAMES.includes(key as OptionName) && !PER_CALL.has(key);
@@ -278,14 +285,21 @@ const checkHostList = (
 
 const checkRedactedNames = (value: unknown): ReadonlyArray<string | RegExp> => {
 	const entries = arrayEntries("redactedQueryParams", "an array of names or RegExps", value);
+	const names: Array<string | RegExp> = [];
 	for (const entry of entries) {
-		if (typeof entry !== "string" && !(entry instanceof RegExp)) {
+		// Each `RegExp` is copied, so matching cannot throw on any call (see
+		// `copyRedactedName`).
+		const copied = copyRedactedName(entry);
+		if (!copied.ok) {
 			throw refusal(
-				`Invalid option "redactedQueryParams": expected names or RegExps, got ${kindOf(entry)} in the list`,
+				copied.unreadable
+					? 'Invalid option "redactedQueryParams": got an entry that cannot be read in the list'
+					: `Invalid option "redactedQueryParams": expected names or RegExps, got ${kindOf(entry)} in the list`,
 			);
 		}
+		names.push(copied.name);
 	}
-	return Object.freeze(entries as ReadonlyArray<string | RegExp>);
+	return Object.freeze(names);
 };
 
 const checkBaseUrl = (value: unknown): unknown => {
@@ -389,7 +403,9 @@ export const compileDefaults = (defaults: unknown): ClientDefaults => {
 		throw refusal(
 			PER_CALL.has(unknown.key)
 				? `${shown(unknown.key)} types one call's result or body, so it is set on the call, not as a default`
-				: `unknown option ${shown(unknown.key)}`,
+				: REQUEST_FIELDS.has(unknown.key)
+					? `${shown(unknown.key)} is part of one call's request, so it is set on the call, not as a default`
+					: `unknown option ${shown(unknown.key)}`,
 		);
 	}
 	const read = new Map<DefaultName, unknown>();
