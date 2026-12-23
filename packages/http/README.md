@@ -255,9 +255,9 @@ const ack = post("https://api.example.com/events", event, { responseType: "void"
 | `"void"` | `undefined`; the body is not read | `undefined` |
 
 - `"json"`, `"text"` and `"bytes"` read within `maxResponseBytes`, and a larger body fails as `too-large` as before. `"void"` reads nothing, so the limit does not apply: a fetch body is cancelled at once, and on any other `HttpClient` backend the body goes when the attempt ends, as every response does.
-- `"text"` drops a leading byte-order mark and replaces malformed bytes. An unknown, empty or `replacement` label falls back to UTF-8.
+- `"text"` reads the `charset` parameter as the WHATWG MIME type parser does (a `;` inside a quoted value does not end it, escapes are undone, an empty value is skipped), drops a leading byte-order mark and replaces malformed bytes. An unknown, empty or `replacement` label falls back to UTF-8.
 - A `schema` validates the value read: the parsed JSON, the string, the bytes or `undefined`. A schema's type is the call's type, so `get(url, { responseType: "text", schema: Schema.NumberFromString })` is an `Effect<number, ...>`.
-- With a literal `responseType` and no schema, every verb, `fetcher()` and the `*Response` verbs type the result as the type reads it. An explicit type argument (`get<User>(url, { responseType: "text" })`) is an unchecked assertion, as without the option. `headResponse()`'s `data` stays `undefined`.
+- With a literal `responseType` and no schema, every verb, `fetcher()` (its method given or left `undefined`) and the `*Response` verbs type the result as the type reads it. With a schema, the schema's own output type is kept, literal or branded. An explicit type argument (`get<User>(url, { responseType: "text" })`, even `get<"text">(...)`) is kept as the result type, an unchecked assertion as without the option. `headResponse()`'s `data` stays `undefined`.
 - Any other value fails pre-flight as `rejected` with reason `invalid-option`, before anything is sent.
 
 ### Opting into 4.0

@@ -896,6 +896,14 @@ export interface ResponseDataByType {
 /** A {@link ResponseType} with a fixed result type: every one but `"json"`. */
 export type TypedResponseType = keyof ResponseDataByType;
 
+/**
+ * The second type parameter of the `responseType` overloads: never passed, and
+ * there only so they take two. A call with one explicit type argument
+ * (`get<User>(...)`, even `get<"text">(...)`) skips them, so that argument stays
+ * its result type.
+ */
+export type ModeFromOptions = "from-options";
+
 /** What a body read as `R` is. */
 export type ResponseData<R extends TypedResponseType> = ResponseDataByType[R];
 

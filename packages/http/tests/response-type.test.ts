@@ -138,6 +138,30 @@ describe('responseType: "text"', () => {
 	});
 
 	it.each([
+		[
+			"a semicolon inside an earlier quoted value",
+			'text/plain; x="a;charset=utf-8;b"; charset=windows-1252',
+		],
+		["a quoted-pair escape", 'text/plain; charset="windows\\-1252"'],
+		["an empty charset before a valid one", 'text/plain; charset=""; charset=windows-1252'],
+		["an unterminated quoted label", 'text/plain; charset="windows-1252'],
+		["a parameter with no value", "text/plain; flowed; charset=windows-1252"],
+		["a blank unquoted charset before a valid one", "text/plain; charset= ; charset=windows-1252"],
+		["whitespace after the equals sign", 'text/plain; charset= "windows-1252"'],
+		["a tab before a quoted label", 'text/plain; charset=\t"windows-1252"'],
+		[
+			"a charset of other whitespace before a valid one",
+			"text/plain; charset=\f; charset=windows-1252",
+		],
+	])("finds the charset past %s", async (_case, contentType) => {
+		const { layer } = scripted(
+			() => new Response(LATIN1_CAFE, { headers: { "content-type": contentType } }),
+		);
+
+		await expect(succeed(get(URL_, { responseType: "text" }), layer)).resolves.toBe("café");
+	});
+
+	it.each([
 		["an unknown label", "text/plain; charset=x-not-a-charset"],
 		["no label", "text/plain"],
 		["no content type", undefined],
@@ -205,6 +229,28 @@ describe('responseType: "bytes"', () => {
 		const backing = new Uint8Array(16).fill(9);
 		const chunk = backing.subarray(4, 8);
 		chunk.set([1, 2, 3, 4]);
+		const { layer } = scripted(
+			() =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						start: (controller) => {
+							controller.enqueue(chunk);
+							controller.close();
+						},
+					}),
+				),
+		);
+
+		const bytes = await succeed(get(URL_, { responseType: "bytes" }), layer);
+		chunk.fill(0);
+
+		expect([...bytes]).toEqual([1, 2, 3, 4]);
+		expect(bytes.byteOffset).toBe(0);
+		expect(bytes.buffer.byteLength).toBe(4);
+	});
+
+	it("copies a Node Buffer chunk too, whose slice() is a view", async () => {
+		const chunk = Buffer.from([1, 2, 3, 4]);
 		const { layer } = scripted(
 			() =>
 				new Response(

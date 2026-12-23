@@ -48,7 +48,8 @@ export interface BodyLimit {
 	/**
 	 * Whether the bytes must be a buffer of their own. A body read in one chunk is
 	 * otherwise that chunk, which the stream may share (a teed body's branches
-	 * get the same chunks) or view inside a larger buffer.
+	 * get the same chunks) or view inside a larger buffer (a Node `Buffer` from
+	 * its pool, whose `slice()` is itself a view).
 	 */
 	readonly owned?: boolean;
 }
@@ -125,7 +126,7 @@ const unreadable = (
 
 const concat = (chunks: ReadonlyArray<Uint8Array>, length: number, owned: boolean): Uint8Array => {
 	const [only] = chunks;
-	if (chunks.length === 1 && only !== undefined) return owned ? only.slice() : only;
+	if (chunks.length === 1 && only !== undefined) return owned ? new Uint8Array(only) : only;
 	const bytes = new Uint8Array(length);
 	let offset = 0;
 	for (const chunk of chunks) {
@@ -219,16 +220,70 @@ export const readBody = (
  */
 const UTF8 = new TextDecoder();
 
-/** The `charset` parameter of a `Content-Type`, unquoted; `undefined` when it has none. */
+const isSpace = (char: string | undefined): boolean => char === " " || char === "\t";
+
+/** Where the parameter running through `from` ends: its `;`, or the end of `text`. */
+const parameterEnd = (text: string, from: number): number => {
+	const next = text.indexOf(";", from);
+	return next === -1 ? text.length : next;
+};
+
+/**
+ * A parameter value starting at `start`: a quoted string with its quoted-pair
+ * escapes undone (an unterminated one read to the end, anything after its closing
+ * quote ignored), or a token with its surrounding whitespace trimmed. `end` is
+ * the parameter's `;`, or the end of `text`.
+ */
+const parameterValue = (
+	text: string,
+	start: number,
+): { readonly value: string; readonly end: number } => {
+	let index = start;
+	while (isSpace(text[index])) index++;
+	if (text[index] !== '"') {
+		const end = parameterEnd(text, index);
+		return { value: text.slice(index, end).trim(), end };
+	}
+	let value = "";
+	index++;
+	while (index < text.length && text[index] !== '"') {
+		if (text[index] === "\\" && index + 1 < text.length) index++;
+		value += text[index];
+		index++;
+	}
+	return { value, end: parameterEnd(text, index) };
+};
+
+/**
+ * The `charset` parameter of a `Content-Type`, read much as the WHATWG MIME type
+ * parser reads parameters: split at `;` outside quoted strings, the name
+ * compared ignoring case, a quoted value unescaped, and the first non-empty one
+ * taken. It is more lenient about whitespace around a name and a value.
+ * `undefined` when there is none.
+ */
 const charsetOf = (contentType: string | undefined): string | undefined => {
 	if (contentType === undefined) return undefined;
-	for (const parameter of contentType.split(";").slice(1)) {
-		const equals = parameter.indexOf("=");
-		if (equals === -1 || parameter.slice(0, equals).trim().toLowerCase() !== "charset") continue;
-		const value = parameter.slice(equals + 1).trim();
-		return value.length >= 2 && value.startsWith('"') && value.endsWith('"')
-			? value.slice(1, -1)
-			: value;
+	let index = contentType.indexOf(";");
+	while (index !== -1 && index < contentType.length) {
+		let nameEnd = index + 1;
+		while (
+			nameEnd < contentType.length &&
+			contentType[nameEnd] !== "=" &&
+			contentType[nameEnd] !== ";"
+		) {
+			nameEnd++;
+		}
+		if (contentType[nameEnd] !== "=") {
+			index = nameEnd;
+			continue;
+		}
+		const name = contentType
+			.slice(index + 1, nameEnd)
+			.trim()
+			.toLowerCase();
+		const { value, end } = parameterValue(contentType, nameEnd + 1);
+		if (name === "charset" && value !== "") return value;
+		index = end;
 	}
 	return undefined;
 };
@@ -242,7 +297,7 @@ const charsetOf = (contentType: string | undefined): string | undefined => {
 export const decodeText = (bytes: Uint8Array, contentType: string | undefined): string => {
 	const label = charsetOf(contentType);
 	let decoder: TextDecoder | undefined;
-	if (label !== undefined && label !== "") {
+	if (label !== undefined) {
 		try {
 			decoder = new TextDecoder(label);
 		} catch {

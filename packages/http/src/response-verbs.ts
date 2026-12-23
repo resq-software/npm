@@ -31,6 +31,7 @@ import { type ResponseEffect, runFetch } from "./run-fetch.js";
 import type {
 	FetcherOptions,
 	FetcherResponse,
+	ModeFromOptions,
 	QueryParams,
 	RawBody,
 	RequestBody,
@@ -42,9 +43,12 @@ import type {
 
 //#region Public API
 
-export function getResponse<R extends TypedResponseType>(
+export function getResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly responseType: R;
+		readonly schema?: undefined;
+	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
@@ -77,10 +81,13 @@ export function getResponse<T = unknown>(
 	return runFetch(url, "GET", options, params, undefined);
 }
 
-export function postResponse<R extends TypedResponseType>(
+export function postResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: RequestBody | undefined,
-	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly responseType: R;
+		readonly schema?: undefined;
+	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
@@ -98,12 +105,13 @@ export function postResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
-export function postResponse<R extends TypedResponseType>(
+export function postResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<ResponseData<R>> & {
 		readonly bodyType: "raw";
 		readonly responseType: R;
+		readonly schema?: undefined;
 	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
@@ -122,12 +130,13 @@ export function postResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
-export function postResponse<R extends TypedResponseType>(
+export function postResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<ResponseData<R>> & {
 		readonly bodyType: "urlencoded";
 		readonly responseType: R;
+		readonly schema?: undefined;
 	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
@@ -164,10 +173,13 @@ export function postResponse<T = unknown>(
 	return runFetch(url, "POST", options, params, body);
 }
 
-export function putResponse<R extends TypedResponseType>(
+export function putResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: RequestBody | undefined,
-	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly responseType: R;
+		readonly schema?: undefined;
+	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
@@ -185,12 +197,13 @@ export function putResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
-export function putResponse<R extends TypedResponseType>(
+export function putResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<ResponseData<R>> & {
 		readonly bodyType: "raw";
 		readonly responseType: R;
+		readonly schema?: undefined;
 	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
@@ -209,12 +222,13 @@ export function putResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
-export function putResponse<R extends TypedResponseType>(
+export function putResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<ResponseData<R>> & {
 		readonly bodyType: "urlencoded";
 		readonly responseType: R;
+		readonly schema?: undefined;
 	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
@@ -245,10 +259,13 @@ export function putResponse<T = unknown>(
 	return runFetch(url, "PUT", options, params, body);
 }
 
-export function patchResponse<R extends TypedResponseType>(
+export function patchResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: RequestBody | undefined,
-	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly responseType: R;
+		readonly schema?: undefined;
+	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
@@ -266,12 +283,13 @@ export function patchResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
-export function patchResponse<R extends TypedResponseType>(
+export function patchResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<ResponseData<R>> & {
 		readonly bodyType: "raw";
 		readonly responseType: R;
+		readonly schema?: undefined;
 	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
@@ -290,12 +308,13 @@ export function patchResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	params?: QueryParams,
 ): ResponseEffect<Schema.Schema.Type<S>>;
 
-export function patchResponse<R extends TypedResponseType>(
+export function patchResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<ResponseData<R>> & {
 		readonly bodyType: "urlencoded";
 		readonly responseType: R;
+		readonly schema?: undefined;
 	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
@@ -326,9 +345,12 @@ export function patchResponse<T = unknown>(
 	return runFetch(url, "PATCH", options, params, body);
 }
 
-export function delResponse<R extends TypedResponseType>(
+export function delResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly responseType: R;
+		readonly schema?: undefined;
+	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 
@@ -355,9 +377,12 @@ export function delResponse<T = unknown>(
 	return runFetch(url, "DELETE", options, params, undefined);
 }
 
-export function optionsResponse<R extends TypedResponseType>(
+export function optionsResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
-	options: FetcherOptions<ResponseData<R>> & { readonly responseType: R },
+	options: FetcherOptions<ResponseData<R>> & {
+		readonly responseType: R;
+		readonly schema?: undefined;
+	},
 	params?: QueryParams,
 ): ResponseEffect<ResponseData<R>>;
 

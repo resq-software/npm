@@ -88,6 +88,37 @@ describe("responseType on the plain verbs", () => {
 		expectTypeOf(fetcher(URL, "DELETE", { responseType: "text" })).toEqualTypeOf<Result<string>>();
 	});
 
+	it("types fetcher() with the default method left undefined", () => {
+		expectTypeOf(fetcher(URL, undefined, { responseType: "text" })).toEqualTypeOf<Result<string>>();
+	});
+
+	it("keeps a schema's literal or branded output type", () => {
+		const branded = Schema.String.pipe(Schema.brand("Csv"));
+		expectTypeOf(get(URL, { responseType: "text", schema: Schema.Literal("ok") })).toEqualTypeOf<
+			Result<"ok">
+		>();
+		expectTypeOf(get(URL, { responseType: "text", schema: branded })).toEqualTypeOf<
+			Result<Schema.Schema.Type<typeof branded>>
+		>();
+		expectTypeOf(
+			getResponse(URL, { responseType: "text", schema: Schema.Literal("ok") }),
+		).toEqualTypeOf<Result<FetcherResponse<"ok">>>();
+		expectTypeOf(
+			post(URL, { a: 1 }, { responseType: "text", schema: Schema.Literal("ok") }),
+		).toEqualTypeOf<Result<"ok">>();
+	});
+
+	it("keeps an explicit result type, even one named like a response type", () => {
+		expectTypeOf(get<"text">(URL, { responseType: "text" })).toEqualTypeOf<Result<"text">>();
+		expectTypeOf(getResponse<"bytes">(URL, { responseType: "bytes" })).toEqualTypeOf<
+			Result<FetcherResponse<"bytes">>
+		>();
+		expectTypeOf(post<"void">(URL, undefined, { responseType: "void" })).toEqualTypeOf<
+			Result<"void">
+		>();
+		expectTypeOf(get<User>(URL, { responseType: "text" })).toEqualTypeOf<Result<User>>();
+	});
+
 	it("lets a schema's type win", () => {
 		expectTypeOf(get(URL, { responseType: "text", schema: Schema.NumberFromString })).toEqualTypeOf<
 			Result<number>
