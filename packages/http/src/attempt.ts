@@ -35,6 +35,7 @@ import {
 } from "effect/http";
 import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import type { KeyWitness } from "./idempotency.js";
 import type { ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
 import {
@@ -45,7 +46,7 @@ import {
 	redirectRefusalOf,
 	releaseBody,
 } from "./redirect.js";
-import { makePrepare, unfollowedRedirect } from "./redirect-policy.js";
+import { makePrepare, unfollowedRedirect, witnessingKeys } from "./redirect-policy.js";
 import { parseResponse, validateResponse } from "./response.js";
 import { type AttemptFailure, parseRetryAfterMs } from "./retry.js";
 import {
@@ -93,6 +94,13 @@ export interface AttemptPlan<T> {
 	 * the trace headers from its own span.
 	 */
 	readonly clientSpan: boolean;
+	/**
+	 * `future.strictRetry`: a failure of the client itself is reported as
+	 * `rejected`, and `Retry-After` is read on every status 4.0's rule retries.
+	 */
+	readonly strictRetry: boolean;
+	/** Where, under {@link strictRetry}, the attempt records whether it sent its key. */
+	readonly keyWitness: KeyWitness;
 	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
 	readonly safeUrl: string;
@@ -160,12 +168,14 @@ export const runAttempt = <T>(
 
 		// A fresh client per attempt: the hop counter in `prepare` restarts. Its
 		// requests belong to the attempt's scope (see `Effect.scoped` below).
+		const prepare = makePrepare(plan.target, plan.originEntries, plan.options, plan.idempotencyKey);
 		const sender = HttpClient.withScope(
 			clientForMode(
 				plan.client,
 				redirectMode,
 				maxRedirects,
-				makePrepare(plan.target, plan.originEntries, plan.options, plan.idempotencyKey),
+				// Only under the flag, so a call without it sends exactly as before.
+				plan.strictRetry ? witnessingKeys(prepare, plan.keyWitness) : prepare,
 				finish,
 			),
 		);
@@ -206,6 +216,10 @@ export const runAttempt = <T>(
 						// A client provided through `asHttpClient` is described by its marker,
 						// as a client provided with a cast is by its own error's message.
 						const described = clientRejectionOf(error)?.message;
+						const reason = transportReason(error);
+						// Under `future.strictRetry` a failure of the client itself, rather
+						// than of the network, is a final refusal, as in 4.0.
+						const kind = plan.strictRetry && reason !== "network" ? "rejected" : "transport";
 						return Effect.flatMap(currentTraceId, (traceId) =>
 							Effect.fail(
 								new FetcherError(
@@ -214,7 +228,7 @@ export const runAttempt = <T>(
 									undefined,
 									undefined,
 									attempt,
-									{ traceId, kind: "transport", reason: transportReason(error) },
+									{ traceId, kind, reason },
 								),
 							),
 						);
@@ -234,7 +248,7 @@ export const runAttempt = <T>(
 							);
 						}
 						receivedHeaders = response.headers;
-						const retryAfterMs = yield* parseRetryAfterMs(response);
+						const retryAfterMs = yield* parseRetryAfterMs(response, plan.strictRetry);
 						if (response.status < 200 || response.status >= 300) {
 							received = { status: response.status, retryAfterMs };
 						}

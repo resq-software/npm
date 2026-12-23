@@ -142,6 +142,8 @@ const policy = (overrides: Partial<RetryPolicy> = {}): RetryPolicy => ({
 	method: "GET",
 	retryJitter: "none",
 	maxRetryDelay: Number.POSITIVE_INFINITY,
+	strictRetry: false,
+	keyedSend: undefined,
 	...overrides,
 });
 

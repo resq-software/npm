@@ -29,7 +29,7 @@ import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/ht
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
 import { FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
-import { IDEMPOTENCY_KEY_HEADER } from "./idempotency.js";
+import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
@@ -98,7 +98,7 @@ export const executeFetch = <T>(
 		schema,
 		signal,
 	} = options;
-	const { target, originEntries, idempotencyKey, validationErrors, bodyType, clientSpan } =
+	const { target, originEntries, idempotencyKey, validationErrors, bodyType, clientSpan, future } =
 		preflight;
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
@@ -108,6 +108,9 @@ export const executeFetch = <T>(
 		hasHostLists(options),
 		idempotencyKey !== undefined,
 	);
+	// What each attempt sent, for the `POST`/`PATCH` rule of `future.strictRetry`;
+	// written only under the flag.
+	const keyWitness: KeyWitness = { keyed: undefined };
 
 	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
 	// relative URL is resolved by the transport, not here.
@@ -199,6 +202,8 @@ export const executeFetch = <T>(
 				schema,
 				validationErrors,
 				clientSpan,
+				strictRetry: future.strictRetry,
+				keyWitness,
 				onError,
 				safeUrl,
 				scrub,
@@ -215,6 +220,11 @@ export const executeFetch = <T>(
 				method,
 				retryJitter,
 				maxRetryDelay,
+				strictRetry: future.strictRetry,
+				// Read when an attempt has failed, from what that attempt sent.
+				get keyedSend() {
+					return keyWitness.keyed;
+				},
 			};
 
 			// The deadline error reports what the server last said (status, body,

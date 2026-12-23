@@ -35,8 +35,9 @@ import { copyValidationIssues, type ValidationIssue } from "./validation-issues.
  * - `deadline`: the call's `deadline` elapsed.
  * - `transport`: the request or its body did not complete; see `reason`.
  * - `parse`: a 2xx body arrived and is not valid JSON.
- * - `rejected`: refused before anything was sent, or at a redirect hop; never
- *   retried. See `reason`.
+ * - `rejected`: refused before anything was sent, or at a redirect hop, or,
+ *   under `future.strictRetry`, by the client itself; never retried. See
+ *   `reason`.
  * - `aborted`: the caller's `signal` fired; never retried. See `abortReason`.
  * - `too-large`: a `2xx` body went over `maxResponseBytes`; never retried. See
  *   `limit`, `received` and `source`.
@@ -60,7 +61,7 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * Rejected before a send:
  * - `invalid-option`: a numeric option, `retryJitter`, a retry hook,
  *   `idempotencyKey`, an `originHeaders` key, the `signal`, `bodyType`,
- *   `validation` or `tracing` is invalid.
+ *   `validation`, `tracing` or `future` is invalid.
  * - `invalid-url`, `invalid-base-url`: the URL or `baseUrl` cannot be used.
  * - `host-blocked`, `host-not-allowed`: the host lists refused the target.
  * - `scheme-not-allowed`: the target is not http(s) where that matters.
@@ -76,21 +77,25 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * - `redirect-invalid-location`: the `Location` header cannot be resolved.
  * - `redirect-limit`: `maxRedirects` was reached.
  *
- * Transport:
+ * Transport, or rejected by the client under `future.strictRetry` (all but
+ * `network` and `body-read`, which stay transport failures):
  * - `network`: the HttpClient's transport failed (Effect's `TransportError`,
  *   which does not say whether DNS, the connection or TLS failed).
  * - `body-read`: a 2xx body could not be read.
  * - `client-error`: the HttpClient failed with anything else, such as the
  *   error of a client built with a circuit breaker or a rate limiter that is not
  *   provided through `asHttpClient`, or a combinator's store failure. Retried
- *   like any transport failure unless `retryOn` refuses it.
+ *   like any transport failure unless `retryOn` refuses it; final under
+ *   `future.strictRetry`.
  * - `circuit-open`: a client provided through `asHttpClient` or
  *   `provideHttpClient` refused to send because its circuit breaker is open, or
  *   half open with its probe in flight. Retried like any transport failure
- *   unless `retryOn` refuses it, which against an open circuit only waits.
+ *   unless `retryOn` refuses it, which against an open circuit only waits;
+ *   final under `future.strictRetry`.
  * - `rate-limited`: such a client refused to send because its rate limiter's
  *   limit was exceeded (a limiter consumed with `onExceeded: "fail"`; Effect's
- *   `withRateLimiter` waits instead). Retried the same way.
+ *   `withRateLimiter` waits instead). Retried the same way, and final under
+ *   `future.strictRetry`.
  */
 export type FetcherErrorReason =
 	| "invalid-option"

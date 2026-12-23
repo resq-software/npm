@@ -59,6 +59,11 @@ export interface RetryContext {
 	/**
 	 * The built-in decision: `true` for network errors, timeouts, `429`, `5xx` and
 	 * unparseable `2xx` bodies; `false` for `3xx`, other `4xx` and schema failures.
+	 * Under `future.strictRetry` it is 4.0's decision instead (see
+	 * {@link FutureOptions.strictRetry}): `true` only for the statuses in
+	 * `DEFAULT_RETRY_STATUSES`, network errors and timeouts, and `false` for a
+	 * `POST` or `PATCH` (or any request the client sent with a method that is not
+	 * idempotent) sent without an idempotency key.
 	 */
 	readonly retryableByDefault: boolean;
 	/** Whether the request runs in a browser (a `window` global exists). */
@@ -166,6 +171,55 @@ export interface TracingOptions {
 }
 
 /**
+ * Opt-ins to behaviour that becomes the default in 4.0; see
+ * {@link FetcherOptions.future}. Each flag is `false` by default, which keeps
+ * today's behaviour. The option is removed in 4.0, which behaves as if every
+ * flag were on.
+ */
+export interface FutureOptions {
+	/**
+	 * Applies 4.0's retry rule. By default only failures that can recover are
+	 * retried: transport failures (a `2xx` body that could not be read included),
+	 * timeouts that carry no status or one of the statuses below, and the
+	 * statuses in `DEFAULT_RETRY_STATUSES` (`408`, `429`, `500`, `502`, `503`,
+	 * `504`). Any other status (`501`, `505`, a `3xx`, another `4xx`), a `2xx`
+	 * body that is not valid JSON and a schema failure fail on the first attempt
+	 * unless {@link FetcherOptions.retryOn} retries them.
+	 *
+	 * `POST` and `PATCH` are retried by default only when every request the
+	 * failed attempt sent with them carried a usable `Idempotency-Key` (printable
+	 * ASCII, no space at either end), judged on the request as it is sent: from
+	 * {@link FetcherOptions.idempotencyKey}, `headers`, the target's
+	 * `originHeaders` or the client's own request step. A redirect hop to another
+	 * origin, which drops the key, counts against it; a hop that becomes a `GET`
+	 * needs none. The method judged is the one each request is sent with: a
+	 * `GET` a client's request step sends as a `POST` is held to the key, and a
+	 * `POST` it sends as a `GET` is not. An attempt that failed before preparing
+	 * any request is judged by the call's own method. Without a key, `retryOn`
+	 * is told `retryableByDefault: false`
+	 * and decides; not even a connection failure is retried, since it does not
+	 * say whether the request arrived. `GET`, `HEAD`, `OPTIONS`, `PUT` and
+	 * `DELETE` keep the rule above.
+	 *
+	 * With {@link FetcherOptions.respectRetryAfter}, a `Retry-After` is read on
+	 * every status above rather than only on `429` and `503`. One on a status
+	 * that only `retryOn` retries is not read.
+	 *
+	 * A failure of the client itself is final, with `kind: "rejected"` and the
+	 * reason it had (`circuit-open`, `rate-limited` or `client-error`), and
+	 * `retryOn` is not asked: an open circuit or an exhausted limit fails the
+	 * same way at once, and a client's own error (a combinator's error from a
+	 * client provided with a cast, an `HttpClientError` other than a transport
+	 * failure, such as `filterStatusOk`'s) is not a network failure. A
+	 * combinator's refusal that reaches the fetcher as Effect's transport failure
+	 * (`withRateLimiter` under `failsWith: "HttpClientError"`, on a client
+	 * provided with a cast) cannot be told apart from one and stays a retried
+	 * `network` failure; provide such a client through `asHttpClient`.
+	 */
+	readonly strictRetry?: boolean;
+}
+
+/**
  * Configuration for a single {@link fetcher} call (and the verb helpers built on
  * it). Every field is optional; the defaults listed per member apply when it is
  * omitted.
@@ -179,7 +233,9 @@ export interface FetcherOptions<T = unknown> {
 	 * `retries + 1`. A non-negative integer, or `Infinity` (stopped only by
 	 * {@link deadline}); defaults to `0` (no retry). Retries are filtered: by
 	 * default a `429` is retried while `3xx`, other `4xx` responses and
-	 * {@link FetcherValidationError} are not; {@link retryOn} replaces that rule.
+	 * {@link FetcherValidationError} are not; `future.strictRetry` narrows that
+	 * to 4.0's rule (see {@link FutureOptions.strictRetry}), and {@link retryOn}
+	 * replaces either.
 	 */
 	retries?: number;
 	/**
@@ -229,6 +285,11 @@ export interface FetcherOptions<T = unknown> {
 	 * answer. A redirect the fetcher refuses or cannot follow (past
 	 * {@link maxRedirects}, an invalid `Location`, a refused host) is final and
 	 * never reaches it.
+	 *
+	 * Under `future.strictRetry` it is told 4.0's verdict instead: `false` for a
+	 * `POST` or `PATCH` without an idempotency key, and for failures that cannot
+	 * recover. A failure of the client itself is then final and never reaches it
+	 * (see {@link FutureOptions.strictRetry}).
 	 */
 	retryOn?: (context: RetryContext) => boolean;
 	/**
@@ -315,7 +376,8 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	deadline?: number;
 	/**
-	 * When `true` (default), retries on `429` and `503` responses wait at least the
+	 * When `true` (default), retries on `429` and `503` responses (on every status
+	 * the rule retries under `future.strictRetry`) wait at least the
 	 * duration requested by the server's `Retry-After` header (delta-seconds or HTTP
 	 * date), i.e. `max(backoff, Retry-After)`. A `Retry-After` longer than
 	 * {@link maxRetryAfter} is **not** waited out or truncated: retrying stops
@@ -466,6 +528,16 @@ export interface FetcherOptions<T = unknown> {
 	 * with `invalid-option`. See {@link TracingOptions}.
 	 */
 	tracing?: TracingOptions;
+	/**
+	 * Opt-ins to 4.0 behaviour, each `false` by default. `strictRetry` applies
+	 * 4.0's retry rule; see {@link FutureOptions}. Checked and read once in
+	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
+	 * may hold nothing but flags) or a getter that throws fails with
+	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in
+	 * place unnoticed. A flag added in a later 3.x release is unknown to this
+	 * one. The option is removed in 4.0.
+	 */
+	future?: FutureOptions;
 	/**
 	 * Cancels the call when it fires, wherever the call is: before the first
 	 * send (nothing is sent), with the headers pending, while the body arrives,

@@ -60,6 +60,7 @@ export type {
 	AttemptErrorContext,
 	FetcherHookResult,
 	FetcherOptions,
+	FutureOptions,
 	Headers,
 	HttpMethod,
 	JsonValue,

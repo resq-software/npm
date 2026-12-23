@@ -25,6 +25,8 @@
  * @module @resq-systems/http/options
  */
 
+import type { FutureOptions } from "./types.js";
+
 /** What a numeric option accepts beyond "a number that is not `NaN` and not negative". */
 interface NumericRule {
 	/** Whole numbers only (besides `Infinity`, when allowed). */
@@ -248,6 +250,97 @@ export const resolveTracing = (options: {
 	if (clientSpan === undefined) return { ok: true, clientSpan: true };
 	if (typeof clientSpan === "boolean") return { ok: true, clientSpan };
 	return { ok: false, message: `${expected}, got { clientSpan: ${showValue(clientSpan)} }` };
+};
+
+/**
+ * `FetcherOptions.future` as the call reads it: every flag, on or off. Typed
+ * from {@link FutureOptions}, so a flag added there must be read here.
+ *
+ * @internal
+ */
+export type ResolvedFuture = { readonly [Flag in keyof Required<FutureOptions>]: boolean };
+
+/** Every flag off: the option left out, or an empty object. */
+const FUTURE_OFF: ResolvedFuture = Object.freeze({ strictRetry: false });
+
+/**
+ * The keys `FetcherOptions.future` accepts, in the order its message lists them.
+ * A flag missing here is refused as unknown; one missing from
+ * {@link resolveFuture}'s result is a type error.
+ */
+const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze(["strictRetry"]);
+
+/** A refused flag value as the message names it: by type, never its text. */
+const showKind = (value: unknown): string =>
+	value === null ? "null" : isArraySafely(value) ? "array" : typeof value;
+
+/**
+ * Reads one flag of `future` once, inside a guard: a getter that throws is an
+ * invalid option, not a defect; anything but a boolean or `undefined` is
+ * refused.
+ */
+const readFlag = (
+	future: object,
+	flag: keyof ResolvedFuture,
+	expected: string,
+):
+	| { readonly ok: true; readonly on: boolean }
+	| { readonly ok: false; readonly message: string } => {
+	let value: unknown;
+	try {
+		value = Reflect.get(future, flag);
+	} catch {
+		return { ok: false, message: `${expected}, got an object whose ${flag} cannot be read` };
+	}
+	if (value === undefined) return { ok: true, on: false };
+	if (typeof value === "boolean") return { ok: true, on: value };
+	return { ok: false, message: `${expected}, got { ${flag}: ${showKind(value)} }` };
+};
+
+/**
+ * Checks the `future` option and reads each flag once, inside a guard, as
+ * {@link resolveTracing} does for `tracing`: a getter that throws (on the option
+ * or on a flag) or a revoked `Proxy` is an invalid option rather than a defect,
+ * and a later read that answers differently cannot switch a flag mid-call.
+ *
+ * An unknown key, own or inherited, is refused rather than ignored: a misspelt
+ * `strictRetries: true` would otherwise leave today's behaviour in place (see
+ * {@link findUnknownKey}). A refused value is named by its type, never quoted.
+ *
+ * @param options - The call's options; a missing `future` turns every flag off.
+ * @returns Every flag, on or off, or a message naming the option, what it
+ *   accepts and what it got.
+ */
+export const resolveFuture = (options: {
+	readonly future?: unknown;
+}):
+	| { readonly ok: true; readonly future: ResolvedFuture }
+	| { readonly ok: false; readonly message: string } => {
+	const accepted = FUTURE_FLAGS.map((flag) => `${flag}?: boolean`).join("; ");
+	const expected = `Invalid option "future": expected { ${accepted} }`;
+	let value: unknown;
+	try {
+		value = options.future;
+	} catch {
+		return { ok: false, message: `${expected}, got a value that cannot be read` };
+	}
+	if (value === undefined) return { ok: true, future: FUTURE_OFF };
+	if (typeof value !== "object" || value === null || isArraySafely(value)) {
+		return { ok: false, message: `${expected}, got ${showKind(value)}` };
+	}
+	const unknown = findUnknownKey(value, FUTURE_FLAGS);
+	if (unknown === "unreadable") {
+		return { ok: false, message: `${expected}, got an object whose keys cannot be read` };
+	}
+	if (unknown !== undefined) {
+		return {
+			ok: false,
+			message: `${expected}, got an object with the unknown key ${showValue(unknown.key)}`,
+		};
+	}
+	const strictRetry = readFlag(value, "strictRetry", expected);
+	if (!strictRetry.ok) return strictRetry;
+	return { ok: true, future: Object.freeze({ strictRetry: strictRetry.on }) };
 };
 
 /** How a request body is sent: `FetcherOptions.bodyType` with its default applied. */

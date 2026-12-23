@@ -27,7 +27,12 @@
 import { Option } from "effect";
 import { Headers as HttpHeaders, HttpClientRequest, type HttpClientResponse } from "effect/http";
 import type { FetcherErrorReason } from "./errors.js";
-import { IDEMPOTENCY_KEY_HEADER } from "./idempotency.js";
+import {
+	carriesUsableIdempotencyKey,
+	IDEMPOTENCY_KEY_HEADER,
+	isIdempotentMethod,
+	type KeyWitness,
+} from "./idempotency.js";
 import { hasHostLists, type PreflightOptions } from "./preflight.js";
 import {
 	isRedirectStatus,
@@ -243,4 +248,35 @@ const resolveLocation = (location: string, base: string): URL | undefined => {
 	} catch {
 		return undefined;
 	}
+};
+
+/**
+ * Wraps one attempt's prepare step (or none) so that `witness` records whether
+ * every request the attempt sends with a method that is not idempotent carries
+ * a usable `Idempotency-Key`, which lets `future.strictRetry` retry a `POST` or
+ * `PATCH`. It reads each request as it leaves the prepare step: after the
+ * client's own request step (`mapRequest`, which may set, strip or rewrite),
+ * after the origin-scoped headers and the call's key are applied, and on every
+ * hop the fetcher follows itself, so a hop to another origin, which drops the
+ * key, counts against it. A client provided through `asHttpClient` runs its
+ * request step inside its send step, but still before this. What a client does
+ * to a request inside its send step itself (in `transform`, say) is not seen.
+ * Starts the attempt at "nothing prepared" (`undefined`), which a refused
+ * request leaves as it is.
+ *
+ * @internal
+ */
+export const witnessingKeys = (
+	prepare: PrepareRequest | undefined,
+	witness: KeyWitness,
+): PrepareRequest => {
+	witness.keyed = undefined;
+	return (request) => {
+		const prepared = prepare === undefined ? request : prepare(request);
+		if (prepared instanceof RedirectRefusal) return prepared;
+		const keyed =
+			isIdempotentMethod(prepared.method) || carriesUsableIdempotencyKey(prepared.headers);
+		witness.keyed = (witness.keyed ?? true) && keyed;
+		return prepared;
+	};
 };
