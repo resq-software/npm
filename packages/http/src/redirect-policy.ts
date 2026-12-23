@@ -56,7 +56,9 @@ import {
  * redirect exposes its target: outside browsers and workers. In a page, a request
  * with origin headers refuses redirects; one with only host lists or a key keeps
  * the browser's own following (a key is not a credential, so it may go with
- * every hop there).
+ * every hop there). Under `future.checkedRedirects` (`checked`) every request
+ * outside a page is followed here, so `maxRedirects` and the hop checks always
+ * apply there.
  *
  * @internal
  */
@@ -64,9 +66,10 @@ export const redirectModeFor = (
 	originEntries: CompiledOriginHeaders,
 	hostLists: boolean,
 	idempotencyKey = false,
+	checked = false,
 ): RedirectMode => {
 	if (originEntries.length > 0) return hasPageContext() ? "refuse" : "follow";
-	return (hostLists || idempotencyKey) && !hasPageContext() ? "follow" : "transport";
+	return (hostLists || idempotencyKey || checked) && !hasPageContext() ? "follow" : "transport";
 };
 
 /**
@@ -91,6 +94,10 @@ export const redirectModeFor = (
  * set it is the call's only key, so such a key is removed from every request
  * before the option's key and the hop's origin headers are applied.
  *
+ * Under `future.checkedRedirects` (`checked`) the hook is made even with nothing
+ * else to apply, so a hop the fetcher follows is never sent to a scheme other
+ * than http(s): Bun's `fetch` reads `file:` URLs.
+ *
  * @internal
  */
 export const makePrepare = (
@@ -98,9 +105,10 @@ export const makePrepare = (
 	originEntries: CompiledOriginHeaders,
 	options: PreflightOptions,
 	idempotencyKey?: string,
+	checked = false,
 ): PrepareRequest | undefined => {
 	const checkHosts = hasHostLists(options);
-	if (originEntries.length === 0 && !checkHosts && idempotencyKey === undefined) {
+	if (!checked && originEntries.length === 0 && !checkHosts && idempotencyKey === undefined) {
 		return undefined;
 	}
 	// Only a real trusted origin (the base URL's, or the page's) is exempt. On a
@@ -195,6 +203,9 @@ const refuseTarget = (
  * fetcher was responsible for following it: the hop limit was hit, the
  * `Location` was unusable, or the runtime hid the target.
  *
+ * @param hop - Under `future.checkedRedirects`, the call's target and options: a
+ *   redirect left at the hop limit whose target a hop could not go to fails as
+ *   `redirect-refused` (without a `location`) rather than `redirect-limit`.
  * @returns The failure message and its reason, or `undefined` when `response`
  *   is not such a redirect.
  * @internal
@@ -203,6 +214,7 @@ export const unfollowedRedirect = (
 	response: HttpClientResponse.HttpClientResponse,
 	mode: RedirectMode,
 	maxRedirects: number,
+	hop?: { readonly target: RequestTarget; readonly options: PreflightOptions },
 ): UnfollowedRedirect | undefined => {
 	if (mode === "transport") return undefined;
 	if (response.status === 0) {
@@ -221,12 +233,39 @@ export const unfollowedRedirect = (
 			reason: "redirect-unfollowable",
 		};
 	}
-	return resolveLocation(location.value, response.request.url) === undefined
-		? { message: "Redirect has an invalid Location header", reason: "redirect-invalid-location" }
-		: {
-				message: `Redirect limit reached (maxRedirects: ${maxRedirects})`,
-				reason: "redirect-limit",
-			};
+	// An empty `Location` names no target (Effect's follower does not follow it);
+	// resolved, it would be the request's own URL.
+	const target =
+		location.value === "" ? undefined : resolveLocation(location.value, response.request.url);
+	if (target === undefined) {
+		return {
+			message: "Redirect has an invalid Location header",
+			reason: "redirect-invalid-location",
+		};
+	}
+	// Under `future.checkedRedirects` the redirect left unfollowed gets the check its
+	// hop would have had, so `location` never names a target the fetcher refuses.
+	const refusal = hop === undefined ? undefined : refuseHop(target, hop.target, hop.options);
+	if (refusal !== undefined) return { message: refusal.message, reason: "redirect-refused" };
+	return {
+		message: `Redirect limit reached (maxRedirects: ${maxRedirects})`,
+		reason: "redirect-limit",
+		location: target.href,
+	};
+};
+
+/**
+ * Why a redirect hop to `url` must not be requested, as {@link makePrepare}
+ * decides it: a hop to the exempt origin (the trusted origin of an unchecked
+ * relative request) skips the host lists, but no hop may leave http(s).
+ */
+const refuseHop = (
+	url: URL,
+	target: RequestTarget,
+	options: PreflightOptions,
+): RedirectRefusal | undefined => {
+	const exemptOrigin = target.checkHosts ? undefined : target.trustedOrigin;
+	return url.origin === exemptOrigin ? undefined : refuseTarget(url, true, options);
 };
 
 /**
@@ -238,8 +277,13 @@ export interface UnfollowedRedirect {
 	readonly message: string;
 	readonly reason: Extract<
 		FetcherErrorReason,
-		"redirect-unfollowable" | "redirect-invalid-location" | "redirect-limit"
+		"redirect-unfollowable" | "redirect-invalid-location" | "redirect-limit" | "redirect-refused"
 	>;
+	/**
+	 * On `redirect-limit`, the absolute URL the redirect pointed at, not yet
+	 * redacted.
+	 */
+	readonly location?: string;
 }
 
 const resolveLocation = (location: string, base: string): URL | undefined => {

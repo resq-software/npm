@@ -322,6 +322,7 @@ const FUTURE_OFF: ResolvedFuture = Object.freeze({
 	bodyFreeMessages: false,
 	strictBody: false,
 	boundedDefaults: false,
+	checkedRedirects: false,
 });
 
 /**
@@ -335,6 +336,7 @@ const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"bodyFreeMessages",
 	"strictBody",
 	"boundedDefaults",
+	"checkedRedirects",
 ]);
 
 /** A refused flag value as the message names it: by type, never its text. */
@@ -415,6 +417,8 @@ export const resolveFuture = (options: {
 	if (!strictBody.ok) return strictBody;
 	const boundedDefaults = readFlag(value, "boundedDefaults", expected);
 	if (!boundedDefaults.ok) return boundedDefaults;
+	const checkedRedirects = readFlag(value, "checkedRedirects", expected);
+	if (!checkedRedirects.ok) return checkedRedirects;
 	return {
 		ok: true,
 		future: Object.freeze({
@@ -423,6 +427,7 @@ export const resolveFuture = (options: {
 			bodyFreeMessages: bodyFreeMessages.on,
 			strictBody: strictBody.on,
 			boundedDefaults: boundedDefaults.on,
+			checkedRedirects: checkedRedirects.on,
 		}),
 	};
 };

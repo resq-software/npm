@@ -89,11 +89,11 @@ Each run reads the numeric options (`retries`, `deadline`, `timeout`, `maxRespon
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
 | `idempotencyKey` | `string \| true` | -- | Sends an `Idempotency-Key` header, the same on every retry and kept to the first request's origin; `true` makes a v4 UUID (see [Idempotency keys](#idempotency-keys)) |
 | `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
-| `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)) |
+| `maxRedirects` | `number` | `20` | Most redirects followed when the fetcher follows them itself (see [Redirects](#redirects)); under `future.checkedRedirects` it follows every redirect outside browser pages |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
 | `tracing` | `{ clientSpan?: boolean }` | `{ clientSpan: true }` | `clientSpan: false` turns off Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
-| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
+| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it. Under `future.terminalOnError` it fires once per failed call and follows the [hook rules](#retry-hooks) instead (see [Opting into 4.0](#opting-into-40)) |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
@@ -151,11 +151,11 @@ A body is sent only for `POST`, `PUT` and `PATCH`; `null` and `undefined` both m
 
 - The transport is told not to follow (`redirect: "manual"`), and the fetcher follows each hop itself, up to `maxRedirects` (default `20`, as in `fetch`). Only `301`, `302`, `303`, `307` and `308` are followed, as in `fetch`; another `3xx` (`300`, `304`, ...) is an ordinary response even with a `Location`.
 - Every hop is checked against the host lists before it is requested. A hop to the trusted origin (the base URL's, or the page's) of an unchecked relative request remains exempt, as that request was. With `baseUrl: ""` on a server there is no trusted origin, so every request is checked, the first one included.
-- Origin headers are added only to hops on a matching origin. `Authorization`, `Proxy-Authorization` and `Cookie` are dropped once a hop leaves the origin, and `303` (or `301`/`302` after a `POST`) switches to `GET` without the body, as `fetch` does. Headers in a provided `FetchHttpClient.RequestInit` are moved onto the first request (its own headers win on a clash), because the transport would otherwise add them to every hop; they are then dropped across origins like the rest.
+- Origin headers are added only to hops on a matching origin. `Authorization`, `Proxy-Authorization` and `Cookie` are dropped once a hop leaves the origin, and `303` (or `301`/`302` after a `POST`) switches to `GET` without the body, as `fetch` does. Headers in a provided `FetchHttpClient.RequestInit` are moved onto the first request (its own headers win on a clash), because the transport would otherwise add them to every hop; they are then dropped across origins like the rest, and their names are redacted wherever request headers are reported (a span attribute under a `TracerHeaderFilter`, say), as only the transport saw them before.
 - A hop to a scheme other than `http`/`https` is refused, as `fetch` refuses it.
-- A refused hop, or one past `maxRedirects`, fails the call with a `rejected` `FetcherError` that is never retried; its `reason` says why (`redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location` or `redirect-limit`). The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
+- A refused hop, or one past `maxRedirects`, fails the call with a `rejected` `FetcherError` that is never retried; its `reason` says why (`redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location` or `redirect-limit`). An empty `Location` is an invalid one, not a redirect to the same URL. The body of a redirect that is not followed is released at once, so its connection is not held. Whatever happens, every response an attempt received is released when the attempt ends, on any `HttpClient` backend.
 
-Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists or an `idempotencyKey` leaves redirects to the browser. Requests without these options are unchanged everywhere.
+Browsers and workers hide where a manual redirect leads. There, a request with `originHeaders` fails on any redirect rather than follow it blind, and a request with only host lists or an `idempotencyKey` leaves redirects to the browser. Requests without these options are unchanged everywhere, unless `future.checkedRedirects` is set: then every request outside browsers and workers is followed this way (see [Opting into 4.0](#opting-into-40)).
 
 Each retry starts the redirect chain again from the original URL. The hop limit (`maxRedirects`, or the transport's own when it follows) applies per attempt, so a call can send up to `(retries + 1) × (hops + 1)` requests.
 
@@ -250,6 +250,7 @@ post("https://api.example.com/payments", payment, {
     bodyFreeMessages: true,
     strictBody: true,
     boundedDefaults: true,
+    checkedRedirects: true,
   },
 });
 ```
@@ -263,6 +264,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 | `bodyFreeMessages` | No upstream body text in error messages or in `JSON.stringify(error)`; the body stays on `responseData` and `bodyExcerpt` |
 | `strictBody` | A body is sent as written or refused: `null` is sent, a `GET`/`HEAD` body is refused, a `DELETE`/`OPTIONS` body is sent, an object JSON would mangle (or a function or symbol) is refused |
 | `boundedDefaults` | Bounded defaults: 10 MiB `2xx` bodies, 64 KiB error bodies, full jitter, a 30-second backoff cap, and no `retries: Infinity` without a finite `deadline` |
+| `checkedRedirects` | Outside browser pages every redirect is followed and checked by the fetcher: `maxRedirects` always applies, a loop fails once as `redirect-limit` (with the redacted `location`), and a hop to another scheme is refused |
 
 **`strictRetry`** replaces the built-in retry rule with 4.0's:
 
@@ -301,6 +303,18 @@ The option is checked and read once, before anything is sent. Anything but an ob
 - **`maxErrorBodyBytes` is 64 KiB** (65 536 bytes), which only cuts an error body short: the call still fails as its status, and a longer body keeps its `bodyExcerpt` but has no parsed `responseData`.
 - **`retryJitter` is `"full"` and `maxRetryDelay` is 30 seconds.** Both apply to the computed backoff only, which is capped first and then jittered. A server's `Retry-After` is still honoured up to `maxRetryAfter`.
 - **`retries: Infinity` needs a finite `deadline`.** Without one (`deadline: Infinity` does not count) the call fails pre-flight as `rejected` with reason `invalid-option`, before anything is sent, so it cannot retry forever.
+
+**`checkedRedirects`** applies 4.0's redirect handling. Outside browser pages and workers, the fetcher follows every redirect itself (see [Redirects](#redirects)), as it already does when host lists, origin-scoped headers or an `idempotencyKey` are set:
+
+- **`maxRedirects` always applies.** One redirect more fails the call as a final `redirect-limit` failure, which is never retried and never passed to `retryOn`. Without the flag `fetch` follows its own 20 hops and ignores `maxRedirects`, and a loop ends as a transport error that is retried, so a call could send `(retries + 1) × 21` requests.
+- **A client that never followed redirects now follows them:** a Node `http` client, a test mock. `maxRedirects: 0` keeps redirects for handling by hand.
+- **A `redirect-limit` failure carries `location`:** where the redirect it did not follow pointed, absolute and redacted like the request URL (userinfo, sensitive and `redactedQueryParams` values). It is in `toSafeJSON()` too. The server chose it, and a token in its path or nested inside a parameter's value is not redacted, so treat it as sensitive in logs. A redirect whose target a hop could not go to (another scheme, a host the host lists refuse) fails as `redirect-refused` instead, without a `location`.
+- **A hop to a scheme other than `http` or `https` is refused** as `redirect-refused`, before it is sent.
+- **A `FetchHttpClient.RequestInit` with `redirect: "error"` or `"manual"` keeps its meaning:** the request is left to `fetch`, which does not follow.
+- **A client that fails non-2xx responses (`HttpClient.filterStatusOk`) now fails on every redirect,** which reaches it before the fetcher can follow it.
+- **A cross-origin hop drops `Authorization`, `Proxy-Authorization`, `Cookie` and `baggage`**, as Effect's redirect follower does; `fetch` drops only `Authorization`. Other headers still go to every hop. Effect opens one client span per hop.
+
+In a browser page or worker the browser keeps following redirects: a manual redirect is opaque there, and the browser sets the limit.
 
 ### Composing with Effect
 
@@ -464,6 +478,7 @@ A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fe
 | `limit` | `number?` | On a `too-large` failure, the `maxResponseBytes` the body went over |
 | `received` | `number?` | On a `too-large` failure, the declared `Content-Length` (`source: "content-length"`), or the bytes read when reading stopped (`source: "stream"`) |
 | `source` | `FetcherErrorSizeSource?` | On a `too-large` failure, where `received` came from: `"content-length"` or `"stream"` |
+| `location` | `string?` | Under `future.checkedRedirects`, on a `redirect-limit` failure: where the redirect not followed pointed, absolute and redacted like `url` |
 
 | Method | Returns | Description |
 |--------|---------|-------------|
@@ -530,7 +545,7 @@ program.pipe(
 );
 ```
 
-- A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received` and `source` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause` and `abortReason` are left out.
+- A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received`, `source` and `location` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause` and `abortReason` are left out.
 - A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt`, `traceId`, `issues` and `issuesTruncated`.
 - Fields an error does not have are left out rather than set to `undefined`.
 - A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.

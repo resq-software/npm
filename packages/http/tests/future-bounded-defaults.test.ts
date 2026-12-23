@@ -600,7 +600,7 @@ describe("future.boundedDefaults: an option set to undefined", () => {
 
 describe("future.boundedDefaults: option validation", () => {
 	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean }';
+		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean }';
 
 	it.each([
 		["yes", "string"],

@@ -36,12 +36,14 @@ import {
 import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
 import { asBodyFree, bodyFreeCopy, FetcherError, type FetcherErrorReason } from "./errors.js";
 import type { KeyWitness } from "./idempotency.js";
+import { redactUrlWithPatterns } from "./observability.js";
 import type { ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
 import {
 	clientForMode,
 	executeWithRedirectMode,
 	heldResponseOf,
+	honouringRequestInit,
 	type RedirectMode,
 	redirectRefusalOf,
 	releaseBody,
@@ -106,6 +108,11 @@ export interface AttemptPlan<T> {
 	 * every failure of the attempt serialises as its `toSafeJSON()`.
 	 */
 	readonly bodyFreeMessages: boolean;
+	/**
+	 * `future.checkedRedirects`: every hop the fetcher follows is checked, and a
+	 * `redirect-limit` failure carries the redacted `location`.
+	 */
+	readonly checkedRedirects: boolean;
 	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
 	readonly safeUrl: string;
@@ -143,7 +150,12 @@ export const runAttempt = <T>(
 /** {@link runAttempt}'s attempt, as it fails today. */
 const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T, AttemptFailure> =>
 	Effect.gen(function* () {
-		const { redirectMode, maxRedirects, safeUrl } = plan;
+		const { maxRedirects, safeUrl } = plan;
+		// Under `future.checkedRedirects`, a `RequestInit` that asks fetch not to follow
+		// keeps its meaning (see `honouringRequestInit`).
+		const redirectMode = plan.checkedRedirects
+			? yield* honouringRequestInit(plan.redirectMode)
+			: plan.redirectMode;
 		if (attempt > 1) {
 			yield* Effect.annotateCurrentSpan({ "http.request.resend_count": attempt - 1 });
 		}
@@ -154,6 +166,7 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 			reason: FetcherErrorReason,
 			status: number | undefined,
 			responseHeaders: HttpHeaders.Headers | undefined,
+			location?: string,
 		): Effect.Effect<never, FetcherError> =>
 			Effect.flatMap(resolveTraceId(responseHeaders), (traceId) =>
 				Effect.fail(
@@ -161,6 +174,7 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 						traceId,
 						kind: "rejected",
 						reason,
+						...(location === undefined ? {} : { location }),
 					}),
 				),
 			);
@@ -184,7 +198,14 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 
 		// A fresh client per attempt: the hop counter in `prepare` restarts. Its
 		// requests belong to the attempt's scope (see `Effect.scoped` below).
-		const prepare = makePrepare(plan.target, plan.originEntries, plan.options, plan.idempotencyKey);
+		const prepare = makePrepare(
+			plan.target,
+			plan.originEntries,
+			plan.options,
+			plan.idempotencyKey,
+			// Only where the fetcher follows: a page keeps its handling.
+			plan.checkedRedirects && redirectMode === "follow",
+		);
 		const sender = HttpClient.withScope(
 			clientForMode(
 				plan.client,
@@ -254,15 +275,26 @@ const attemptOnce = <T>(plan: AttemptPlan<T>, attempt: number): Effect.Effect<T,
 				),
 				Effect.flatMap((response) =>
 					Effect.gen(function* () {
-						const unfollowed = unfollowedRedirect(response, redirectMode, maxRedirects);
+						const unfollowed = unfollowedRedirect(
+							response,
+							redirectMode,
+							maxRedirects,
+							plan.checkedRedirects ? { target: plan.target, options: plan.options } : undefined,
+						);
 						if (unfollowed !== undefined) {
 							// Its body is never read: release the connection now.
 							yield* releaseBody(response);
 							return yield* rejectAttempt(
 								unfollowed.message,
 								unfollowed.reason,
-								response.status === 0 ? undefined : response.status,
+								// A refused hop reports no status, as one refused before it is sent.
+								response.status === 0 || unfollowed.reason === "redirect-refused"
+									? undefined
+									: response.status,
 								response.headers,
+								plan.checkedRedirects && unfollowed.location !== undefined
+									? redactUrlWithPatterns(unfollowed.location, plan.redactedQueryNames)
+									: undefined,
 							);
 						}
 						receivedHeaders = response.headers;
