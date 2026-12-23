@@ -266,7 +266,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 | `strictBody` | A body is sent as written or refused: `null` is sent, a `GET`/`HEAD` body is refused, a `DELETE`/`OPTIONS` body is sent, an object JSON would mangle (or a function or symbol) is refused |
 | `boundedDefaults` | Bounded defaults: 10 MiB `2xx` bodies, 64 KiB error bodies, full jitter, a 30-second backoff cap, and no `retries: Infinity` without a finite `deadline` |
 | `checkedRedirects` | Outside browser pages every redirect is followed and checked by the fetcher: `maxRedirects` always applies, a loop fails once as `redirect-limit` (with the redacted `location`), and a hop to another scheme is refused |
-| `strictUrls` | An input that names a scheme other than `http` or `https` fails pre-flight as `scheme-not-allowed` on every runtime, rather than being joined onto the base URL or sent as it is |
+| `strictUrls` | An input that names a scheme other than `http` or `https` fails pre-flight as `scheme-not-allowed` on every runtime, rather than being joined onto the base URL or sent as it is; an http(s) URL behind whitespace or a control character fails as `invalid-url` |
 
 **`strictRetry`** replaces the built-in retry rule with 4.0's:
 
@@ -322,6 +322,7 @@ In a browser page or worker the browser keeps following redirects: a manual redi
 
 - **The scheme is read as the URL parser reads it.** Leading and trailing spaces and control characters, and any tab or newline, are ignored, and case does not matter: `" FILE:///x"` and `"fi\tle:///x"` both name `file:`.
 - **A colon in the first path segment names a scheme.** `users:search` and `localhost:8080/x` are refused, as `fetch` and `new URL` would read them; write `./users:search` or `/users:search`. `v1/items:batchGet` names none and is sent.
+- **An http(s) URL behind whitespace or a control character is refused as `invalid-url`.** `" https://other.test/x"` and `"ht\ttps://other.test/x"` name `https:` to the URL parser (and so to a page's `fetch`), but they are not read as absolute here, so without the flag a server joins them onto the base as a path. Trim the input, or leave the flag off.
 - **The options are checked first,** so an invalid option is still reported as `invalid-option`.
 
 ### Composing with Effect

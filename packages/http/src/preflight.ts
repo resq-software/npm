@@ -291,13 +291,24 @@ const checkPreflight = (
 	}
 
 	// Under `future.strictUrls`, an input naming another scheme is refused wherever
-	// the call runs, before it could be joined onto the base as a path.
-	const foreign = future.future.strictUrls ? foreignScheme(input) : undefined;
+	// the call runs, before it could be joined onto the base as a path. So is an
+	// http(s) URL with whitespace or a control character before or inside its
+	// scheme: the URL parser (and so a page's transport) reads it as absolute, but
+	// `isAbsoluteHttpUrl` does not, so it would be joined onto the base as a path.
+	const scheme = future.future.strictUrls ? namedScheme(input) : undefined;
+	const foreign = scheme === undefined ? undefined : foreignScheme(scheme);
 	if (foreign !== undefined) {
 		return rejectPreflight(
 			`URL scheme '${foreign}' is not allowed`,
 			safeInput,
 			"scheme-not-allowed",
+		);
+	}
+	if ((scheme === "http" || scheme === "https") && !isAbsoluteHttpUrl(input)) {
+		return rejectPreflight(
+			`Invalid URL ${JSON.stringify(safeInput)}: whitespace or a control character comes before or inside its http(s) scheme`,
+			safeInput,
+			"invalid-url",
 		);
 	}
 
@@ -362,12 +373,12 @@ const checkPreflight = (
 const MAX_SHOWN_SCHEME = 32;
 
 /**
- * The scheme `input` names, as a message shows it (`file:`, or its first
- * {@link MAX_SHOWN_SCHEME} characters and `...`), when it is not http(s).
+ * A scheme an input names (see `namedScheme`), as a message shows it (`file:`,
+ * or its first {@link MAX_SHOWN_SCHEME} characters and `...`), when it is not
+ * http(s).
  */
-const foreignScheme = (input: string): string | undefined => {
-	const scheme = namedScheme(input);
-	if (scheme === undefined || scheme === "http" || scheme === "https") return undefined;
+const foreignScheme = (scheme: string): string | undefined => {
+	if (scheme === "http" || scheme === "https") return undefined;
 	return scheme.length > MAX_SHOWN_SCHEME
 		? `${scheme.slice(0, MAX_SHOWN_SCHEME)}...`
 		: `${scheme}:`;
