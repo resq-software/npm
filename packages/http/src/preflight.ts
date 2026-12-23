@@ -25,7 +25,7 @@
 
 import { Effect } from "effect";
 import { UrlParams } from "effect/http";
-import { FetcherError, type FetcherErrorReason } from "./errors.js";
+import { asBodyFree, FetcherError, type FetcherErrorReason } from "./errors.js";
 import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
 import { runObserver } from "./hooks.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
@@ -181,9 +181,16 @@ export const runPreflight = (
 	// after the options checked before it.
 	const future = resolveFuture(options);
 	const checked = checkPreflight(input, options, params, redactedQueryNames, future);
-	return checked._tag === "Ready"
-		? checked
-		: { ...checked, terminalOnError: future.ok && future.future.terminalOnError };
+	if (checked._tag === "Ready") return checked;
+	// Under `future.bodyFreeMessages` the rejection serialises as its
+	// `toSafeJSON()`, before `onError` sees it. An invalid `future` leaves it as
+	// it is, like every other flag.
+	const flags = future.ok ? future.future : undefined;
+	return {
+		...checked,
+		error: flags?.bodyFreeMessages === true ? asBodyFree(checked.error) : checked.error,
+		terminalOnError: flags?.terminalOnError === true,
+	};
 };
 
 /** {@link runPreflight}'s checks, in the order they report. */

@@ -91,7 +91,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
 | `tracing` | `{ clientSpan?: boolean }` | `{ clientSpan: true }` | `clientSpan: false` turns off Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
-| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
+| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it. Under `future.terminalOnError` it fires once per failed call and follows the [hook rules](#retry-hooks) instead (see [Opting into 4.0](#opting-into-40)) |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
@@ -195,7 +195,7 @@ const program = get("https://api.example.com/items", {
 - **Order.** After an attempt fails: the retry decision, `onAttemptError`, then `onRetry` and the wait when the fetcher retries, or `onError` when the call fails.
 - **When they do not fire.** A call rejected before its first attempt (a pre-flight rejection or a body that cannot be encoded) reaches neither hook. Nor does an attempt that the `deadline` or the `signal` cuts off, since it did not fail on its own. `onError` still reports those calls. An attempt that the host lists refuse at the send step (a custom client that retargets the request to a blocked host, or a refused redirect) has begun, so it does reach `onAttemptError`, with a `rejected` error, though nothing was sent. If `retryOn` throws, `onAttemptError` sees the attempt's failure (`willRetry: false`) and the call then ends with that exception as a defect, as before, unless `future.terminalOnError` is set, which isolates the throw like a hook's.
 - **They observe only.** They cannot change the request, the retries or the outcome. Each may return nothing, a promise or an Effect that needs no services (`FetcherHookResult`), and the call waits for it before going on, unlike `onError`, which is never awaited (except under `future.terminalOnError`, where it follows these rules too). Any other return value is a type error, so a one-expression hook whose expression has a value (`() => counter++`) needs braces: `() => { counter++; }`. Their time counts against `deadline`, not `timeout`: once they finish, a wait that no longer fits fails at once with the `deadline` error. The deadline and the signal still end them, and the call does not wait for a hook it ends: the hook is interrupted in the background, where an Effect marked uninterruptible runs on until it finishes. If a hook throws, rejects or fails, the call carries on as if it had returned. The package span records the hook's name under `resq.http.hook_failed` (the last one to fail) and in one `resq.http.hook_failed` event per failure (attribute `resq.http.hook`), never the failure itself. An interruption inside a hook still ends the call.
-- The errors they receive have redacted URLs, but their messages and `responseData` can still quote the response body, as `onError`'s can (see [Logging errors](#logging-errors)).
+- The errors they receive have redacted URLs, but their messages and `responseData` can still quote the response body, as `onError`'s can (see [Logging errors](#logging-errors)), unless `future.bodyFreeMessages` is set: their messages and serialised form then hold none.
 
 ### Cancellation
 
@@ -242,7 +242,7 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 post("https://api.example.com/payments", payment, {
   retries: 3,
   idempotencyKey: true,
-  future: { strictRetry: true, terminalOnError: true },
+  future: { strictRetry: true, terminalOnError: true, bodyFreeMessages: true },
 });
 ```
 
@@ -252,6 +252,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 |---|---|
 | `strictRetry` | Only failures that can recover are retried, `POST` and `PATCH` only with an idempotency key, and a failure of the client itself is final |
 | `terminalOnError` | `onError` fires once per failed call and follows the hook rules; a throw from `retryOn` is isolated |
+| `bodyFreeMessages` | No upstream body text in error messages or in `JSON.stringify(error)`; the body stays on `responseData` and `bodyExcerpt` |
 
 **`strictRetry`** replaces the built-in retry rule with 4.0's:
 
@@ -268,6 +269,14 @@ The option is checked and read once, before anything is sent. Anything but an ob
 - **Bounded by the deadline and the signal.** Its wait counts against `deadline` and ends with `signal`, so the call never outlives its deadline for it. Once the deadline passes or the signal fires, the call stops waiting, interrupts the hook in the background and fails with its own error: at once, if either already has. A `deadline` failure decided early, because the next wait would not fit, leaves `onError` the time up to the deadline. The hook's synchronous part has always run by then. A call rejected before its first attempt (in pre-flight, or for a body that cannot be encoded) has neither running yet, so it waits for `onError` however long that takes. A pre-flight rejection has no package span either, so a failure of `onError` there is dropped without a record, rather than marked on a span of yours.
 - **A throwing `retryOn` is isolated.** The attempt is not retried, `onAttemptError` sees its failure with `willRetry: false`, the call fails with that attempt's own error, and the span records `retryOn`.
 - **`onError` and `retryOn` must be functions** when set, as the other hooks must. Anything else fails pre-flight with `invalid-option`, rather than failing when the call first reaches it.
+
+**`bodyFreeMessages`** applies 4.0's error text, so no error the call produces has upstream body text in its message or its JSON:
+
+- **Messages name what happened.** A non-2xx response's message is `HTTP 503` (a `429` included, instead of its rate-limit sentence), and a `2xx` body that is not JSON gives `Response is not valid JSON (status 200, content-type text/html)`, instead of quoting the body. Every error's `message` is then the one its `toSafeJSON()` reports, so `String(error)`, the stack and `Cause.pretty` hold no body text either, a deadline error's cause included.
+- **Errors serialise as `toSafeJSON()`.** `JSON.stringify(error)` gives what `toSafeJSON()` returns, without `responseData`, `bodyExcerpt` or a validation error's `problems`. That holds for the call's own failure and for every error handed to a hook. The `toJSON` that does it is an own property that is not enumerable, so `Object.keys` and spreads do not see it, and it is not part of the class's type.
+- **The body stays where you read it on purpose:** `responseData` (the parsed body, or the value a schema rejected), `bodyExcerpt`, and a validation error's `problems` (Effect's text, which can quote values). Anything that lists an error's fields instead of calling `toJSON`, such as Node's `util.inspect` (which `console` printing uses), still shows them, so log `JSON.stringify(error)` or `toSafeJSON()`.
+- **A `FetcherError` a custom client raises** (from a nested call made without the flag, say) is handed on as a body-free copy built the same way, a `FetcherError` in its `cause` chain included, rather than as the client's own object. The client's object is left as it was, even when frozen. Any other `cause` it carries is kept as it is.
+- Errors you build yourself are never changed.
 
 ### Composing with Effect
 
@@ -435,7 +444,7 @@ A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fe
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `toSafeJSON()` | `FetcherErrorSafeJSON` | The failure without body text, for logging (see [Logging errors](#logging-errors)) |
-| `toString()` | `string` | One line with the message, URL, status, attempt and trace ID. The message can quote the body |
+| `toString()` | `string` | One line with the message, URL, status, attempt and trace ID. The message can quote the body, unless `future.bodyFreeMessages` is set |
 
 #### `FetcherValidationError`
 
@@ -489,7 +498,7 @@ Building `issues` is bounded however large or deep the failure: at most 64 issue
 
 #### Logging errors
 
-An error's `message`, `toString()`, `responseData` and `bodyExcerpt`, and `JSON.stringify(error)`, can all carry upstream body text: personal data, tokens or stack traces. Log `toSafeJSON()` instead. It returns a new plain object with no body text:
+An error's `message`, `toString()`, `responseData` and `bodyExcerpt`, and `JSON.stringify(error)`, can all carry upstream body text: personal data, tokens or stack traces. Log `toSafeJSON()` instead. It returns a new plain object with no body text. [`future.bodyFreeMessages`](#opting-into-40) keeps the body out of the message and `JSON.stringify(error)` too, leaving it on `responseData`, `bodyExcerpt` and a validation error's `problems`:
 
 ```ts
 program.pipe(
@@ -512,7 +521,7 @@ program.pipe(
   - One case is the client's to decide: a client that provides `HttpClient.TracerDisabledWhen` itself, inside its own send step, replaces the fetcher's setting. Effect makes its span (and writes its headers over the fetcher's) for the requests that predicate does not skip. A request it skips still carries the fetcher's headers when the client provides the predicate after the request is prepared (as `HttpClient.transform` does), but not when it provides it around the whole send (as `HttpClient.transformResponse` does). Calls made inside that step follow the client's predicate as written: one built on the predicate it found there (the fetcher's, which skips every request) skips their spans and trace headers too.
 - **Default URL redaction** (error `url`/`message`, `url.full`, `httpRedactionLayer`) is case-insensitive and pattern-based, not a fixed name list. It covers any parameter whose name contains `token`, `secret`, `passw`, `pwd`, `apikey`/`api_key`/`api-key`, `auth` (`auth`, `authorization`, `oauth_*`), `credential`, `session`, `jwt`, `bearer`, `signature` or `private`, any name ending in `key` (`apiKey`, `licenseKey`, `signing_key`), plus the exact names `sig`, `code`, `sid`, `otp`, `state` and `challenge`. Only names are matched: a secret nested inside another value (a callback URL in `?next=`), a path parameter (`;jsessionid=`) or a pair with no name is not redacted, so add a pattern of your own for those. It is deliberately broad (an unrelated `?author=` is redacted too) because it only affects what is logged, traced or reported, never the request. Harmless parameters such as `page`, `sort` and `q` stay visible. Add your own with `redactedQueryParams` (strings match exactly, case-insensitively; `RegExp`s are tested against the name).
 - **Fragments**: `key=value` pairs in the URL fragment are redacted with the same rules (so an OAuth implicit-flow `#access_token=...` never leaks), including hash-routed `#/path?token=...`; a plain anchor such as `#section` is left as is. The fragment is never sent on the wire, so the fetcher leaves it out of the request it hands to the `HttpClient`, which also keeps it out of that client's own span. `redactAllUrlParams` redacts every fragment value as well.
-- **Error messages and `responseData` can contain the upstream response body.** For non-2xx responses the `FetcherError.message` embeds the response text (`HTTP 500: <body>`), JSON parse failures embed up to 200 characters of it, and `responseData` holds the parsed or raw body. These are not redacted, and neither is `bodyExcerpt`; treat them as sensitive and avoid forwarding them to untrusted sinks. Log `error.toSafeJSON()` instead (see [Logging errors](#logging-errors)), and set `maxErrorBodyBytes` to bound how much of an error body is read at all. Error `url`s and transport-error messages are redacted.
+- **Error messages and `responseData` can contain the upstream response body.** For non-2xx responses the `FetcherError.message` embeds the response text (`HTTP 500: <body>`), JSON parse failures embed up to 200 characters of it, and `responseData` holds the parsed or raw body. `future.bodyFreeMessages` keeps it out of messages and serialised errors (see [Opting into 4.0](#opting-into-40)). These are not redacted, and neither is `bodyExcerpt`; treat them as sensitive and avoid forwarding them to untrusted sinks. Log `error.toSafeJSON()` instead (see [Logging errors](#logging-errors)), and set `maxErrorBodyBytes` to bound how much of an error body is read at all. Error `url`s and transport-error messages are redacted.
 - `httpRedactionLayer` / `createHttpRedactionLayer(options?)`: Effect `Layer` extending `Headers.CurrentRedactedNames` and `UrlParams.CurrentRedactedNames` with common secret patterns. The fetcher reads `UrlParams.CurrentRedactedNames` once per call and adds the defaults and `redactedQueryParams`; that one list redacts the URL everywhere the call reports it: pre-flight rejections, attempt errors, transport messages and both spans.
 - `redactUrl(url, extraPatterns?)` / `redactAllUrlParams(url)` / `redactingEveryUrlParam(effect)`: Helpers to scrub credentials and query parameters from logs, spans, and errors without altering wire requests.
 

@@ -256,6 +256,40 @@ export interface FutureOptions {
 	 * `invalid-option` instead of failing when the call first reaches it.
 	 */
 	readonly terminalOnError?: boolean;
+	/**
+	 * Applies 4.0's error text: the `message`, `String(error)`, stack,
+	 * `Cause.pretty` and `JSON.stringify` of every error the call produces hold
+	 * no upstream body text.
+	 *
+	 * The message of a non-2xx response names only its status (`HTTP 503`, a
+	 * `429` included), and that of a `2xx` body that is not JSON only its status
+	 * and content type (`Response is not valid JSON (status 200, content-type
+	 * text/html)`), instead of quoting the body. Every error's message is then
+	 * the one its `toSafeJSON()` reports, so `String(error)`, the stack and
+	 * `Cause.pretty` hold no body text either.
+	 *
+	 * Every error the call produces, the call's own failure and every error
+	 * handed to a hook, also serialises as its `toSafeJSON()`: `JSON.stringify`
+	 * then leaves out `responseData`, `bodyExcerpt`, a validation error's
+	 * `problems` and anything else `toSafeJSON()` does. The `toJSON` that does
+	 * this is an own property that is not enumerable, so `Object.keys` and
+	 * spreads do not see it, and it is not part of the class's type.
+	 *
+	 * The body stays on the fields callers read on purpose: `responseData` (the
+	 * parsed body, or the decoded value a schema rejected), `bodyExcerpt`, and a
+	 * validation error's `problems` (Effect's text, which can quote values).
+	 * Anything that lists an error's fields rather than calling `toJSON`, such as
+	 * Node's `util.inspect` (which `console` printing uses), still shows them: log
+	 * `JSON.stringify(error)` or `toSafeJSON()`.
+	 *
+	 * A `FetcherError` a custom client raises (from a nested call made without
+	 * the flag, say) is handed on as a body-free copy built the same way, a
+	 * `FetcherError` in its `cause` chain included, rather than as the client's
+	 * own object, which is left as it was. Any other `cause` such an error
+	 * carries is kept as it is. Errors built outside the fetcher are never
+	 * changed.
+	 */
+	readonly bodyFreeMessages?: boolean;
 }
 
 /**
@@ -385,7 +419,10 @@ export interface FetcherOptions<T = unknown> {
 	 * the failure itself. An interruption inside it still ends the call.
 	 *
 	 * The errors it receives have redacted URLs, but until 4.0 their messages and
-	 * `responseData` can still quote the response body, as {@link onError}'s do.
+	 * `responseData` can still quote the response body, as {@link onError}'s do,
+	 * unless {@link FutureOptions.bodyFreeMessages} is set: their messages and
+	 * serialised form then hold none, and only `responseData`, `bodyExcerpt` and
+	 * a validation error's `problems` keep it.
 	 */
 	onAttemptError?: (
 		error: FetcherError | FetcherValidationError,
@@ -579,8 +616,10 @@ export interface FetcherOptions<T = unknown> {
 	tracing?: TracingOptions;
 	/**
 	 * Opt-ins to 4.0 behaviour, each `false` by default. `strictRetry` applies
-	 * 4.0's retry rule, and `terminalOnError` 4.0's `onError` (once per failed
-	 * call, following the hook rules); see {@link FutureOptions}. Checked and read once in
+	 * 4.0's retry rule, `terminalOnError` 4.0's `onError` (once per failed
+	 * call, following the hook rules), and `bodyFreeMessages` 4.0's error text
+	 * (no upstream body in messages or serialised errors); see
+	 * {@link FutureOptions}. Checked and read once in
 	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
 	 * may hold nothing but flags) or a getter that throws fails with
 	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in

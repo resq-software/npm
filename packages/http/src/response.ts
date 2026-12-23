@@ -29,7 +29,14 @@ import { Cause, Effect, Exit, Option, Schema } from "effect";
 import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from "effect/http";
 import { BodyTooLarge, bodyText, readBody } from "./body.js";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
-import { FetcherError, FetcherValidationError, VALIDATION_FAILED_MESSAGE } from "./errors.js";
+import {
+	asBodyFree,
+	FetcherError,
+	FetcherValidationError,
+	parseMessage,
+	statusMessage,
+	VALIDATION_FAILED_MESSAGE,
+} from "./errors.js";
 import type { ValidationMode } from "./options.js";
 import { resolveTraceId } from "./tracing.js";
 import type { SyncSchema } from "./types.js";
@@ -60,6 +67,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 	onError?: (error: unknown) => void,
 	traceId?: string,
 	errors: ValidationMode = "first",
+	bodyFree = false,
 ): Effect.fn.Return<T, FetcherValidationError> {
 	if (!schema) {
 		return data as T;
@@ -80,7 +88,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 			? collectValidationIssues(schemaError.issue)
 			: undefined;
 		yield* Effect.annotateCurrentSpan({ "resq.http.validation_failed": true });
-		const validationError = new FetcherValidationError(
+		const built = new FetcherValidationError(
 			VALIDATION_FAILED_MESSAGE,
 			url,
 			problems,
@@ -88,6 +96,8 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 			attempt,
 			{ traceId, issues: collected?.issues, issuesTruncated: collected?.truncated },
 		);
+		// Before `onError` sees it, so what it logs has no body either.
+		const validationError = bodyFree ? asBodyFree(built) : built;
 
 		if (onError) onError(validationError);
 		return yield* Effect.fail(validationError);
@@ -110,6 +120,11 @@ export interface BodyLimits {
 	readonly maxResponseBytes: number;
 	/** `maxErrorBodyBytes`: a non-2xx body is read up to this many bytes. */
 	readonly maxErrorBodyBytes: number;
+	/**
+	 * `future.bodyFreeMessages`: a status or parse failure's message names what
+	 * happened instead of quoting the body.
+	 */
+	readonly bodyFreeMessages: boolean;
 }
 
 /** JSON as Effect's `json` reads it: an empty body is `null`. Throws when it is not JSON. */
@@ -137,6 +152,7 @@ const parseFailure = (
 	text: string,
 	cause: unknown,
 	maxBodyChars: number,
+	bodyFree: boolean,
 ): FetcherError => {
 	const rawContentType = HttpHeaders.get(response.headers, "content-type");
 	const contentType = Option.map(rawContentType, (value) =>
@@ -154,7 +170,9 @@ const parseFailure = (
 		),
 	);
 	const snippet = messageExcerpt(text, Math.min(MESSAGE_SNIPPET_CHARS, maxBodyChars));
-	const errorMessage = `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${Option.getOrElse(contentType, () => "unknown")}, Body: ${snippet}`;
+	const errorMessage = bodyFree
+		? parseMessage(response.status, contentTypeField)
+		: `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${Option.getOrElse(contentType, () => "unknown")}, Body: ${snippet}`;
 	// The same error Effect's own `json` reader reports for a body that is not JSON.
 	const originalError = new HttpClientError.HttpClientError({
 		reason: new HttpClientError.DecodeError({ request: response.request, response, cause }),
@@ -215,8 +233,9 @@ export const parseResponse = Effect.fnUntraced(function* (
 			read === undefined || text === undefined
 				? undefined
 				: messageExcerpt(text, maxBodyChars, read.truncated);
-		const errorMessage =
-			response.status === 429
+		const errorMessage = limits.bodyFreeMessages
+			? statusMessage(response.status)
+			: response.status === 429
 				? `Rate limit exceeded (429). Please slow down requests to ${url}`
 				: `HTTP ${response.status}: ${bodyExcerpt ?? messageExcerpt("Request failed", maxBodyChars)}`;
 		return yield* Effect.fail(
@@ -264,7 +283,17 @@ export const parseResponse = Effect.fnUntraced(function* (
 	const text = bodyText(read);
 	return yield* Effect.try({
 		try: () => parseJson(text),
-		catch: (cause) => parseFailure(response, url, attempt, traceId, text, cause, maxBodyChars),
+		catch: (cause) =>
+			parseFailure(
+				response,
+				url,
+				attempt,
+				traceId,
+				text,
+				cause,
+				maxBodyChars,
+				limits.bodyFreeMessages,
+			),
 	});
 });
 
