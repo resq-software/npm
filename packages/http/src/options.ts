@@ -260,12 +260,44 @@ export const resolveTracing = (options: {
  */
 export type ResolvedFuture = { readonly [Flag in keyof Required<FutureOptions>]: boolean };
 
+/**
+ * The defaults `future.boundedDefaults` gives the options it bounds, each used
+ * only when the option is left unset: 10 MiB for a `2xx` body, 64 KiB for an
+ * error body, full jitter, and a 30-second cap on the computed backoff.
+ *
+ * @internal
+ */
+export const BOUNDED_DEFAULTS = Object.freeze({
+	maxResponseBytes: 10 * 1024 * 1024,
+	maxErrorBodyBytes: 64 * 1024,
+	retryJitter: "full",
+	maxRetryDelay: 30_000,
+} as const);
+
+/**
+ * Under `future.boundedDefaults`, refuses `retries: Infinity` without a finite
+ * `deadline` (`deadline: Infinity` is no deadline), which could retry forever.
+ *
+ * @returns The `invalid-option` message, or `undefined` when the call is
+ *   bounded.
+ * @internal
+ */
+export const findUnboundedRetries = (options: {
+	readonly retries?: unknown;
+	readonly deadline?: unknown;
+}): string | undefined =>
+	options.retries === Number.POSITIVE_INFINITY &&
+	!(typeof options.deadline === "number" && Number.isFinite(options.deadline))
+		? 'Invalid option "retries": Infinity needs a finite "deadline" under future.boundedDefaults'
+		: undefined;
+
 /** Every flag off: the option left out, or an empty object. */
 const FUTURE_OFF: ResolvedFuture = Object.freeze({
 	strictRetry: false,
 	terminalOnError: false,
 	bodyFreeMessages: false,
 	strictBody: false,
+	boundedDefaults: false,
 });
 
 /**
@@ -278,6 +310,7 @@ const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"terminalOnError",
 	"bodyFreeMessages",
 	"strictBody",
+	"boundedDefaults",
 ]);
 
 /** A refused flag value as the message names it: by type, never its text. */
@@ -356,6 +389,8 @@ export const resolveFuture = (options: {
 	if (!bodyFreeMessages.ok) return bodyFreeMessages;
 	const strictBody = readFlag(value, "strictBody", expected);
 	if (!strictBody.ok) return strictBody;
+	const boundedDefaults = readFlag(value, "boundedDefaults", expected);
+	if (!boundedDefaults.ok) return boundedDefaults;
 	return {
 		ok: true,
 		future: Object.freeze({
@@ -363,6 +398,7 @@ export const resolveFuture = (options: {
 			terminalOnError: terminalOnError.on,
 			bodyFreeMessages: bodyFreeMessages.on,
 			strictBody: strictBody.on,
+			boundedDefaults: boundedDefaults.on,
 		}),
 	};
 };

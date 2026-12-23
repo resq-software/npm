@@ -31,6 +31,7 @@ import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
 import { asBodyFree, FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
+import { BOUNDED_DEFAULTS } from "./options.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
@@ -77,11 +78,14 @@ export const executeFetch = <T>(
 	body: EncodableBody | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> => {
+	// Under `future.boundedDefaults`, the defaults of the options it bounds; a value
+	// the caller set, `Infinity` included, is used as it is.
+	const bounded = preflight.future.boundedDefaults;
 	const {
 		retries = 0,
 		retryDelay = 1_000,
-		retryJitter = "none",
-		maxRetryDelay = Number.POSITIVE_INFINITY,
+		retryJitter = bounded ? BOUNDED_DEFAULTS.retryJitter : "none",
+		maxRetryDelay = bounded ? BOUNDED_DEFAULTS.maxRetryDelay : Number.POSITIVE_INFINITY,
 		onError,
 		onAttemptError,
 		onRetry,
@@ -90,8 +94,8 @@ export const executeFetch = <T>(
 		respectRetryAfter = true,
 		maxRetryAfter = DEFAULT_MAX_RETRY_AFTER_MS,
 		maxErrorBodyChars = DEFAULT_MAX_ERROR_BODY_CHARS,
-		maxResponseBytes = Number.POSITIVE_INFINITY,
-		maxErrorBodyBytes = Number.POSITIVE_INFINITY,
+		maxResponseBytes = bounded ? BOUNDED_DEFAULTS.maxResponseBytes : Number.POSITIVE_INFINITY,
+		maxErrorBodyBytes = bounded ? BOUNDED_DEFAULTS.maxErrorBodyBytes : Number.POSITIVE_INFINITY,
 		maxRedirects = DEFAULT_MAX_REDIRECTS,
 		retryOn,
 		headers = {},

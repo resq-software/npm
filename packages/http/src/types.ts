@@ -320,6 +320,24 @@ export interface FutureOptions {
 	 * `OPTIONS`; this is for JavaScript callers and methods chosen at run time.
 	 */
 	readonly strictBody?: boolean;
+	/**
+	 * Applies 4.0's defaults, so a call is bounded unless a bound is lifted on
+	 * purpose. Each applies only to an option left unset; any value set,
+	 * `Infinity` included, is used as it is.
+	 *
+	 * - `maxResponseBytes` defaults to 10 MiB (10 485 760 bytes), so a larger
+	 *   `2xx` body fails as `too-large`. Raise it, or set `Infinity`, to read
+	 *   larger bodies.
+	 * - `maxErrorBodyBytes` defaults to 64 KiB (65 536 bytes). It only cuts the
+	 *   error body short: a longer one keeps its `bodyExcerpt` but has no
+	 *   parsed `responseData`.
+	 * - `retryJitter` defaults to `"full"` and `maxRetryDelay` to 30 seconds.
+	 *   Both apply to the computed backoff only; a server's `Retry-After` is
+	 *   still honoured up to `maxRetryAfter`.
+	 * - `retries: Infinity` without a finite `deadline` fails pre-flight with
+	 *   `invalid-option`; `deadline: Infinity` does not count.
+	 */
+	readonly boundedDefaults?: boolean;
 }
 
 /**
@@ -334,7 +352,8 @@ export interface FetcherOptions<T = unknown> {
 	/**
 	 * Number of **additional** attempts after the first; total attempts are
 	 * `retries + 1`. A non-negative integer, or `Infinity` (stopped only by
-	 * {@link deadline}); defaults to `0` (no retry). Retries are filtered: by
+	 * {@link deadline}, which `future.boundedDefaults` then requires to be
+	 * finite); defaults to `0` (no retry). Retries are filtered: by
 	 * default a `429` is retried while `3xx`, other `4xx` responses and
 	 * {@link FetcherValidationError} are not; `future.strictRetry` narrows that
 	 * to 4.0's rule (see {@link FutureOptions.strictRetry}), and {@link retryOn}
@@ -349,8 +368,8 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	retryDelay?: number;
 	/**
-	 * How much of the computed backoff to wait. `"none"` (the default) waits all
-	 * of it. `"full"` waits a random share of it, from `0` up to the capped
+	 * How much of the computed backoff to wait. `"none"` (the default, except
+	 * under `future.boundedDefaults`, where it is `"full"`) waits all of it. `"full"` waits a random share of it, from `0` up to the capped
 	 * backoff ("full jitter"), so clients that failed together do not retry
 	 * together. The share comes from Effect's `Random` service, so a test can
 	 * seed it with `Random.withSeed` or provide its own; a share outside `[0, 1]`
@@ -365,7 +384,7 @@ export interface FetcherOptions<T = unknown> {
 	 * {@link retryJitter}), so late retries stay spread out below the cap. A
 	 * server's `Retry-After` is never capped; {@link maxRetryAfter} still decides
 	 * whether it is waited out. A non-negative number, or `Infinity` (the
-	 * default) for no cap.
+	 * default, or `30000` under `future.boundedDefaults`) for no cap.
 	 */
 	maxRetryDelay?: number;
 	/**
@@ -528,7 +547,8 @@ export interface FetcherOptions<T = unknown> {
 	 * does. A `Content-Length` above the limit fails before a byte is read, unless
 	 * the body is compressed (the header then counts encoded bytes). A response
 	 * with no body (`HEAD`, `204`, `205`) reads as empty under any limit. A
-	 * non-negative integer, or `Infinity` (the default) for no limit.
+	 * non-negative integer, or `Infinity` (the default, or 10 MiB under
+	 * `future.boundedDefaults`) for no limit.
 	 */
 	maxResponseBytes?: number;
 	/**
@@ -538,7 +558,7 @@ export interface FetcherOptions<T = unknown> {
 	 * `bodyExcerpt` and the message hold the text read, ending in `...`, and a
 	 * body cut short is not parsed, so `responseData` is absent. Bytes are counted
 	 * as for `maxResponseBytes`. A non-negative integer, or `Infinity` (the
-	 * default) to read the whole body; `maxErrorBodyChars` still caps the text
+	 * default, or 64 KiB under `future.boundedDefaults`) to read the whole body; `maxErrorBodyChars` still caps the text
 	 * kept.
 	 */
 	maxErrorBodyBytes?: number;
@@ -648,9 +668,10 @@ export interface FetcherOptions<T = unknown> {
 	 * Opt-ins to 4.0 behaviour, each `false` by default. `strictRetry` applies
 	 * 4.0's retry rule, `terminalOnError` 4.0's `onError` (once per failed
 	 * call, following the hook rules), `bodyFreeMessages` 4.0's error text
-	 * (no upstream body in messages or serialised errors), and `strictBody`
-	 * 4.0's request-body rules (sent as written, or refused); see
-	 * {@link FutureOptions}. Checked and read once in
+	 * (no upstream body in messages or serialised errors), `strictBody`
+	 * 4.0's request-body rules (sent as written, or refused), and
+	 * `boundedDefaults` 4.0's defaults (size limits, jittered and capped
+	 * backoff, no endless retries); see {@link FutureOptions}. Checked and read once in
 	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
 	 * may hold nothing but flags) or a getter that throws fails with
 	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in

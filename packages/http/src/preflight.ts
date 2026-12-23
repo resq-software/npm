@@ -37,6 +37,7 @@ import {
 	findInvalidSignal,
 	type ResolvedFuture,
 	resolveBodyType,
+	findUnboundedRetries,
 	resolveFuture,
 	resolveTracing,
 	resolveValidationMode,
@@ -234,6 +235,10 @@ const checkPreflight = (
 	}
 	if (!future.ok) {
 		return rejectPreflight(future.message, safeInput, "invalid-option");
+	}
+	const unbounded = future.future.boundedDefaults ? findUnboundedRetries(options) : undefined;
+	if (unbounded !== undefined) {
+		return rejectPreflight(unbounded, safeInput, "invalid-option");
 	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
