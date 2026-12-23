@@ -146,9 +146,11 @@ export interface SettledEvent {
 	/** How the call ended. */
 	readonly outcome: SettledOutcome;
 	/**
-	 * The attempts the call made, counting the one a failure or an interruption
+	 * The attempts this call made, counting the one a failure or an interruption
 	 * ended. A call that ends before its first attempt (a pre-flight rejection)
-	 * reports `1`, as its error's `attempt` does.
+	 * reports `1`, as its error's `attempt` does. It is this call's own count: a
+	 * nested fetcher's error that a custom client passes on keeps its own
+	 * `attempt`, which can differ.
 	 */
 	readonly attempts: number;
 	/**
@@ -622,13 +624,19 @@ export interface FetcherOptions<T = unknown> {
 	 * resolves or fails, so it cannot change the outcome.
 	 *
 	 * What it returns (a promise, or an Effect that needs no services) is waited
-	 * for, within what is left of the {@link deadline} and until the
-	 * {@link signal} fires: once either ends the wait, the call ends with the
-	 * outcome it reported, and the hook is interrupted in the background. An
-	 * interrupted call starts it but does not wait for it: it runs on in the
-	 * background. If it throws, rejects or fails, the call ends as if it had
-	 * returned. Unlike the other hooks, a failure of it is not recorded on a
-	 * span: it runs after the package's span has ended.
+	 * for, within what is left of the {@link deadline} (for a call that ended
+	 * before its first attempt, the `deadline` counted from the start of the
+	 * call) and until the {@link signal} fires: once either ends the wait, the
+	 * call ends with the outcome it reported, and the hook is interrupted in the
+	 * background. With neither, the wait has no bound. An interrupted call starts
+	 * it but does not wait for it: it runs on in the background. If it throws,
+	 * rejects, fails or interrupts itself, the call ends as if it had returned.
+	 * Unlike the other hooks, a failure of it is not recorded on a span: it runs
+	 * after the package's span has ended.
+	 *
+	 * The event reports the call's own outcome. If the caller interrupts the call
+	 * while it waits for the hook, the caller sees the interruption, and the
+	 * event already given is not replaced.
 	 */
 	onSettled?: (event: SettledEvent) => FetcherHookResult;
 	/**

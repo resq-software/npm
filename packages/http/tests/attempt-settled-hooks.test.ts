@@ -17,12 +17,16 @@
 // `onAttempt` fires before each attempt's send and `onSettled` once per call,
 // after `onError`, with how the call ended. Both follow the 3.3 hook rules:
 // what they return is waited for, and nothing they do changes the outcome.
+// Every test that depends on time runs on a `TestClock`, with hooks that stay
+// inside Effect, and acts at a fixed point of test time.
 
-import { Effect, Exit, Fiber, Layer, Schema } from "effect";
+import { Clock, Duration, Effect, Exit, Fiber, Layer, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import {
 	type AttemptEvent,
+	asHttpClient,
 	FetcherError,
 	type FetcherOptions,
 	FetcherValidationError,
@@ -33,6 +37,7 @@ import {
 	request,
 	type SettledEvent,
 } from "../src/index.js";
+import { readOnce } from "../src/options.js";
 
 //#region Helpers
 
@@ -57,6 +62,21 @@ const scripted = (responses: ReadonlyArray<() => Response>, log: string[]) => {
 	);
 };
 
+/** A client that answers its first send with `first` and never answers the next. */
+const thenSilent = (first: () => Response, log: string[]) => {
+	let sent = 0;
+	return Layer.succeed(
+		HttpClient.HttpClient,
+		HttpClient.make((request) => {
+			sent += 1;
+			log.push(`send ${sent}`);
+			return sent === 1
+				? Effect.succeed(HttpClientResponse.fromWeb(request, first()))
+				: Effect.never;
+		}),
+	);
+};
+
 /** A client that never answers. */
 const silent = (log: string[]) =>
 	Layer.succeed(
@@ -72,8 +92,71 @@ const ok = (): Response =>
 const unavailable = (): Response => new Response(null, { status: 503 });
 const notFound = (): Response => new Response(null, { status: 404 });
 
+/** Runs a call on the real clock, for tests that do not depend on time. */
 const run = (effect: AnyEffect, layer: Layer.Layer<HttpClient.HttpClient>) =>
 	Effect.runPromise(Effect.exit(effect.pipe(Effect.provide(layer))));
+
+interface Timed {
+	/** How the call ended, or `undefined` if it was still running after a day. */
+	readonly exit: Exit.Exit<unknown, unknown> | undefined;
+	/** The test time the call took, or `undefined` if it had not ended. */
+	readonly elapsed: number | undefined;
+}
+
+/**
+ * Runs a call on a `TestClock`. With `act`, waits `act.at` milliseconds of test
+ * time, then does `act.run` with the call's fiber; then lets a day pass. A call
+ * still running by then has no exit and is interrupted in the background, so a
+ * stuck call cannot hang the test.
+ */
+const runTimed = (
+	effect: AnyEffect,
+	layer: Layer.Layer<HttpClient.HttpClient>,
+	act?: {
+		readonly at: number;
+		readonly run: (fiber: Fiber.Fiber<unknown, unknown>) => Effect.Effect<void>;
+	},
+): Promise<Timed> => {
+	let elapsed: number | undefined;
+	const timed = Effect.flatMap(Clock.currentTimeMillis, (startedAt) =>
+		effect.pipe(
+			Effect.ensuring(
+				Effect.flatMap(Clock.currentTimeMillis, (now) =>
+					Effect.sync(() => {
+						elapsed = now - startedAt;
+					}),
+				),
+			),
+		),
+	);
+	return Effect.runPromise(
+		Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(timed);
+			if (act !== undefined) {
+				yield* TestClock.adjust(Duration.millis(act.at));
+				yield* act.run(fiber);
+			}
+			yield* TestClock.adjust(Duration.hours(24));
+			const exit = fiber.pollUnsafe();
+			if (exit === undefined) yield* Effect.forkDetach(Fiber.interrupt(fiber));
+			return { exit, elapsed };
+		}).pipe(Effect.provide(Layer.merge(layer, TestClock.layer()))),
+	);
+};
+
+/** Fires `controller`'s signal. */
+const abortWith = (controller: AbortController) => () =>
+	Effect.sync(() => {
+		controller.abort();
+	});
+
+/** An Effect hook that logs as it starts, waits `ms` of test time, then logs again. */
+const slowHook = (name: string, log: string[], ms: number) => () =>
+	Effect.sync(() => log.push(`${name} started`)).pipe(
+		Effect.andThen(Effect.sleep(Duration.millis(ms))),
+		Effect.andThen(Effect.sync(() => log.push(`${name} finished`))),
+		Effect.onInterrupt(() => Effect.sync(() => log.push(`${name} interrupted`))),
+	);
 
 /** Hooks that log, in order, each time they run. */
 const logging = (log: string[], settled: SettledEvent[], attempts: AttemptEvent[] = []) => ({
@@ -93,15 +176,25 @@ const logging = (log: string[], settled: SettledEvent[], attempts: AttemptEvent[
 	},
 });
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** An `onSettled` that keeps each event. */
+const keeping = (settled: SettledEvent[]) => (event: SettledEvent) => {
+	settled.push(event);
+};
 
-/** The typed failure of `exit`; throws when it succeeded or died. */
-const failureOf = (exit: Exit.Exit<unknown, unknown>): unknown => {
-	if (!Exit.isFailure(exit)) throw new Error("expected the call to fail");
+/** The typed failure of `exit`; throws when it succeeded, died or is missing. */
+const failureOf = (exit: Exit.Exit<unknown, unknown> | undefined): unknown => {
+	if (exit === undefined || !Exit.isFailure(exit)) throw new Error("expected the call to fail");
 	const reason = exit.cause.reasons.find((candidate) => candidate._tag === "Fail");
 	if (reason?._tag !== "Fail") throw new Error(`expected a typed failure, not ${exit.cause}`);
 	return reason.error;
 };
+
+/** Whether `exit` is an interruption and nothing else. */
+const isInterruption = (exit: Exit.Exit<unknown, unknown> | undefined): boolean =>
+	exit !== undefined &&
+	Exit.isFailure(exit) &&
+	exit.cause.reasons.length > 0 &&
+	exit.cause.reasons.every((reason) => reason._tag === "Interrupt");
 
 /** An options object whose `key` throws when it is read. */
 const throwingOn = (key: string, rest: Record<string, unknown> = {}) =>
@@ -172,39 +265,51 @@ describe("onAttempt", () => {
 
 	it("is waited for before the send, counting against the deadline, not the timeout", async () => {
 		const log: string[] = [];
-		const slow = () =>
-			sleep(40).then(() => {
-				log.push("hook done");
-			});
-		const withinTimeout = await run(
-			get(TARGET, { timeout: 20, onAttempt: slow }),
+		const withinTimeout = await runTimed(
+			get(TARGET, { timeout: 20, onAttempt: slowHook("attempt", log, 40) }),
 			scripted([ok], log),
 		);
-		expect(Exit.isSuccess(withinTimeout)).toBe(true);
-		expect(log).toEqual(["hook done", "send 1"]);
+		expect(withinTimeout.exit !== undefined && Exit.isSuccess(withinTimeout.exit)).toBe(true);
+		expect(withinTimeout.elapsed).toBe(40);
+		expect(log).toEqual(["attempt started", "attempt finished", "send 1"]);
 
-		const pastDeadline = await run(
-			get(TARGET, { deadline: 15, onAttempt: slow }),
-			scripted([ok], []),
+		const sent: string[] = [];
+		const pastDeadline = await runTimed(
+			get(TARGET, { deadline: 15, onAttempt: slowHook("attempt", [], 40) }),
+			scripted([ok], sent),
 		);
-		expect((failureOf(pastDeadline) as FetcherError).kind).toBe("deadline");
+		expect((failureOf(pastDeadline.exit) as FetcherError).kind).toBe("deadline");
+		expect(pastDeadline.elapsed).toBe(15);
+		expect(sent).toEqual([]);
 	});
 
-	it("is cut off by the signal, which fails the call as aborted before any send", async () => {
+	it("sends nothing when it fires the signal itself", async () => {
 		const log: string[] = [];
 		const controller = new AbortController();
 		const exit = await run(
 			get(TARGET, {
 				signal: controller.signal,
 				onAttempt: () => {
-					setTimeout(() => controller.abort(), 10);
-					return new Promise<void>(() => {});
+					controller.abort();
 				},
 			}),
 			scripted([ok], log),
 		);
 		expect((failureOf(exit) as FetcherError).kind).toBe("aborted");
 		expect(log).toEqual([]);
+	});
+
+	it("is cut off by the signal, which fails the call as aborted before any send", async () => {
+		const log: string[] = [];
+		const controller = new AbortController();
+		const timed = await runTimed(
+			get(TARGET, { signal: controller.signal, onAttempt: slowHook("attempt", log, 1_000) }),
+			scripted([ok], log),
+			{ at: 10, run: abortWith(controller) },
+		);
+		expect((failureOf(timed.exit) as FetcherError).kind).toBe("aborted");
+		expect(timed.elapsed).toBe(10);
+		expect(log).toEqual(["attempt started", "attempt interrupted"]);
 	});
 
 	it("a hook that throws, rejects or fails leaves the call as it was", async () => {
@@ -229,13 +334,7 @@ describe("onSettled", () => {
 	it("reports a success once, with the attempts, the status and a duration", async () => {
 		const settled: SettledEvent[] = [];
 		const exit = await run(
-			get(TARGET, {
-				retries: 1,
-				retryDelay: 0,
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}),
+			get(TARGET, { retries: 1, retryDelay: 0, onSettled: keeping(settled) }),
 			scripted([unavailable, ok], []),
 		);
 		expect(Exit.isSuccess(exit)).toBe(true);
@@ -244,6 +343,15 @@ describe("onSettled", () => {
 		expect(event).toMatchObject({ outcome: "success", attempts: 2, status: 200 });
 		expect(event?.durationMs).toBeGreaterThanOrEqual(0);
 		expect(event !== undefined && "error" in event).toBe(false);
+	});
+
+	it("measures the duration from the start of the call", async () => {
+		const settled: SettledEvent[] = [];
+		await runTimed(
+			get(TARGET, { onAttempt: slowHook("attempt", [], 30), onSettled: keeping(settled) }),
+			scripted([ok], []),
+		);
+		expect(settled.map((event) => event.durationMs)).toEqual([30]);
 	});
 
 	it("reports a failure after onError, in both modes, with its error and status", async () => {
@@ -274,12 +382,7 @@ describe("onSettled", () => {
 	it("reports a pre-flight rejection as a failure of attempt 1, with no status", async () => {
 		const settled: SettledEvent[] = [];
 		const exit = await run(
-			get(TARGET, {
-				blockedHosts: ["api.test"],
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}),
+			get(TARGET, { blockedHosts: ["api.test"], onSettled: keeping(settled) }),
 			scripted([ok], []),
 		);
 		const error = failureOf(exit) as FetcherError;
@@ -292,12 +395,7 @@ describe("onSettled", () => {
 	it("reports a rejection for another invalid option", async () => {
 		const settled: SettledEvent[] = [];
 		const exit = await run(
-			get(TARGET, {
-				retries: -1,
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}),
+			get(TARGET, { retries: -1, onSettled: keeping(settled) }),
 			scripted([ok], []),
 		);
 		expect((failureOf(exit) as FetcherError).reason).toBe("invalid-option");
@@ -309,9 +407,7 @@ describe("onSettled", () => {
 		const exit = await run(
 			get(TARGET, {
 				schema: Schema.Struct({ id: Schema.String }),
-				onSettled: (event) => {
-					settled.push(event);
-				},
+				onSettled: keeping(settled),
 			}),
 			scripted([ok], []),
 		);
@@ -322,146 +418,178 @@ describe("onSettled", () => {
 		]);
 	});
 
+	it("counts this call's attempts, not those of a nested call whose error a client passes on", async () => {
+		const settled: SettledEvent[] = [];
+		const transport = HttpClient.make((request) =>
+			Effect.sync(() => HttpClientResponse.fromWeb(request, unavailable())),
+		);
+		// The nested call fails on its third attempt; the client hands its error on
+		// unchanged, and the outer call, with no retries, makes one attempt.
+		const nesting = HttpClient.transform(transport, (send) =>
+			Effect.flatMap(
+				get("https://token.test/x", { retries: 2, retryDelay: 0 }).pipe(
+					Effect.provideService(HttpClient.HttpClient, transport),
+				),
+				() => send,
+			),
+		);
+		const exit = await run(
+			get(TARGET, { retries: 0, onSettled: keeping(settled) }),
+			Layer.succeed(HttpClient.HttpClient, asHttpClient(nesting)),
+		);
+		const error = failureOf(exit) as FetcherError;
+		expect(error.attempt).toBe(3);
+		expect(settled).toEqual([
+			{ outcome: "failure", attempts: 1, durationMs: settled[0]?.durationMs, status: 503, error },
+		]);
+	});
+
 	it("reports an aborted call as a failure", async () => {
 		const settled: SettledEvent[] = [];
 		const controller = new AbortController();
-		const fiber = Effect.runFork(
-			get(TARGET, {
-				signal: controller.signal,
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}).pipe(Effect.provide(silent([])), Effect.exit),
+		const timed = await runTimed(
+			get(TARGET, { signal: controller.signal, onSettled: keeping(settled) }),
+			silent([]),
+			{ at: 10, run: abortWith(controller) },
 		);
-		await sleep(10);
-		controller.abort();
-		const exit = await Effect.runPromise(Fiber.join(fiber));
-		expect((failureOf(exit) as FetcherError).kind).toBe("aborted");
+		expect((failureOf(timed.exit) as FetcherError).kind).toBe("aborted");
 		expect(settled.map((event) => [event.outcome, event.attempts])).toEqual([["failure", 1]]);
 	});
 
-	it("reports an interruption without waiting for the hook", async () => {
+	it("reports an interruption, starting the hook without waiting for it", async () => {
 		const settled: SettledEvent[] = [];
 		const log: string[] = [];
-		const fiber = Effect.runFork(
+		const timed = await runTimed(
 			get(TARGET, {
 				onSettled: (event) => {
 					settled.push(event);
-					// Never settles: the interrupted call must not wait for it.
-					return new Promise<void>(() => {});
+					return slowHook("settled", log, 5_000)();
 				},
-			}).pipe(Effect.provide(silent(log))),
+			}),
+			silent(log),
+			{ at: 10, run: (fiber) => Fiber.interrupt(fiber) },
 		);
-		await sleep(10);
-		const exit = await Effect.runPromise(
-			Fiber.interrupt(fiber).pipe(Effect.andThen(Fiber.await(fiber))),
-		);
-		expect(
-			Exit.isFailure(exit) && exit.cause.reasons.every((reason) => reason._tag === "Interrupt"),
-		).toBe(true);
-		expect(log).toEqual(["send"]);
+		expect(isInterruption(timed.exit)).toBe(true);
+		expect(timed.elapsed).toBe(10);
+		// The hook ran on to its end on a fiber of its own; it was not interrupted.
+		expect(log).toEqual(["send", "settled started", "settled finished"]);
 		expect(settled.map((event) => [event.outcome, event.attempts, "error" in event])).toEqual([
 			["interrupted", 1, false],
 		]);
 	});
 
-	it("measures the duration from the start of the call", async () => {
-		const settled: SettledEvent[] = [];
-		await run(
-			get(TARGET, {
-				onAttempt: () => sleep(30),
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}),
-			scripted([ok], []),
-		);
-		expect(settled[0]?.durationMs).toBeGreaterThanOrEqual(25);
-	});
-
-	it("can be interrupted by the caller while the call waits for it", async () => {
-		const reached: string[] = [];
-		const fiber = Effect.runFork(
-			get(TARGET, {
-				onSettled: () => {
-					reached.push("settled");
-					return new Promise<void>(() => {});
-				},
-			}).pipe(Effect.provide(scripted([ok], []))),
-		);
-		await sleep(20);
-		expect(reached).toEqual(["settled"]);
-		const exit = await Effect.runPromise(
-			Fiber.interrupt(fiber).pipe(Effect.andThen(Fiber.await(fiber))),
-		);
-		expect(Exit.isFailure(exit)).toBe(true);
-	});
-
 	it("counts the attempt an interruption ended", async () => {
 		const settled: SettledEvent[] = [];
-		let sent = 0;
-		const thenSilent = Layer.succeed(
-			HttpClient.HttpClient,
-			HttpClient.make((request) => {
-				sent += 1;
-				return sent === 1
-					? Effect.succeed(HttpClientResponse.fromWeb(request, unavailable()))
-					: Effect.never;
-			}),
+		const log: string[] = [];
+		const timed = await runTimed(
+			get(TARGET, { retries: 1, retryDelay: 0, onSettled: keeping(settled) }),
+			thenSilent(unavailable, log),
+			{ at: 10, run: (fiber) => Fiber.interrupt(fiber) },
 		);
-		const fiber = Effect.runFork(
-			get(TARGET, {
-				retries: 1,
-				retryDelay: 0,
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}).pipe(Effect.provide(thenSilent)),
-		);
-		await sleep(20);
-		expect(sent).toBe(2);
-		await Effect.runPromise(Fiber.interrupt(fiber));
+		expect(isInterruption(timed.exit)).toBe(true);
+		expect(log).toEqual(["send 1", "send 2"]);
 		expect(settled.map((event) => [event.outcome, event.attempts])).toEqual([["interrupted", 2]]);
 	});
 
 	it("is waited for before the call resolves", async () => {
 		const log: string[] = [];
-		const exit = await run(
-			get(TARGET, {
-				onSettled: () =>
-					sleep(20).then(() => {
-						log.push("settled done");
-					}),
-			}).pipe(Effect.tap(() => Effect.sync(() => log.push("resolved")))),
+		const timed = await runTimed(
+			get(TARGET, { onSettled: slowHook("settled", log, 20) }).pipe(
+				Effect.tap(() => Effect.sync(() => log.push("resolved"))),
+			),
 			scripted([ok], log),
 		);
-		expect(Exit.isSuccess(exit)).toBe(true);
-		expect(log).toEqual(["send 1", "settled done", "resolved"]);
+		expect(timed.exit !== undefined && Exit.isSuccess(timed.exit)).toBe(true);
+		expect(timed.elapsed).toBe(20);
+		expect(log).toEqual(["send 1", "settled started", "settled finished", "resolved"]);
 	});
 
 	it("stops waiting at the deadline or the signal, keeping the outcome it reported", async () => {
-		const never = () => new Promise<void>(() => {});
-		const byDeadline = await run(
-			get(TARGET, { deadline: 30, onSettled: never }),
+		const log: string[] = [];
+		const byDeadline = await runTimed(
+			get(TARGET, { deadline: 30, onSettled: slowHook("settled", log, 1_000) }),
 			scripted([ok], []),
 		);
-		expect(Exit.isSuccess(byDeadline)).toBe(true);
+		expect(byDeadline.exit !== undefined && Exit.isSuccess(byDeadline.exit)).toBe(true);
+		expect(byDeadline.elapsed).toBe(30);
+		expect(log).toEqual(["settled started", "settled interrupted"]);
 
 		const controller = new AbortController();
-		const bySignal = await run(
-			get(TARGET, {
-				signal: controller.signal,
-				onSettled: () => {
-					setTimeout(() => controller.abort(), 10);
-					return never();
-				},
-			}),
+		const bySignal = await runTimed(
+			get(TARGET, { signal: controller.signal, onSettled: slowHook("settled", [], 1_000) }),
 			scripted([notFound], []),
+			{ at: 10, run: abortWith(controller) },
 		);
-		expect((failureOf(bySignal) as FetcherError).status).toBe(404);
+		expect((failureOf(bySignal.exit) as FetcherError).status).toBe(404);
+		expect(bySignal.elapsed).toBe(10);
 	});
 
-	it("a hook that throws, rejects or fails leaves the outcome as it was", async () => {
+	it("bounds the wait after a rejection before the first attempt by the call's deadline", async () => {
+		const settled: SettledEvent[] = [];
+		const timed = await runTimed(
+			get(TARGET, {
+				blockedHosts: ["api.test"],
+				deadline: 10,
+				onSettled: (event) => {
+					settled.push(event);
+					return Effect.never;
+				},
+			}),
+			scripted([ok], []),
+		);
+		const error = failureOf(timed.exit) as FetcherError;
+		expect(error).toMatchObject({ kind: "rejected", reason: "host-blocked" });
+		expect(timed.elapsed).toBe(10);
+		expect(settled).toEqual([{ outcome: "failure", attempts: 1, durationMs: 0, error }]);
+	});
+
+	it("counts that deadline from when the call starts, not from time zero", async () => {
+		const timed = await runTimed(
+			Effect.andThen(
+				Effect.sleep(Duration.millis(5)),
+				get(TARGET, {
+					blockedHosts: ["api.test"],
+					deadline: 10,
+					onSettled: () => Effect.never,
+				}),
+			),
+			scripted([ok], []),
+		);
+		expect((failureOf(timed.exit) as FetcherError).reason).toBe("host-blocked");
+		expect(timed.elapsed).toBe(15);
+	});
+
+	it("takes no bound from a deadline the call was refused for", async () => {
+		const log: string[] = [];
+		const timed = await runTimed(
+			get(TARGET, { deadline: -1, onSettled: slowHook("settled", log, 5_000) }),
+			scripted([ok], []),
+		);
+		expect((failureOf(timed.exit) as FetcherError).reason).toBe("invalid-option");
+		expect(timed.elapsed).toBe(5_000);
+		expect(log).toEqual(["settled started", "settled finished"]);
+	});
+
+	it("can be interrupted by the caller while the call waits for it; its event keeps the call's own outcome", async () => {
+		const settled: SettledEvent[] = [];
+		const log: string[] = [];
+		const timed = await runTimed(
+			get(TARGET, {
+				onSettled: (event) => {
+					settled.push(event);
+					return slowHook("settled", log, 1_000)();
+				},
+			}),
+			scripted([ok], []),
+			{ at: 10, run: (fiber) => Fiber.interrupt(fiber) },
+		);
+		expect(isInterruption(timed.exit)).toBe(true);
+		expect(timed.elapsed).toBe(10);
+		expect(log).toEqual(["settled started", "settled interrupted"]);
+		expect(settled.map((event) => event.outcome)).toEqual(["success"]);
+	});
+
+	it("a hook that throws, rejects, fails or interrupts itself leaves the outcome as it was", async () => {
 		const throwing: ReadonlyArray<FetcherOptions["onSettled"]> = [
 			() => {
 				throw new Error("hook");
@@ -469,6 +597,7 @@ describe("onSettled", () => {
 			() => Promise.reject(new Error("hook")),
 			() => Effect.fail("hook"),
 			() => Effect.die("hook"),
+			() => Effect.interrupt,
 		];
 		for (const onSettled of throwing) {
 			const success = await run(get(TARGET, { onSettled }), scripted([ok], []));
@@ -485,9 +614,7 @@ describe("onSettled", () => {
 				onError: () => {
 					throw new Error("legacy onError");
 				},
-				onSettled: (event) => {
-					settled.push(event);
-				},
+				onSettled: keeping(settled),
 			}),
 			scripted([notFound], []),
 		);
@@ -506,9 +633,7 @@ describe("onSettled", () => {
 				onError: () => {
 					throw new Error("legacy onError");
 				},
-				onSettled: (event) => {
-					settled.push(event);
-				},
+				onSettled: keeping(settled),
 			}),
 			scripted([unavailable], []),
 		);
@@ -517,14 +642,7 @@ describe("onSettled", () => {
 
 	it("reports a HEAD call's status", async () => {
 		const settled: SettledEvent[] = [];
-		await run(
-			head(TARGET, {
-				onSettled: (event) => {
-					settled.push(event);
-				},
-			}),
-			scripted([ok], []),
-		);
+		await run(head(TARGET, { onSettled: keeping(settled) }), scripted([ok], []));
 		expect(settled.map((event) => [event.outcome, event.status])).toEqual([["success", 200]]);
 	});
 });
@@ -587,11 +705,7 @@ describe("hook options", () => {
 
 	it("a client's onSettled reports request()'s own refusals", async () => {
 		const settled: SettledEvent[] = [];
-		const api = makeFetcher({
-			onSettled: (event) => {
-				settled.push(event);
-			},
-		});
+		const api = makeFetcher({ onSettled: keeping(settled) });
 		const refused = await run((api.request as (init: unknown) => AnyEffect)(5), scripted([ok], []));
 		expect((failureOf(refused) as FetcherError).reason).toBe("invalid-option");
 		expect(settled.map((event) => event.outcome)).toEqual(["failure"]);
@@ -599,11 +713,7 @@ describe("hook options", () => {
 
 	it("a client's onSettled reports a call refused for its own onSettled", async () => {
 		const settled: SettledEvent[] = [];
-		const api = makeFetcher({
-			onSettled: (event) => {
-				settled.push(event);
-			},
-		});
+		const api = makeFetcher({ onSettled: keeping(settled) });
 		const exit = await run(
 			(api.get as (url: string, options: unknown) => AnyEffect)(TARGET, { onSettled: 5 }),
 			scripted([ok], []),
@@ -617,11 +727,7 @@ describe("hook options", () => {
 
 	it("an onSettled getter that throws falls back to the client's, and is skipped without one", async () => {
 		const settled: SettledEvent[] = [];
-		const api = makeFetcher({
-			onSettled: (event) => {
-				settled.push(event);
-			},
-		});
+		const api = makeFetcher({ onSettled: keeping(settled) });
 		const viaClient = await run(
 			(api.get as (url: string, options: unknown) => AnyEffect)(TARGET, throwingOn("onSettled")),
 			scripted([ok], []),
@@ -635,5 +741,43 @@ describe("hook options", () => {
 		expect(Exit.isFailure(viaClient)).toBe(true);
 		expect(Exit.isFailure(alone)).toBe(true);
 		expect(settled.map((event) => [event.outcome, "error" in event])).toEqual([["failure", false]]);
+	});
+
+	it("calls an onSettled getter that throws only once, whatever it would return next", async () => {
+		const settled: SettledEvent[] = [];
+		const secondRead: SettledEvent[] = [];
+		let reads = 0;
+		const options = {
+			get onSettled() {
+				reads += 1;
+				if (reads === 1) throw new Error("unreadable");
+				return keeping(secondRead);
+			},
+		};
+		const api = makeFetcher({ onSettled: keeping(settled) });
+		await run(
+			(api.get as (url: string, options: unknown) => AnyEffect)(TARGET, options),
+			scripted([ok], []),
+		);
+		expect(reads).toBe(1);
+		expect(secondRead).toEqual([]);
+		expect(settled.map((event) => event.outcome)).toEqual(["failure"]);
+	});
+});
+
+describe("readOnce", () => {
+	it("throws a getter's error again on a later read, without calling the getter", () => {
+		const thrown = new Error("unreadable");
+		let reads = 0;
+		const { options } = readOnce({
+			get timeout(): number {
+				reads += 1;
+				if (reads === 1) throw thrown;
+				return 5;
+			},
+		});
+		expect(() => options.timeout).toThrow(thrown);
+		expect(() => options.timeout).toThrow(thrown);
+		expect(reads).toBe(1);
 	});
 });

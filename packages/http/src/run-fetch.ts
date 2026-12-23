@@ -250,12 +250,21 @@ const settled = <T>(
 								exit,
 							);
 						}
+						// A call that ended before its first attempt has no deadline from the
+						// retry loop; its own `deadline`, counted from the start of the call,
+						// bounds the wait instead.
+						const deadlineAt = progress.deadlineAt ?? deadlineFrom(once, startedAt);
+						// The wait's own exit is dropped, so a hook that interrupts itself
+						// cannot replace the outcome it was told; the caller's interruption
+						// still ends the call, since it marks this fiber, not the hook's.
 						return Effect.andThen(
-							restore(
-								runObserver("onSettled", invoke, {
-									record: false,
-									limitWait: withinCall(progress.deadlineAt, signalOf(once)),
-								}),
+							Effect.exit(
+								restore(
+									runObserver("onSettled", invoke, {
+										record: false,
+										limitWait: withinCall(deadlineAt, signalOf(once)),
+									}),
+								),
 							),
 							exit,
 						);
@@ -285,6 +294,22 @@ const settledHook = <T>(
 	return typeof hook === "function" ? (hook as (event: SettledEvent) => unknown) : undefined;
 };
 
+/**
+ * When the run's `deadline` ends, counted from `startedAt`: `undefined` when it
+ * has none, or one that is not a valid finite deadline (a call refused for it).
+ * Read inside a guard.
+ */
+const deadlineFrom = <T>(once: FetcherOptions<T>, startedAt: number): number | undefined => {
+	try {
+		const { deadline } = once;
+		return typeof deadline === "number" && Number.isFinite(deadline) && deadline >= 0
+			? startedAt + deadline
+			: undefined;
+	} catch {
+		return undefined;
+	}
+};
+
 /** The run's signal, when it has a valid one; read inside a guard. */
 const signalOf = <T>(once: FetcherOptions<T>): AbortSignal | undefined => {
 	try {
@@ -301,7 +326,10 @@ const settledEvent = <T>(
 	progress: CallProgress,
 	durationMs: number,
 ): SettledEvent => {
-	// A call that ends before its first attempt reports `1`, as its error does.
+	// The attempts this call started, not an error's own `attempt`, which a nested
+	// fetcher's error, passed through by a custom client, carries from its own
+	// run. A call that ends before its first attempt reports `1`, as its error
+	// does.
 	const attempts = Math.max(progress.attempts, 1);
 	if (Exit.isSuccess(exit)) {
 		return {
@@ -317,7 +345,7 @@ const settledEvent = <T>(
 		const status = isFetcherError(error) ? error.status : undefined;
 		return {
 			outcome: "failure",
-			attempts: error.attempt ?? attempts,
+			attempts,
 			durationMs,
 			...(status === undefined ? {} : { status }),
 			error,

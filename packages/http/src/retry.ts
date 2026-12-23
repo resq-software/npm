@@ -521,12 +521,17 @@ export const runWithRetries = <T>(
 				const starting = attempt;
 				if (hooks.progress !== undefined) hooks.progress.attempts = starting;
 				const { onAttempt } = hooks;
-				return onAttempt === undefined
-					? runAttempt(starting)
-					: Effect.andThen(
-							runObserver("onAttempt", () => onAttempt(starting)),
-							runAttempt(starting),
-						);
+				if (onAttempt === undefined) return runAttempt(starting);
+				return Effect.andThen(
+					runObserver("onAttempt", () => onAttempt(starting)),
+					Effect.suspend(() =>
+						// A hook that fires the signal and returns would otherwise reach the
+						// send before the race's abort branch runs, though its listener has
+						// already fired. Waiting here leaves the outcome to that branch, which
+						// ends the run as aborted, with nothing sent.
+						abort?.signal.aborted === true ? Effect.never : runAttempt(starting),
+					),
+				);
 			}).pipe(
 				Effect.catch((error) => {
 					lastFailure = error;
