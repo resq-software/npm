@@ -29,6 +29,7 @@ import { Clock, Duration, Effect, Option, Random, Result } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 import { runObserver } from "./hooks.js";
+import { isIdempotentMethod } from "./idempotency.js";
 import { isBrowser } from "./runtime.js";
 import type { FetcherOptions, HttpMethod, RetryContext } from "./types.js";
 
@@ -50,6 +51,14 @@ export interface RetryPolicy {
 	readonly retryJitter: "none" | "full";
 	/** Most milliseconds of computed backoff; never applied to `Retry-After`. */
 	readonly maxRetryDelay: number;
+	/** `future.strictRetry`: 4.0's rule instead of today's (see {@link defaultVerdict}). */
+	readonly strictRetry: boolean;
+	/**
+	 * Whether every request of the failed attempt that needed an idempotency key
+	 * carried a usable one, which lets 4.0's rule retry a `POST` or `PATCH`. The
+	 * fetcher reads it from what the attempt sent (`KeyWitness`).
+	 */
+	readonly hasIdempotencyKey: boolean;
 }
 
 /**
@@ -159,20 +168,42 @@ export const DEFAULT_RETRY_STATUSES: ReadonlyArray<number> = Object.freeze([
 
 const STOP: RetryDecision = { _tag: "Stop" };
 
+/**
+ * The reasons of a failure of the client itself rather than of the network,
+ * final under 4.0's rule.
+ */
+const CLIENT_FAILURE_REASONS: ReadonlySet<string> = new Set([
+	"client-error",
+	"circuit-open",
+	"rate-limited",
+]);
+
 //#endregion
 
 //#region Internal
 
 /**
+ * Whether a `Retry-After` is read on `status`: on `429` and `503` today, and on
+ * every status 4.0's rule retries ({@link DEFAULT_RETRY_STATUSES}) under
+ * `future.strictRetry`.
+ */
+const readsRetryAfter = (status: number, strictRetry: boolean): boolean =>
+	strictRetry ? DEFAULT_RETRY_STATUSES.includes(status) : status === 429 || status === 503;
+
+/**
  * Extracts a server-requested retry delay in milliseconds from a `Retry-After`
- * header on `429` or `503` responses (supports both delta-seconds and HTTP dates).
+ * header (delta-seconds or an HTTP date) on the statuses it is read on: `429`
+ * and `503`, or every status in {@link DEFAULT_RETRY_STATUSES} under
+ * `future.strictRetry`.
  *
+ * @param strictRetry - Whether the call set `future.strictRetry`.
  * @internal
  */
 export const parseRetryAfterMs = (
 	response: HttpClientResponse.HttpClientResponse,
+	strictRetry: boolean,
 ): Effect.Effect<number | undefined> => {
-	if (response.status !== 429 && response.status !== 503) {
+	if (!readsRetryAfter(response.status, strictRetry)) {
 		return Effect.succeed(undefined);
 	}
 	const raw = HttpHeaders.get(response.headers, "retry-after");
@@ -200,7 +231,7 @@ const isRetryableStatus = (status: number): boolean =>
 	!(status >= 300 && status < 400) && !(status !== 429 && status >= 400 && status < 500);
 
 /**
- * The built-in rule, by kind of failure.
+ * Today's built-in rule, by kind of failure.
  *
  * - `rejected` (refused before a send or at a redirect hop), `deadline`,
  *   `too-large` and `aborted` failures are final: the same request fails the
@@ -212,7 +243,7 @@ const isRetryableStatus = (status: number): boolean =>
  *   non-2xx response whose body stalled, and a transport failure reading a `2xx`
  *   body carries that `2xx`.
  */
-const defaultVerdict = (error: AttemptFailure): DefaultVerdict => {
+const currentVerdict = (error: AttemptFailure): DefaultVerdict => {
 	switch (error.kind) {
 		case "validation":
 			return "stop";
@@ -229,6 +260,61 @@ const defaultVerdict = (error: AttemptFailure): DefaultVerdict => {
 		default:
 			return assertNever(error);
 	}
+};
+
+/** Whether 4.0's rule retries a failure that carries `status`. */
+const isStrictRetryStatus = (status: number | undefined): boolean =>
+	status === undefined || DEFAULT_RETRY_STATUSES.includes(status);
+
+/**
+ * 4.0's built-in rule, by kind of failure, before the method is considered.
+ *
+ * - The same kinds as today's rule are final, and so is a failure of the client
+ *   itself (`client-error`, `circuit-open`, `rate-limited`), which asking again
+ *   at once does not change. The fetcher reports these as `rejected` under the
+ *   flag; a `transport` one can still arrive from a nested fetcher call.
+ * - Statuses and timeouts are retried when they carry no status or one in
+ *   {@link DEFAULT_RETRY_STATUSES}.
+ * - Transport failures are retried, a `2xx` body that could not be read
+ *   included; one carrying any other status is held to the list.
+ * - A `2xx` body that is not JSON and a schema failure are not retried by
+ *   default: the same body fails the same way.
+ */
+const strictVerdict = (error: AttemptFailure): DefaultVerdict => {
+	switch (error.kind) {
+		case "validation":
+		case "parse":
+			return "stop";
+		case "rejected":
+		case "deadline":
+		case "too-large":
+		case "aborted":
+			return "final";
+		case "status":
+		case "timeout":
+			return isStrictRetryStatus(error.status) ? "retry" : "stop";
+		case "transport": {
+			if (error.reason !== undefined && CLIENT_FAILURE_REASONS.has(error.reason)) return "final";
+			const readingA2xx = error.status !== undefined && error.status >= 200 && error.status < 300;
+			return readingA2xx || isStrictRetryStatus(error.status) ? "retry" : "stop";
+		}
+		default:
+			return assertNever(error);
+	}
+};
+
+/**
+ * The built-in rule: today's, or 4.0's under `future.strictRetry`, which also
+ * leaves a failure that would be retried to `retryOn` when the method is not
+ * idempotent (`POST`, `PATCH`) and the call carries no idempotency key: not even
+ * a connection failure says whether the request arrived.
+ */
+const defaultVerdict = (error: AttemptFailure, policy: RetryPolicy): DefaultVerdict => {
+	if (!policy.strictRetry) return currentVerdict(error);
+	const verdict = strictVerdict(error);
+	return verdict === "retry" && !policy.hasIdempotencyKey && !isIdempotentMethod(policy.method)
+		? "stop"
+		: verdict;
 };
 
 /**
@@ -289,7 +375,7 @@ export const decideRetry = (
 	sample: () => number = () => 1,
 ): RetryDecision => {
 	if (retriesDone >= policy.retries) return STOP;
-	const verdict = defaultVerdict(error);
+	const verdict = defaultVerdict(error, policy);
 	if (verdict === "final") return STOP;
 	const retryableByDefault = verdict === "retry";
 	const retry =

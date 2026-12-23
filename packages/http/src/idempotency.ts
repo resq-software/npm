@@ -134,6 +134,56 @@ export const findInvalidIdempotencyKey = (
 };
 
 /**
+ * The methods RFC 9110 §9.2.2 calls idempotent, which 4.0's retry rule retries
+ * without an idempotency key. Any other method (`POST`, `PATCH`, or one only a
+ * JavaScript caller can pass) is retried by default only when every request
+ * that carried it also carried a key.
+ */
+const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set([
+	"GET",
+	"HEAD",
+	"OPTIONS",
+	"TRACE",
+	"PUT",
+	"DELETE",
+]);
+
+/**
+ * Whether `method` is idempotent (RFC 9110 §9.2.2), compared in any case. A
+ * value that is not a string, which only a JavaScript caller can pass, is not.
+ *
+ * @internal
+ */
+export const isIdempotentMethod = (method: unknown): boolean =>
+	typeof method === "string" && IDEMPOTENT_METHODS.has(method.toUpperCase());
+
+/**
+ * Whether a request's headers, as it is about to be sent, carry an
+ * `Idempotency-Key` a server can use: printable ASCII with no space at either
+ * end, as the option's own string must be. Effect stores header names in lower
+ * case and keeps the last value set, so this is the value on the wire.
+ *
+ * @internal
+ */
+export const carriesUsableIdempotencyKey = (headers: Readonly<Record<string, string>>): boolean => {
+	const value: unknown = headers[IDEMPOTENCY_KEY_HEADER];
+	return typeof value === "string" && USABLE_KEY.test(value);
+};
+
+/**
+ * Under `future.strictRetry`, what one run's latest attempt sent: whether every
+ * request it sent with a method that is not idempotent carried a usable
+ * idempotency key, the hops the fetcher followed itself included. `false`
+ * until a request is sent. One per run, written by the attempt as it sends
+ * (see `witnessingKeys`) and read by the retry rule once the attempt failed.
+ *
+ * @internal
+ */
+export interface KeyWitness {
+	keyed: boolean;
+}
+
+/**
  * The call's key: the given string, or a new v4 UUID for `true`. Called once per
  * run, after {@link findInvalidIdempotencyKey} accepted the option, so running
  * the same effect again makes a new key. Fails only when `true` finds no source

@@ -34,7 +34,9 @@ import {
 	findInvalidJitter,
 	findInvalidNumericOption,
 	findInvalidSignal,
+	type ResolvedFuture,
 	resolveBodyType,
+	resolveFuture,
 	resolveTracing,
 	resolveValidationMode,
 	type ValidationMode,
@@ -87,6 +89,7 @@ export type PreflightOptions = Pick<
 	| "bodyType"
 	| "tracing"
 	| "idempotencyKey"
+	| "future"
 >;
 
 /**
@@ -107,6 +110,8 @@ export type Preflight =
 			readonly bodyType: BodyType;
 			/** Whether Effect's own client span is made, read once from `tracing`. */
 			readonly clientSpan: boolean;
+			/** The 4.0 opt-ins, each read once from `future`. */
+			readonly future: ResolvedFuture;
 	  }
 	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
@@ -180,6 +185,10 @@ export const runPreflight = (
 	if (!tracing.ok) {
 		return rejectPreflight(tracing.message, safeInput, "invalid-option");
 	}
+	const future = resolveFuture(options);
+	if (!future.ok) {
+		return rejectPreflight(future.message, safeInput, "invalid-option");
+	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
 	if (!origins.ok) {
@@ -250,6 +259,7 @@ export const runPreflight = (
 		validationErrors: validation.mode,
 		bodyType: body.bodyType,
 		clientSpan: tracing.clientSpan,
+		future: future.future,
 	};
 };
 
