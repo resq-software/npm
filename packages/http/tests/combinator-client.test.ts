@@ -23,9 +23,21 @@
 // error itself is never kept, and a combinator's is described in fixed words.
 // The client runs as it would if provided directly.
 
-import { Cause, Context, Duration, Effect, Exit, Layer, Option, Tracer } from "effect";
+import {
+	Cause,
+	Context,
+	Deferred,
+	Duration,
+	Effect,
+	Exit,
+	Fiber,
+	Layer,
+	Option,
+	Tracer,
+} from "effect";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { CircuitBreaker, RateLimiter } from "effect/persistence";
+import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import {
 	asHttpClient,
@@ -145,6 +157,19 @@ const run = <A, E>(
 	tracer?: Layer.Layer<never>,
 ): Promise<Exit.Exit<A, E>> =>
 	Effect.runPromiseExit(tracer === undefined ? effect : Effect.provide(effect, tracer));
+
+/** Runs `effect` on a `TestClock`, advanced by `by` once the effect has started. */
+const runOnTestClock = <A, E>(
+	effect: Effect.Effect<A, E>,
+	by: Duration.Input,
+): Promise<Exit.Exit<A, E>> =>
+	Effect.runPromise(
+		Effect.gen(function* () {
+			const fiber = yield* Effect.forkChild(Effect.exit(effect));
+			yield* TestClock.adjust(by);
+			return yield* Fiber.join(fiber);
+		}).pipe(Effect.provide(TestClock.layer())),
+	);
 
 const failureOf = <A, E>(exit: Exit.Exit<A, E>): FetcherError => {
 	if (Exit.isSuccess(exit)) throw new Error("expected a failure");
@@ -616,24 +641,39 @@ describe("provideHttpClient: what it leaves alone", () => {
 		expect(failure).toMatchObject({ kind: "status", status: 304 });
 	});
 
-	it("leaves a timeout and an abort to the package", async () => {
+	it("leaves a timeout to the package", async () => {
 		const stalled = HttpClient.transform(recordingClient().client, () => Effect.never);
+
+		const exit = await runOnTestClock(
+			get(`${BASE}/orders`, { ...fast, timeout: 30_000 }).pipe(provideHttpClient(stalled)),
+			Duration.minutes(1),
+		);
+
+		expect(failureOf(exit).kind).toBe("timeout");
+	});
+
+	it("leaves an abort to the package", async () => {
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 10);
-
-		const timedOut = failureOf(
-			await run(get(`${BASE}/orders`, { ...fast, timeout: 20 }).pipe(provideHttpClient(stalled))),
-		);
-		const aborted = failureOf(
-			await run(
-				get(`${BASE}/orders`, { ...fast, signal: controller.signal }).pipe(
-					provideHttpClient(stalled),
+		const program = Effect.gen(function* () {
+			const reached = yield* Deferred.make<void>();
+			const stalled = HttpClient.transform(recordingClient().client, () =>
+				Effect.andThen(Deferred.succeed(reached, undefined), Effect.never),
+			);
+			const fiber = yield* Effect.forkChild(
+				Effect.exit(
+					get(`${BASE}/orders`, { ...fast, signal: controller.signal }).pipe(
+						provideHttpClient(stalled),
+					),
 				),
-			),
-		);
+			);
+			yield* Deferred.await(reached);
+			controller.abort();
+			return yield* Fiber.join(fiber);
+		});
 
-		expect(timedOut.kind).toBe("timeout");
-		expect(aborted.kind).toBe("aborted");
+		const exit = await Effect.runPromise(program);
+
+		expect(failureOf(exit).kind).toBe("aborted");
 	});
 
 	it("lets a defect through as it would without the helper", async () => {
@@ -837,7 +877,10 @@ describe("provideHttpClient: the client runs as it would directly", () => {
 		).pipe(HttpClient.transformResponse(Effect.timeout("20 millis")));
 
 		const failure = failureOf(
-			await run(get(`${BASE}/orders`, fast).pipe(provideHttpClient(client))),
+			await runOnTestClock(
+				get(`${BASE}/orders`, fast).pipe(provideHttpClient(client)),
+				Duration.seconds(1),
+			),
 		);
 
 		expect(failure).toMatchObject({ kind: "transport", reason: "client-error" });
