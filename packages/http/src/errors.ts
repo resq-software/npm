@@ -23,6 +23,8 @@
  * @module @resq-systems/http/errors
  */
 
+import { copyValidationIssues, type ValidationIssue } from "./validation-issues.js";
+
 //#region Types
 
 /**
@@ -144,6 +146,10 @@ export interface FetcherErrorMetadata {
 export interface FetcherValidationErrorMetadata {
 	/** Active Effect span trace ID, or upstream `traceparent` trace ID when present. */
 	readonly traceId?: string | undefined;
+	/** The structured issues; see {@link FetcherValidationError.issues}. Defaults to none. */
+	readonly issues?: ReadonlyArray<ValidationIssue> | undefined;
+	/** Whether `issues` was cut at a limit; see {@link FetcherValidationError.issuesTruncated}. */
+	readonly issuesTruncated?: boolean | undefined;
 }
 
 /**
@@ -187,6 +193,14 @@ export interface FetcherValidationErrorSafeJSON {
 	readonly url: string;
 	readonly attempt?: number;
 	readonly traceId?: string;
+	/**
+	 * The structured issues, which carry no part of the body. `toSafeJSON()`
+	 * always sets this and {@link issuesTruncated}; both are optional in this type
+	 * so 3.x code that builds the object itself keeps compiling.
+	 */
+	readonly issues?: ReadonlyArray<ValidationIssue>;
+	/** Whether {@link issues} was cut at a limit. Always set by `toSafeJSON()`. */
+	readonly issuesTruncated?: boolean;
 }
 
 //#endregion
@@ -234,7 +248,9 @@ const safeMessage = (error: FetcherError): string => {
  * structured diagnostic without a second decode pass.
  *
  * @property url - The request URL.
- * @property problems - The schema parse error messages.
+ * @property problems - Effect's own text for the failure. It can quote keys from
+ *   the body and custom filter messages, so log `issues` instead. Capped at
+ *   8 KiB with `validation: { errors: "all" }`.
  * @property responseData - The raw value that failed validation.
  * @property attempt - Retry attempt number (1-indexed) at which the
  *   failure occurred. Useful for distinguishing transient parse
@@ -247,6 +263,29 @@ export class FetcherValidationError extends Error {
 	readonly kind = "validation" as const;
 	readonly [Symbol.toStringTag] = "FetcherValidationError";
 	public readonly traceId?: string;
+	/**
+	 * What the schema rejected, as a list that is safe to log: each issue's
+	 * `path`, `code` (a closed set), `expected` (from the schema) and a fixed
+	 * `summary`, with no input value, no custom filter message and `"[key]"` for
+	 * any key the schema does not declare. At most 64 issues, in the schema's
+	 * order. With the default `validation: { errors: "first" }` it holds what
+	 * Effect reports for the first problem: usually one issue, one per member when
+	 * no member of a union accepts the value. With `"all"`, every issue up to the
+	 * limits. Empty when the schema threw instead of reporting (then `problems`
+	 * holds what it threw) and on an error built without issues. Issues passed to
+	 * the constructor are held to the same bounds: copied with only these four
+	 * fields, an unknown `code` dropped, `summary` replaced by the code's fixed
+	 * sentence, `expected` capped at 200 characters, at most 64 path segments and
+	 * 64 issues. Frozen.
+	 */
+	public readonly issues: ReadonlyArray<ValidationIssue>;
+	/**
+	 * Whether {@link issues} stopped at a limit (64 issues, 32 issue-tree nodes
+	 * deep, 8,192 nodes, 64 path segments) and left part of the schema's report
+	 * out. Also `true` for an error built with issues the constructor had to cut
+	 * or drop (more than 64, a longer path, an entry that is not an issue).
+	 */
+	public readonly issuesTruncated: boolean;
 
 	constructor(
 		message: string,
@@ -261,6 +300,11 @@ export class FetcherValidationError extends Error {
 		if (metadata?.traceId !== undefined) {
 			this.traceId = metadata.traceId;
 		}
+		// Copied, so freezing never touches objects the caller passed in, and capped
+		// like the issues the fetcher builds.
+		const copied = copyValidationIssues(metadata?.issues, metadata?.issuesTruncated);
+		this.issues = copied.issues;
+		this.issuesTruncated = copied.truncated;
 		Object.setPrototypeOf(this, FetcherValidationError.prototype);
 	}
 
@@ -287,11 +331,13 @@ export class FetcherValidationError extends Error {
 	/**
 	 * The failure as a plain object for logging, without the decoded body
 	 * (`responseData`) or the schema's problem text (`problems`), either of which
-	 * can quote response data. The message is the fixed phrase the fetcher uses.
+	 * can quote response data. The message is the fixed phrase the fetcher uses;
+	 * {@link issues} and {@link issuesTruncated} say what the schema rejected.
 	 *
 	 * @returns A new object on each call; fields the error does not have are left out.
 	 */
-	toSafeJSON(): FetcherValidationErrorSafeJSON {
+	toSafeJSON(): FetcherValidationErrorSafeJSON &
+		Required<Pick<FetcherValidationErrorSafeJSON, "issues" | "issuesTruncated">> {
 		return {
 			_tag: this._tag,
 			kind: this.kind,
@@ -299,6 +345,8 @@ export class FetcherValidationError extends Error {
 			url: this.url,
 			...(this.attempt === undefined ? {} : { attempt: this.attempt }),
 			...(this.traceId === undefined ? {} : { traceId: this.traceId }),
+			issues: this.issues,
+			issuesTruncated: this.issuesTruncated,
 		};
 	}
 }

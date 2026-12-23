@@ -66,8 +66,10 @@ export type {
 	RequestBody,
 	RetryContext,
 	RetryEvent,
+	ValidationOptions,
 } from "./types.js";
 export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";
+export type { ValidationIssue, ValidationIssueCode } from "./validation-issues.js";
 export type { HttpRedactionOptions } from "./observability.js";
 export {
 	createHttpRedactionLayer,

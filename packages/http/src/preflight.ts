@@ -33,6 +33,8 @@ import {
 	findInvalidJitter,
 	findInvalidNumericOption,
 	findInvalidSignal,
+	resolveValidationMode,
+	type ValidationMode,
 } from "./options.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
@@ -78,6 +80,7 @@ export type PreflightOptions = Pick<
 	| "onAttemptError"
 	| "onRetry"
 	| "headers"
+	| "validation"
 	| "idempotencyKey"
 >;
 
@@ -93,6 +96,8 @@ export type Preflight =
 			readonly originEntries: CompiledOriginHeaders;
 			/** The call's `Idempotency-Key`, made for this run, when the option is set. */
 			readonly idempotencyKey: string | undefined;
+			/** How the schema reports a rejected body, read once from `validation`. */
+			readonly validationErrors: ValidationMode;
 	  }
 	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
@@ -153,6 +158,10 @@ export const runPreflight = (
 		findInvalidIdempotencyKey(options.idempotencyKey, options.headers, options.originHeaders);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
+	}
+	const validation = resolveValidationMode(options);
+	if (!validation.ok) {
+		return rejectPreflight(validation.message, safeInput, "invalid-option");
 	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
@@ -221,6 +230,7 @@ export const runPreflight = (
 		target,
 		originEntries: origins.entries,
 		idempotencyKey: idempotency.key,
+		validationErrors: validation.mode,
 	};
 };
 

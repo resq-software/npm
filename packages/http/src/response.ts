@@ -30,12 +30,26 @@ import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from
 import { BodyTooLarge, bodyText, readBody } from "./body.js";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
 import { FetcherError, FetcherValidationError, VALIDATION_FAILED_MESSAGE } from "./errors.js";
+import type { ValidationMode } from "./options.js";
 import { resolveTraceId } from "./tracing.js";
 import type { SyncSchema } from "./types.js";
+import { collectValidationIssues } from "./validation-issues.js";
+
+/**
+ * Most characters of `problems` kept with `validation: { errors: "all" }`,
+ * where Effect's text would otherwise list every issue (megabytes for a large
+ * failing body). The `...` that marks a cut counts toward it.
+ */
+const MAX_ALL_PROBLEMS_CHARS = 8_192;
 
 /**
  * Validates response data using the provided Effect schema.
  *
+ * A rejected body fails with a {@link FetcherValidationError} whose `issues`
+ * are built from the schema's issue tree (see {@link collectValidationIssues}).
+ *
+ * @param errors - `"first"` stops decoding at the first issue; `"all"` collects
+ *   every issue and caps `problems` at {@link MAX_ALL_PROBLEMS_CHARS}.
  * @internal
  */
 export const validateResponse = Effect.fnUntraced(function* <T>(
@@ -45,16 +59,26 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 	schema?: SyncSchema<T>,
 	onError?: (error: unknown) => void,
 	traceId?: string,
+	errors: ValidationMode = "first",
 ): Effect.fn.Return<T, FetcherValidationError> {
 	if (!schema) {
 		return data as T;
 	}
 
-	const result = Schema.decodeUnknownExit(schema)(data);
+	const result = Schema.decodeUnknownExit(schema)(
+		data,
+		errors === "all" ? { errors: "all" } : undefined,
+	);
 
 	if (Exit.isFailure(result)) {
 		const schemaError = Cause.squash(result.cause);
-		const problems = schemaError instanceof Error ? schemaError.message : String(schemaError);
+		const text = schemaError instanceof Error ? schemaError.message : String(schemaError);
+		const problems = errors === "all" ? capText(text, MAX_ALL_PROBLEMS_CHARS - "...".length) : text;
+		// A schema that throws fails with the thrown value rather than an issue tree,
+		// so it has no issues to report.
+		const collected = Schema.isSchemaError(schemaError)
+			? collectValidationIssues(schemaError.issue)
+			: undefined;
 		yield* Effect.annotateCurrentSpan({ "resq.http.validation_failed": true });
 		const validationError = new FetcherValidationError(
 			VALIDATION_FAILED_MESSAGE,
@@ -62,7 +86,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 			problems,
 			data,
 			attempt,
-			{ traceId },
+			{ traceId, issues: collected?.issues, issuesTruncated: collected?.truncated },
 		);
 
 		if (onError) onError(validationError);
