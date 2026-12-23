@@ -29,6 +29,7 @@ import { Effect, type Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 import { executeFetch } from "./execute.js";
+import { readOnce } from "./options.js";
 import type { EncodableBody } from "./request-body.js";
 import { currentQueryRedactionNames, failPreflight, runPreflight } from "./preflight.js";
 import type {
@@ -215,25 +216,28 @@ const runFetch = <T>(
 	// Everything happens when the effect runs, never when it is built: the base URL
 	// (environment, globals, a `baseUrl` function) is read on every run, and nothing
 	// here can throw synchronously, even in runtimes without `process`.
-	Effect.suspend(() =>
-		Effect.flatMap(
-			currentQueryRedactionNames(options.redactedQueryParams),
+	Effect.suspend(() => {
+		// Each run reads every option once, and the whole run (pre-flight, every
+		// attempt and redirect hop, the rejection path) uses the values it read.
+		const { options: once, readAll } = readOnce(options);
+		return Effect.flatMap(
+			currentQueryRedactionNames(once.redactedQueryParams),
 			(redactedQueryNames) => {
-				const preflight = runPreflight(input, options, params, redactedQueryNames);
+				const preflight = runPreflight(input, once, params, redactedQueryNames, readAll);
 				// A pre-flight rejection has no package span: under
 				// `future.terminalOnError` a failure of `onError` there is not recorded
 				// on whatever span the caller is in.
 				if (preflight._tag === "Rejected") {
 					return failPreflight(
 						preflight.error,
-						options.onError,
+						once.onError,
 						preflight.terminalOnError ? { record: false } : undefined,
 					);
 				}
-				return executeFetch(preflight, method, options, body, redactedQueryNames);
+				return executeFetch(preflight, method, once, body, redactedQueryNames);
 			},
-		),
-	);
+		);
+	});
 
 export function get<T = unknown>(
 	url: string,

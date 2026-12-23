@@ -66,7 +66,7 @@ URL resolution: absolute URLs are used as-is; relative paths are joined to `opti
 
 Nothing is read when the effect is built. The base URL, the environment and any `baseUrl` function are resolved each time the effect runs, so the effect is safe to build at module load and in runtimes without `process` (edge, workers, browsers).
 
-Each run reads the numeric options (`retries`, `deadline`, `timeout`, `maxResponseBytes`, ...) and `retryJitter` once, before it calls a `baseUrl` function, and uses what it read. A `baseUrl` function that changes them affects the next run, not the current one.
+Each run reads every option once, before it calls a `baseUrl` function (an invalid option ends pre-flight sooner, and the options after it are not read), and the whole run uses what it read: every attempt, every redirect hop's host check and the `onError` of a rejected call. A getter or a `baseUrl` function that changes the options affects the next run, not the current one. An array or object an option holds is not copied.
 
 ### FetcherOptions
 

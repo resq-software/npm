@@ -179,8 +179,13 @@ export const currentQueryRedactionNames = (
  * Validates the options, builds and resolves the request URL, and applies the
  * host lists, all before any I/O.
  *
+ * @param options - The run's options, as `readOnce` (options.ts) wraps them: each read
+ *   once, so what pre-flight checks is what the run uses.
  * @param redactedQueryNames - Names to redact in a rejection's URL and message
  *   (see {@link currentQueryRedactionNames}).
+ * @param readAll - Reads every option not read yet; called once every option
+ *   check has passed, before a `baseUrl` function is called, so a function that
+ *   changes the options affects the next run, not this one.
  * @internal
  */
 export const runPreflight = (
@@ -188,13 +193,14 @@ export const runPreflight = (
 	options: PreflightOptions,
 	params: QueryParams | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
+	readAll: () => void,
 ): Preflight => {
 	// Read first, so that every rejection knows whether `onError` follows the hook
 	// rules, and whether the hooks that flag governs must be functions. An invalid
 	// `future` keeps today's `onError`, and is still reported in its place below,
 	// after the options checked before it.
 	const future = resolveFuture(options);
-	const checked = checkPreflight(input, options, params, redactedQueryNames, future);
+	const checked = checkPreflight(input, options, params, redactedQueryNames, future, readAll);
 	if (checked._tag === "Ready") return checked;
 	// Under `future.bodyFreeMessages` the rejection serialises as its
 	// `toSafeJSON()`, before `onError` sees it. An invalid `future` leaves it as
@@ -214,6 +220,7 @@ const checkPreflight = (
 	params: QueryParams | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 	future: ReturnType<typeof resolveFuture>,
+	readAll: () => void,
 ): Checked => {
 	const terminalOnError = future.ok && future.future.terminalOnError;
 	const { allowedHosts, blockedHosts } = options;
@@ -270,6 +277,9 @@ const checkPreflight = (
 		);
 	}
 
+	// Every option check has passed: read the rest of the options now, before a
+	// `baseUrl` function can change them.
+	readAll();
 	let base: ReturnType<typeof resolveBaseUrl>;
 	try {
 		base = resolveBaseUrl(options.baseUrl);

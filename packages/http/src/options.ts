@@ -20,12 +20,91 @@
  * `NaN`, a negative number or an impossible `Infinity` would otherwise retry
  * forever, hang on an infinite sleep or time out instantly, and a `signal` that
  * is not an `AbortSignal` could never cancel anything, so the fetcher rejects
- * them before any request is sent.
+ * them before any request is sent. {@link readOnce} wraps each run's options so
+ * every option is read once, and the whole run uses what pre-flight checked.
  *
  * @module @resq-systems/http/options
  */
 
-import type { FutureOptions } from "./types.js";
+import type { FetcherOptions, FutureOptions } from "./types.js";
+
+/**
+ * Every option's name. `satisfies` fails the type check when an option is added
+ * to {@link FetcherOptions} and not here, so {@link readOnce} cannot miss one.
+ */
+const OPTION_NAMES = Object.keys({
+	retries: true,
+	retryDelay: true,
+	retryJitter: true,
+	maxRetryDelay: true,
+	retryOn: true,
+	onError: true,
+	onAttemptError: true,
+	onRetry: true,
+	timeout: true,
+	deadline: true,
+	respectRetryAfter: true,
+	maxRetryAfter: true,
+	maxErrorBodyChars: true,
+	maxResponseBytes: true,
+	maxErrorBodyBytes: true,
+	redactedQueryParams: true,
+	headers: true,
+	originHeaders: true,
+	idempotencyKey: true,
+	baseUrl: true,
+	maxRedirects: true,
+	schema: true,
+	validation: true,
+	tracing: true,
+	future: true,
+	signal: true,
+	bodyType: true,
+	allowedHosts: true,
+	blockedHosts: true,
+} satisfies Record<keyof FetcherOptions, true>);
+
+/** {@link readOnce}'s result. */
+export interface OptionsReadOnce<O> {
+	/**
+	 * The options, each property read from the caller's object at most once, on
+	 * first use; every later read returns that value.
+	 */
+	readonly options: O;
+	/** Reads every option not read yet, so nothing the caller changes later is seen. */
+	readonly readAll: () => void;
+}
+
+/**
+ * Wraps one run's options so each is read from the caller's object at most once.
+ * Reads stay lazy, so pre-flight still stops at the first invalid option without
+ * reading the ones after it; pre-flight calls `readAll` before it calls a
+ * `baseUrl` function. Every part of the run (pre-flight, the attempts, each
+ * redirect hop's host check, the rejection path's `onError`) then sees the
+ * values pre-flight saw, whatever a getter or a `baseUrl` function does to the
+ * object afterwards. A getter that throws propagates, as a direct read would.
+ * An array or object an option holds is not copied.
+ *
+ * @internal
+ */
+export const readOnce = <O extends object>(options: O): OptionsReadOnce<O> => {
+	const values = new Map<PropertyKey, unknown>();
+	const read = (key: PropertyKey): unknown => {
+		if (!values.has(key)) {
+			const value: unknown = Reflect.get(options, key);
+			values.set(key, value);
+		}
+		return values.get(key);
+	};
+	return {
+		// Only `get` is trapped: `in`, `Object.keys` and descriptors see the caller's
+		// object (the fetcher uses none of them on the options).
+		options: new Proxy(options, { get: (_target, key) => read(key) }),
+		readAll: () => {
+			for (const name of OPTION_NAMES) read(name);
+		},
+	};
+};
 
 /** What a numeric option accepts beyond "a number that is not `NaN` and not negative". */
 interface NumericRule {
