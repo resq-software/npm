@@ -179,7 +179,9 @@ export function fetcher<T = unknown>(
  * @param params - Optional query parameters. Array values are
  *   serialised as repeated keys.
  * @param body - Optional request body for POST/PUT/PATCH. Encoded
- *   per `options.bodyType` (default `"json"`).
+ *   per `options.bodyType` (default `"json"`). Under `future.strictBody` it is
+ *   also sent with DELETE and OPTIONS, refused with GET and HEAD, and `null` is
+ *   sent rather than dropped (see {@link FutureOptions.strictBody}).
  *
  * @returns An `Effect` that yields the parsed (and optionally
  *   schema-validated) response or fails with `FetcherError |

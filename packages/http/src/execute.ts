@@ -158,7 +158,7 @@ export const executeFetch = <T>(
 		return yield* Effect.gen(function* () {
 			const client = yield* HttpClient.HttpClient;
 
-			const encoded = encodeRequest(method, wireUrl, body, bodyType);
+			const encoded = encodeRequest(method, wireUrl, body, bodyType, future.strictBody);
 			if (encoded._tag === "Refused") {
 				// Nothing was sent, but the call still made its one attempt: it reports
 				// attempt 1, like any other failure of a first attempt. The error is

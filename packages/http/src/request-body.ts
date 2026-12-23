@@ -46,7 +46,10 @@ export type EncodedRequest =
 	| { readonly _tag: "Encoded"; readonly request: HttpClientRequest.HttpClientRequest }
 	| {
 			readonly _tag: "Refused";
-			readonly reason: Extract<FetcherErrorReason, "body-encoding" | "body-type-mismatch">;
+			readonly reason: Extract<
+				FetcherErrorReason,
+				"body-encoding" | "body-type-mismatch" | "body-not-allowed"
+			>;
 			readonly message: string;
 			readonly cause?: unknown;
 	  };
@@ -56,10 +59,18 @@ export type EncodedRequest =
 //#region Internal
 
 /**
- * Builds the request for `method` and `url` and attaches `body` when the method
- * carries one (`POST`, `PUT`, `PATCH`) and it is not `null` or `undefined`.
+ * Builds the request for `method` and `url` and attaches `body`.
+ *
+ * Today's rule attaches it when the method carries one (`POST`, `PUT`, `PATCH`)
+ * and it is not `null` or `undefined`, and drops it otherwise. Under
+ * `future.strictBody` (`strict`), 4.0's: only `undefined` is no body, a `GET` or
+ * `HEAD` body is refused (`body-not-allowed`), any other method sends it, and
+ * {@link checkStrictBody} refuses a body `"json"` or `"text"` would not send as
+ * written; what it decided is handed to the encoder, which does not decide
+ * again.
  *
  * @param url - The wire URL (no fragment).
+ * @param strict - `future.strictBody`.
  * @internal
  */
 export const encodeRequest = (
@@ -67,11 +78,26 @@ export const encodeRequest = (
 	url: string,
 	body: EncodableBody | undefined,
 	bodyType: BodyType,
+	strict = false,
 ): EncodedRequest => {
 	const request = buildRequest(method, url);
-	return body != null && (method === "POST" || method === "PUT" || method === "PATCH")
-		? encodeBody(request, body, bodyType)
-		: { _tag: "Encoded", request };
+	if (!strict) {
+		return body != null && (method === "POST" || method === "PUT" || method === "PATCH")
+			? encodeBody(request, body, bodyType)
+			: { _tag: "Encoded", request };
+	}
+	if (body === undefined) return { _tag: "Encoded", request };
+	if (method === "GET" || method === "HEAD") {
+		return {
+			_tag: "Refused",
+			reason: "body-not-allowed",
+			message: `A ${method} request cannot carry a body`,
+		};
+	}
+	const checked = checkStrictBody(body, bodyType);
+	return checked._tag === "Refused"
+		? checked
+		: encodeBody(request, body, bodyType, checked.formData);
 };
 
 //#endregion
@@ -103,15 +129,23 @@ const serializeJson = (
  * back as a fixed phrase with the original error as `cause`: the error's own
  * message can quote the body (a cycle's path, a `toJSON` that throws), so it
  * never reaches `message`.
+ *
+ * @param formData - Whether `body` is a `FormData`, when
+ *   {@link checkStrictBody} has already decided it: that decision is used, so
+ *   a `getPrototypeOf` trap is not read a second time and cannot answer
+ *   differently. `undefined` to decide here.
  */
 const encodeBody = (
 	req: HttpClientRequest.HttpClientRequest,
 	body: EncodableBody,
 	bodyType: BodyType,
+	formData?: boolean,
 ): EncodedRequest => {
 	// Real FormData: safe to encode as multipart, regardless of bodyType.
-	if (isFormData(body)) {
-		return { _tag: "Encoded", request: HttpClientRequest.bodyFormData(body)(req) };
+	// `formData` is the strict check's decision (FormData.prototype on the body's
+	// chain, as `instanceof` decides), which TypeScript cannot narrow by itself.
+	if (formData ?? isFormData(body)) {
+		return { _tag: "Encoded", request: HttpClientRequest.bodyFormData(body as FormData)(req) };
 	}
 	// The remaining discriminant is `bodyType`; an exhaustive switch makes adding a
 	// future body type a compile error (via assertNever) rather than a silent JSON
@@ -162,6 +196,128 @@ const encodeBody = (
 		default:
 			return assertNever(bodyType);
 	}
+};
+
+/** A strict-body refusal. */
+type StrictRefusal = Extract<EncodedRequest, { readonly _tag: "Refused" }>;
+
+/**
+ * What {@link checkStrictBody} decided: a refusal, or that the body may be
+ * encoded, with whether it is a `FormData` (`undefined` when the check did not
+ * look, for a `bodyType` other than `"json"` or `"text"`).
+ */
+type StrictCheck =
+	StrictRefusal | { readonly _tag: "Checked"; readonly formData: boolean | undefined };
+
+/**
+ * Under `future.strictBody`, refuses a body that `bodyType` `"json"` or `"text"`
+ * would not send as written: a function or a symbol (text would send its
+ * source or `Symbol(...)`), or an object that is not a plain object, an array
+ * or a `FormData` of this realm: a `Blob`, a buffer, a `Date`, a `Map`, a class
+ * instance. JSON would turn it into something the caller did not mean (`{}`, a
+ * date string, its own fields). Only the body itself is checked. `undefined` to
+ * encode it as usual. A body whose prototype cannot be read (a revoked `Proxy`,
+ * or one whose `getPrototypeOf` trap throws, even only the first time) is
+ * refused as `body-encoding` with the thrown error as `cause`, the way the
+ * encoder reports a body it cannot read, rather than sent unchecked. The
+ * prototype is read once, here, and everything is decided from that one read,
+ * so no helper can swallow its error and read again; whether the body is a
+ * `FormData` goes to the encoder with the result, so it does not read again
+ * either.
+ */
+const checkStrictBody = (body: EncodableBody, bodyType: BodyType): StrictCheck => {
+	if (bodyType !== "json" && bodyType !== "text") return { _tag: "Checked", formData: undefined };
+	const mismatch: StrictRefusal = {
+		_tag: "Refused",
+		reason: "body-type-mismatch",
+		message: `bodyType '${bodyType}' requires a plain object, an array, a string, a number, a boolean, null or a FormData body`,
+	};
+	// `EncodableBody` has no function or symbol, but a JavaScript caller can pass one.
+	const kind: string = typeof body;
+	if (kind === "function" || kind === "symbol") return mismatch;
+	if (typeof body !== "object" || body === null) return { _tag: "Checked", formData: false };
+	let formData: boolean;
+	let plain: boolean;
+	try {
+		const proto: unknown = Object.getPrototypeOf(body);
+		formData = isFormDataPrototype(proto);
+		plain = formData || isSendableAsJson(body, proto);
+	} catch (cause) {
+		return {
+			_tag: "Refused",
+			reason: "body-encoding",
+			message: `Failed to serialize request body as ${bodyType === "json" ? "JSON" : "text"}`,
+			cause,
+		};
+	}
+	return plain ? { _tag: "Checked", formData } : mismatch;
+};
+
+/**
+ * This realm's `Object.prototype`, taken when the module loads, so a later
+ * change to the global `Object` binding or to `Object.prototype.constructor`
+ * does not change which objects are plain.
+ */
+const OWN_OBJECT_PROTOTYPE: object = Object.prototype;
+
+/** `Object.prototype.isPrototypeOf`, taken when the module loads. */
+const isPrototypeOf: (this: object, value: object) => boolean = Object.prototype.isPrototypeOf;
+
+/**
+ * Whether an object whose prototype is `proto` is a `FormData` of this realm,
+ * as `instanceof FormData` decides: `FormData.prototype` is `proto` or on its
+ * chain. Taking the prototype already read, rather than the body, means the
+ * body's own `getPrototypeOf` trap is not run again. Throws when a trap further
+ * up the chain does.
+ */
+const isFormDataPrototype = (proto: unknown): boolean => {
+	if (typeof FormData !== "function" || proto === null) return false;
+	// A function can sit on a FormData's chain too, and `instanceof` accepts it.
+	if (typeof proto !== "object" && typeof proto !== "function") return false;
+	const formData: object = FormData.prototype;
+	return proto === formData || isPrototypeOf.call(formData, proto);
+};
+
+/**
+ * Whether `future.strictBody` lets `"json"` or `"text"` send `body`, whose
+ * prototype `proto` the caller has read: an array, or a plain object (no
+ * prototype, or `Object.prototype` of some realm). This realm's
+ * `Object.prototype` is recognised by identity, whatever its `constructor`
+ * property now holds; another realm's by {@link isRealmObjectPrototype}. The
+ * caller reads the prototype first, so a trap that throws fails the call even
+ * for an array, whose `Array.isArray` would not run it. Throws when a trap
+ * does.
+ */
+const isSendableAsJson = (body: object, proto: unknown): boolean => {
+	if (Array.isArray(body)) return true;
+	return (
+		proto === null ||
+		proto === OWN_OBJECT_PROTOTYPE ||
+		(typeof proto === "object" && isRealmObjectPrototype(proto))
+	);
+};
+
+/** The source text engines give the built-in `Object` constructor. */
+const NATIVE_OBJECT_SOURCE = /^function Object\(\) \{\s*\[native code\]\s*\}$/;
+
+/**
+ * Whether `proto` is `Object.prototype` of another realm: its own `constructor`
+ * is that realm's built-in `Object`, whose `prototype` is `proto`. Nothing else
+ * passes, so this also means a root prototype. A null-rooted class
+ * (`class C extends null`) has a root prototype too, but its constructor is the
+ * class, so its instances are not plain. It fails closed: in a realm whose
+ * `Object.prototype.constructor` was removed or replaced, plain objects are
+ * refused, as nothing then tells that prototype from a null-rooted one. Read
+ * through property descriptors, so no getter runs; a trap that throws
+ * propagates.
+ */
+const isRealmObjectPrototype = (proto: object): boolean => {
+	const constructor: unknown = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+	if (typeof constructor !== "function") return false;
+	return (
+		Object.getOwnPropertyDescriptor(constructor, "prototype")?.value === proto &&
+		NATIVE_OBJECT_SOURCE.test(Function.prototype.toString.call(constructor))
+	);
 };
 
 /** `application/x-www-form-urlencoded`, the content type of a URL-encoded body. */

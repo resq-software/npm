@@ -265,6 +265,7 @@ const FUTURE_OFF: ResolvedFuture = Object.freeze({
 	strictRetry: false,
 	terminalOnError: false,
 	bodyFreeMessages: false,
+	strictBody: false,
 });
 
 /**
@@ -276,6 +277,7 @@ const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"strictRetry",
 	"terminalOnError",
 	"bodyFreeMessages",
+	"strictBody",
 ]);
 
 /** A refused flag value as the message names it: by type, never its text. */
@@ -352,12 +354,15 @@ export const resolveFuture = (options: {
 	if (!terminalOnError.ok) return terminalOnError;
 	const bodyFreeMessages = readFlag(value, "bodyFreeMessages", expected);
 	if (!bodyFreeMessages.ok) return bodyFreeMessages;
+	const strictBody = readFlag(value, "strictBody", expected);
+	if (!strictBody.ok) return strictBody;
 	return {
 		ok: true,
 		future: Object.freeze({
 			strictRetry: strictRetry.on,
 			terminalOnError: terminalOnError.on,
 			bodyFreeMessages: bodyFreeMessages.on,
+			strictBody: strictBody.on,
 		}),
 	};
 };

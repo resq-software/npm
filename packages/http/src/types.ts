@@ -290,6 +290,36 @@ export interface FutureOptions {
 	 * changed.
 	 */
 	readonly bodyFreeMessages?: boolean;
+	/**
+	 * Applies 4.0's request-body rules: a body is sent as written, or the call
+	 * fails before anything is sent (`rejected`, attempt 1, passed to `onError`,
+	 * never retried).
+	 *
+	 * - Only `undefined` means "no body". `null` is sent as the JSON document
+	 *   `null` (the text `null` with `bodyType: "text"`; `"form"`, `"raw"` and
+	 *   `"urlencoded"` refuse it as `body-type-mismatch`).
+	 * - A body with `GET` or `HEAD`, `null` included, fails with
+	 *   `body-not-allowed`: `fetch` itself refuses one.
+	 * - A body with `DELETE` or `OPTIONS` is sent, encoded as for any other
+	 *   method. Without the flag it is dropped.
+	 * - Under `bodyType` `"json"` or `"text"`, a body that would not be sent as
+	 *   written fails with `body-type-mismatch`: a function or a symbol, or an
+	 *   object that is not a plain object (of any realm whose
+	 *   `Object.prototype.constructor` is intact, or of this one, or with no
+	 *   prototype),
+	 *   an array or a `FormData` of this realm. That covers a `Blob`,
+	 *   `ArrayBuffer`, typed array, `URLSearchParams`, `ReadableStream`, `Date`,
+	 *   `Map` or class instance, which JSON would silently turn into something
+	 *   else (`{}`, a date string, its own fields), and a `FormData` from another
+	 *   realm or a polyfill. Send those with `bodyType: "raw"` or `"urlencoded"`,
+	 *   or convert them first. Only the body itself is checked, not the values
+	 *   inside it. A body whose prototype cannot be read (a revoked `Proxy`, or a
+	 *   throwing `getPrototypeOf` trap) fails with `body-encoding`.
+	 *
+	 * The typed overloads already keep a body off `GET`, `HEAD`, `DELETE` and
+	 * `OPTIONS`; this is for JavaScript callers and methods chosen at run time.
+	 */
+	readonly strictBody?: boolean;
 }
 
 /**
@@ -617,8 +647,9 @@ export interface FetcherOptions<T = unknown> {
 	/**
 	 * Opt-ins to 4.0 behaviour, each `false` by default. `strictRetry` applies
 	 * 4.0's retry rule, `terminalOnError` 4.0's `onError` (once per failed
-	 * call, following the hook rules), and `bodyFreeMessages` 4.0's error text
-	 * (no upstream body in messages or serialised errors); see
+	 * call, following the hook rules), `bodyFreeMessages` 4.0's error text
+	 * (no upstream body in messages or serialised errors), and `strictBody`
+	 * 4.0's request-body rules (sent as written, or refused); see
 	 * {@link FutureOptions}. Checked and read once in
 	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
 	 * may hold nothing but flags) or a getter that throws fails with
@@ -639,8 +670,10 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * Encoding for a request body on `POST`/`PUT`/`PATCH`. A `null` or
-	 * `undefined` body means no body.
+	 * Encoding for a request body on `POST`/`PUT`/`PATCH` (and on
+	 * `DELETE`/`OPTIONS` under {@link FutureOptions.strictBody}). Without that
+	 * flag, a `null` or `undefined` body means no body; with it, only
+	 * `undefined` does.
 	 *
 	 * - `"json"` (default) sends `JSON.stringify` of the body as `application/json`.
 	 * - `"text"` sends `JSON.stringify` of objects or `String(...)` of primitives
