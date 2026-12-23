@@ -506,19 +506,39 @@ describe("onError under future.terminalOnError: the hook rules", () => {
 
 	it("waits for a promise onError returns", async () => {
 		const log: string[] = [];
+		let reach = (): void => {};
+		let release = (): void => {};
+		const reached = new Promise<void>((resolve) => {
+			reach = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let ended = false;
 
-		await runLive(
+		const call = runLive(
 			{
 				future: ON,
-				// A macrotask, so the call would end first if this were not awaited.
 				onError: async () => {
-					await new Promise((resolve) => setTimeout(resolve, 5));
+					reach();
+					await gate;
 					log.push("onError settled");
 				},
 			},
 			[notFound],
 			log,
-		);
+		).then(() => {
+			ended = true;
+		});
+		await reached;
+		// A few turns of the event loop (no time passes): a call that did not wait
+		// for the promise would have ended by now.
+		for (let turn = 0; turn < 5; turn += 1) {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		}
+		expect(ended).toBe(false);
+		release();
+		await call;
 
 		expect(log.map((entry) => entry.replace(/ @\d+$/, ""))).toEqual([
 			"send 1",
@@ -824,6 +844,29 @@ describe("onError under future.terminalOnError: calls that never send", () => {
 //#region A throwing retryOn
 
 describe("retryOn under future.terminalOnError", () => {
+	it.each([
+		["without the flag", {}],
+		["under the flag", { future: ON }],
+	] as const)("calls retryOn on the same receiver as before (%s)", async (_label, flags) => {
+		const receivers: unknown[] = [];
+
+		const { exit } = await run(
+			{
+				retries: 1,
+				...flags,
+				retryOn: function (this: unknown) {
+					receivers.push(this);
+					return true;
+				},
+			},
+			[unavailable, noContent],
+		);
+
+		expect(exit !== undefined && Exit.isSuccess(exit)).toBe(true);
+		expect(receivers).toHaveLength(1);
+		expect(receivers[0]).toMatchObject({ retries: 1 });
+	});
+
 	it("does not take a throw from the jitter sampler for retryOn's", async () => {
 		const sampler: Random.Random = {
 			nextDoubleUnsafe: () => {

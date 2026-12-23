@@ -418,7 +418,9 @@ export const decideRetry = (
 			isBrowser: isBrowser(),
 		};
 		try {
-			retry = retryOn(context);
+			// Called on the policy, as it always was, so a `retryOn` that reads `this`
+			// sees what it did before.
+			retry = retryOn.call(policy, context);
 		} catch (thrown) {
 			throw new RetryOnThrew(thrown);
 		}

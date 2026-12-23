@@ -224,7 +224,8 @@ export interface FutureOptions {
 	 * failure the call ends with (a pre-flight rejection included), after the
 	 * last {@link FetcherOptions.onAttemptError}, and never for a call that
 	 * succeeds. A call that ends as a defect (a custom client's, say) or is
-	 * interrupted reaches no `onError`, as today. Today it also fires for each schema
+	 * interrupted gets no terminal `onError` notification, as today, though
+	 * `onError` may already have started for the failure it was reporting. Today it also fires for each schema
 	 * failure inside the retry cycle, so a final schema failure is reported
 	 * twice; a failure of each attempt is `onAttemptError`'s to see.
 	 *
