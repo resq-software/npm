@@ -105,6 +105,12 @@ type Observer = (...args: ReadonlyArray<unknown>) => unknown;
 
 const PER_CALL: ReadonlySet<string> = new Set(PER_CALL_OPTIONS);
 
+/**
+ * What `request()` takes beside the options, and `del()` and `options()` take as
+ * `options.body`: one call's request, so never a default.
+ */
+const REQUEST_FIELDS: ReadonlySet<string> = new Set(["url", "method", "params", "body"]);
+
 const isDefaultName = (key: PropertyKey): key is DefaultName =>
 	typeof key === "string" && OPTION_NAMES.includes(key as OptionName) && !PER_CALL.has(key);
 
@@ -389,7 +395,9 @@ export const compileDefaults = (defaults: unknown): ClientDefaults => {
 		throw refusal(
 			PER_CALL.has(unknown.key)
 				? `${shown(unknown.key)} types one call's result or body, so it is set on the call, not as a default`
-				: `unknown option ${shown(unknown.key)}`,
+				: REQUEST_FIELDS.has(unknown.key)
+					? `${shown(unknown.key)} is part of one call's request, so it is set on the call, not as a default`
+					: `unknown option ${shown(unknown.key)}`,
 		);
 	}
 	const read = new Map<DefaultName, unknown>();

@@ -38,6 +38,18 @@ import type { HttpMethod, RawBody, RequestBody, UrlEncodedBody } from "./types.j
 export type EncodableBody = RequestBody | RawBody | UrlEncodedBody;
 
 /**
+ * A call's body, and whether it is sent under 4.0's rules whatever
+ * `future.strictBody` says: a body `request()` takes, or `options.body` on
+ * `del()` and `options()`, is (see {@link encodeRequest}).
+ *
+ * @internal
+ */
+export interface CallBody {
+	readonly value: EncodableBody | undefined;
+	readonly strict: boolean;
+}
+
+/**
  * A request with its body attached, or why the body could not be encoded.
  *
  * @internal

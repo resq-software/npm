@@ -317,8 +317,10 @@ export interface FutureOptions {
 	 *   inside it. A body whose prototype cannot be read (a revoked `Proxy`, or a
 	 *   throwing `getPrototypeOf` trap) fails with `body-encoding`.
 	 *
-	 * The typed overloads already keep a body off `GET`, `HEAD`, `DELETE` and
-	 * `OPTIONS`; this is for JavaScript callers and methods chosen at run time.
+	 * The positional overloads already keep a body off `GET`, `HEAD`, `DELETE`
+	 * and `OPTIONS`; this is for JavaScript callers and methods chosen at run
+	 * time. A body `request()` sends, or `del()` and `options()` take as
+	 * `options.body`, follows these rules without the flag.
 	 */
 	readonly strictBody?: boolean;
 	/**
@@ -962,6 +964,43 @@ export type RawBody = string | ArrayBuffer | ArrayBufferView | Blob;
  * runs.
  */
 export type UrlEncodedBody = URLSearchParams | QueryParams;
+/**
+ * A body given in the options, as `request()` takes it and `del()` and
+ * `options()` take it as `options.body`, tied to the `bodyType` that sends it:
+ * a {@link RequestBody} for `"json"` (the default), `"text"` and `"form"`, a
+ * {@link RawBody} for `"raw"` and an {@link UrlEncodedBody} for `"urlencoded"`.
+ *
+ * A body given this way is sent under 4.0's rules, whatever `future.strictBody`
+ * says (see {@link FutureOptions.strictBody}): only `undefined` means "no body",
+ * `null` is sent as the JSON document `null`, and `"json"` and `"text"` refuse a
+ * body they would not send as written.
+ */
+export type BodyOptions =
+	| {
+			readonly bodyType?: "json" | "text" | "form" | undefined;
+			readonly body?: RequestBody | undefined;
+	  }
+	| { readonly bodyType: "raw"; readonly body?: RawBody | undefined }
+	| { readonly bodyType: "urlencoded"; readonly body?: UrlEncodedBody | undefined };
+/**
+ * What `request()` takes: the URL, the method, the query parameters and the
+ * body, beside every {@link FetcherOptions option}.
+ *
+ * - `url` is resolved as the verbs resolve theirs, and `params` are appended to
+ *   its query string.
+ * - `method` defaults to `"GET"`, and is upper case.
+ * - A `GET` or `HEAD` request takes no body, and a `HEAD` no `schema`. Any other
+ *   method takes one, typed by its `bodyType` (see {@link BodyOptions}), and sends
+ *   it under 4.0's rules: a `DELETE` or `OPTIONS` body is sent too.
+ */
+export type FetcherRequest<T = unknown> = FetcherOptions<T> & {
+	readonly url: string;
+	readonly params?: QueryParams | undefined;
+} & (
+		| { readonly method?: "GET" | undefined; readonly body?: undefined }
+		| { readonly method: "HEAD"; readonly body?: undefined; readonly schema?: undefined }
+		| ({ readonly method: "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" } & BodyOptions)
+	);
 /**
  * HTTP headers as a flat map of string names to single string values. Multi-value
  * headers are not modelled here — pass a pre-joined string. Header-name case is

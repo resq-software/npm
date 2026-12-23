@@ -35,7 +35,7 @@ import { BOUNDED_DEFAULTS } from "./options.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
-import { type EncodableBody, encodeRequest } from "./request-body.js";
+import { type CallBody, encodeRequest } from "./request-body.js";
 import {
 	type AbortWatch,
 	type AttemptFailure,
@@ -77,7 +77,7 @@ export const executeFetch = <T>(
 	preflight: Extract<Preflight, { _tag: "Ready" }>,
 	method: HttpMethod,
 	options: FetcherOptions<T>,
-	body: EncodableBody | undefined,
+	body: CallBody,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Effect.Effect<
 	FetcherResponse<T>,
@@ -184,7 +184,13 @@ export const executeFetch = <T>(
 			const startedAt = yield* Clock.currentTimeMillis;
 			const client = yield* HttpClient.HttpClient;
 
-			const encoded = encodeRequest(method, wireUrl, body, bodyType, future.strictBody);
+			const encoded = encodeRequest(
+				method,
+				wireUrl,
+				body.value,
+				bodyType,
+				future.strictBody || body.strict,
+			);
 			if (encoded._tag === "Refused") {
 				// Nothing was sent, but the call still made its one attempt: it reports
 				// attempt 1, like any other failure of a first attempt. The error is

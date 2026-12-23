@@ -62,19 +62,25 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * - `invalid-option`: a numeric option, `retryJitter`, a retry hook (and
  *   `onError` or `retryOn` under `future.terminalOnError`), `idempotencyKey`,
  *   an `originHeaders` key, the `signal`, `bodyType`, `validation`, `tracing`
- *   or `future` is invalid.
- * - `invalid-url`, `invalid-base-url`: the URL or `baseUrl` cannot be used.
+ *   or `future` is invalid; or `request()` was given something other than an
+ *   options object, a `method` the package does not send or `params` that are
+ *   not an object, or a `body` it cannot read.
+ * - `invalid-url`, `invalid-base-url`: the URL (`request()`'s `url` included)
+ *   or `baseUrl` cannot be used.
  * - `host-blocked`, `host-not-allowed`: the host lists refused the target.
  * - `scheme-not-allowed`: the target is not http(s) where that matters.
  * - `body-encoding`: the body has no JSON form (a cycle, a `BigInt`), or its
  *   bytes or fields cannot be read (a detached buffer, a getter that throws).
  * - `body-type-mismatch`: the body is not one `bodyType` sends (`"form"`
  *   without a `FormData`; `"raw"` or `"urlencoded"` with anything else; under
- *   `future.strictBody`, `null` for those three, or a function, a symbol or
- *   an object that is not a plain object, an array or a `FormData` for
- *   `"json"` and `"text"`).
- * - `body-not-allowed`: under `future.strictBody`, a `GET` or `HEAD` call was
+ *   4.0's body rules, `null` for those three, or a function, a symbol or an
+ *   object that is not a plain object, an array or a `FormData` for `"json"`
+ *   and `"text"`).
+ * - `body-not-allowed`: under 4.0's body rules, a `GET` or `HEAD` call was
  *   given a body.
+ *
+ * 4.0's body rules apply under `future.strictBody`, and always to a body
+ * `request()` sends or `del()` and `options()` take as `options.body`.
  *
  * Rejected at a redirect:
  * - `redirect-refused`: the hop's scheme or host was refused.

@@ -456,8 +456,12 @@ export const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"strictUrls",
 ]);
 
-/** A refused flag value as the message names it: by type, never its text. */
-const showKind = (value: unknown): string =>
+/**
+ * A refused value as the message names it: by type, never its text.
+ *
+ * @internal
+ */
+export const showKind = (value: unknown): string =>
 	value === null ? "null" : isArraySafely(value) ? "array" : typeof value;
 
 /**
