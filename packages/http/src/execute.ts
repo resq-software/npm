@@ -98,7 +98,8 @@ export const executeFetch = <T>(
 		schema,
 		signal,
 	} = options;
-	const { target, originEntries, idempotencyKey, validationErrors, bodyType } = preflight;
+	const { target, originEntries, idempotencyKey, validationErrors, bodyType, clientSpan } =
+		preflight;
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
 	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;
@@ -197,6 +198,7 @@ export const executeFetch = <T>(
 				maxErrorBodyBytes,
 				schema,
 				validationErrors,
+				clientSpan,
 				onError,
 				safeUrl,
 				scrub,

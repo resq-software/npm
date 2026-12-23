@@ -68,6 +68,7 @@ export type {
 	RetryContext,
 	RetryEvent,
 	UrlEncodedBody,
+	TracingOptions,
 	ValidationOptions,
 } from "./types.js";
 export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";

@@ -47,7 +47,13 @@ import {
 import { makePrepare, unfollowedRedirect } from "./redirect-policy.js";
 import { parseResponse, validateResponse } from "./response.js";
 import { type AttemptFailure, parseRetryAfterMs } from "./retry.js";
-import { currentTraceId, resolveTraceId } from "./tracing.js";
+import {
+	callerTracerDisabledWhen,
+	currentTraceId,
+	propagateTraceContext,
+	resolveTraceId,
+	skippingEveryRequest,
+} from "./tracing.js";
 import type { SyncSchema } from "./types.js";
 import type { CompiledOriginHeaders, RequestTarget } from "./url.js";
 
@@ -80,6 +86,12 @@ export interface AttemptPlan<T> {
 	readonly schema: SyncSchema<T> | undefined;
 	/** How the schema reports a rejected body: the first issue, or all of them. */
 	readonly validationErrors: ValidationMode;
+	/**
+	 * Whether Effect's own client span is made. With `false` the attempt runs
+	 * with `TracerDisabledWhen` set to skip every request, and the package writes
+	 * the trace headers from its own span.
+	 */
+	readonly clientSpan: boolean;
 	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
 	readonly safeUrl: string;
@@ -131,6 +143,20 @@ export const runAttempt = <T>(
 				),
 			);
 
+		// The caller's own `TracerDisabledWhen`, read before the package replaces
+		// it: requests it skips get no trace headers, as Effect would send them
+		// none. Inside another call's send step it is the predicate that call's
+		// override replaced, so this call follows its own `tracing` option.
+		const ambientDisabledWhen = yield* HttpClient.TracerDisabledWhen;
+		const callerDisabledWhen = yield* callerTracerDisabledWhen;
+		const override = plan.clientSpan ? undefined : skippingEveryRequest(callerDisabledWhen);
+		const finish =
+			override === undefined ? undefined : propagateTraceContext(override, callerDisabledWhen);
+		// What Effect reads while the attempt sends: the override under
+		// `clientSpan: false`, otherwise the caller's predicate (the ambient one,
+		// unless an outer call's override has to be undone for this call).
+		const disabledWhen = override ?? callerDisabledWhen;
+
 		// A fresh client per attempt: the hop counter in `prepare` restarts. Its
 		// requests belong to the attempt's scope (see `Effect.scoped` below).
 		const sender = HttpClient.withScope(
@@ -139,7 +165,12 @@ export const runAttempt = <T>(
 				redirectMode,
 				maxRedirects,
 				makePrepare(plan.target, plan.originEntries, plan.options, plan.idempotencyKey),
+				finish,
 			),
+		);
+		const send = executeWithRedirectMode(sender, plan.request, redirectMode).pipe(
+			Effect.provideService(UrlParams.CurrentRedactedNames, plan.redactedQueryNames),
+			Effect.provideService(HttpHeaders.CurrentRedactedNames, plan.redactedHeaderNames),
 		);
 
 		// The per-attempt timeout bounds headers AND body: a server that sends
@@ -148,10 +179,12 @@ export const runAttempt = <T>(
 		let receivedHeaders: HttpHeaders.Headers | undefined;
 		const rawData: unknown = yield* pipe(
 			pipe(
-				executeWithRedirectMode(sender, plan.request, redirectMode).pipe(
-					Effect.provideService(UrlParams.CurrentRedactedNames, plan.redactedQueryNames),
-					Effect.provideService(HttpHeaders.CurrentRedactedNames, plan.redactedHeaderNames),
-				),
+				// Every hop of the attempt runs under it, so under `clientSpan: false`
+				// Effect makes no client span (whose exit would hold the raw response)
+				// for any of them.
+				disabledWhen === ambientDisabledWhen
+					? send
+					: Effect.provideService(send, HttpClient.TracerDisabledWhen, disabledWhen),
 				Effect.catch(
 					(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherError> => {
 						// A FetcherError the client raised itself (a custom client that calls the

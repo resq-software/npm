@@ -149,6 +149,63 @@ export const resolveValidationMode = (options: {
 	return { ok: false, message: `${expected}, got { errors: ${showValue(errors)} }` };
 };
 
+/** The keys `FetcherOptions.tracing` accepts. */
+const TRACING_KEYS: ReadonlyArray<string> = ["clientSpan"];
+
+/**
+ * Checks the `tracing` option and reads `clientSpan` once, inside a guard: a
+ * getter that throws (on the option or on `clientSpan`) or a revoked `Proxy` is
+ * an invalid option rather than a defect, and a later read that answers
+ * differently cannot turn Effect's client span back on mid-call.
+ *
+ * An unknown key is refused rather than ignored: a misspelt `clientspan: false`
+ * would otherwise leave the span, and the raw response in its exit, in place.
+ *
+ * @param options - The call's options; a missing `tracing` means the defaults.
+ * @returns Whether Effect's client span is made (`true` unless `clientSpan` is
+ *   `false`), or a message naming the option, what it accepts and what it got.
+ */
+export const resolveTracing = (options: {
+	readonly tracing?: unknown;
+}):
+	| { readonly ok: true; readonly clientSpan: boolean }
+	| { readonly ok: false; readonly message: string } => {
+	const expected = 'Invalid option "tracing": expected { clientSpan?: boolean }';
+	let value: unknown;
+	try {
+		value = options.tracing;
+	} catch {
+		return { ok: false, message: `${expected}, got a value that cannot be read` };
+	}
+	if (value === undefined) return { ok: true, clientSpan: true };
+	if (typeof value !== "object" || value === null || isArraySafely(value)) {
+		return { ok: false, message: `${expected}, got ${showValue(value)}` };
+	}
+	let keys: ReadonlyArray<string>;
+	try {
+		keys = Object.keys(value);
+	} catch {
+		// Every operation on a revoked `Proxy` throws, and so can an `ownKeys` trap.
+		return { ok: false, message: `${expected}, got an object whose keys cannot be read` };
+	}
+	const unknown = keys.find((key) => !TRACING_KEYS.includes(key));
+	if (unknown !== undefined) {
+		return {
+			ok: false,
+			message: `${expected}, got an object with the unknown key ${showValue(unknown)}`,
+		};
+	}
+	let clientSpan: unknown;
+	try {
+		clientSpan = (value as { readonly clientSpan?: unknown }).clientSpan;
+	} catch {
+		return { ok: false, message: `${expected}, got an object whose clientSpan cannot be read` };
+	}
+	if (clientSpan === undefined) return { ok: true, clientSpan: true };
+	if (typeof clientSpan === "boolean") return { ok: true, clientSpan };
+	return { ok: false, message: `${expected}, got { clientSpan: ${showValue(clientSpan)} }` };
+};
+
 /** How a request body is sent: `FetcherOptions.bodyType` with its default applied. */
 export type BodyType = "json" | "text" | "form" | "raw" | "urlencoded";
 
