@@ -26,17 +26,16 @@ import { compileDefaults, type FetcherDefaults } from "./defaults.js";
 import type { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 import type { request, requestResponse } from "./request.js";
 import type { EncodableBody } from "./request-body.js";
-import {
-	type delResponse,
-	type getResponse,
-	type headResponse,
-	type optionsResponse,
-	type patchResponse,
-	type postResponse,
-	type putResponse,
-	withoutData,
+import type {
+	delResponse,
+	getResponse,
+	headResponse,
+	optionsResponse,
+	patchResponse,
+	postResponse,
+	putResponse,
 } from "./response-verbs.js";
-import { BODY_OPTION, dataOf, runFetch, runRequest } from "./run-fetch.js";
+import { BODY_OPTION, dataOf, runFetch, runRequest, withoutData } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -199,8 +198,8 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			params?: QueryParams,
 		) => withoutData(run(url, "HEAD", callOptions, params, undefined))) as typeof headResponse,
 		request: (<T>(init: FetcherRequest<T>) =>
-			dataOf(runRequest<T>(init, client))) as typeof request,
+			dataOf(runRequest<T>(init, client, false))) as typeof request,
 		requestResponse: (<T>(init: FetcherRequest<T>) =>
-			runRequest<T>(init, client)) as typeof requestResponse,
+			runRequest<T>(init, client, true)) as typeof requestResponse,
 	});
 };

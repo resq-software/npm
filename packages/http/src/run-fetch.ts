@@ -29,15 +29,18 @@ import type { HttpClient } from "effect/http";
 import { type ClientDefaults, mergeDefaults } from "./defaults.js";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 import { executeFetch } from "./execute.js";
-import { readOnce, showKind } from "./options.js";
+import { redactUrlWithPatterns } from "./observability.js";
+import { readOnce, readRedactedQueryParams } from "./options.js";
 import {
 	currentQueryRedactionNames,
 	failPreflight,
 	type Preflight,
+	rejectCall,
 	runPreflight,
 } from "./preflight.js";
 import type { EncodableBody } from "./request-body.js";
 import {
+	isRequestInit,
 	type RequestCall,
 	readBodyOption,
 	readRequestCall,
@@ -105,16 +108,22 @@ export const runFetch = <T>(
  * The call `request()` and `requestResponse()` make: `init` is the options, and
  * holds the `url`, `method`, `params` and `body` too, read once each when the
  * call runs and checked before the options are. Its body is sent under 4.0's
- * rules. Anything but an options object is refused, with the client's defaults
- * (its `onError` included) as the run's options.
+ * rules. Anything but an options object it can read is refused, with the
+ * client's defaults (its `onError` included) as the run's options.
  *
+ * @param headWithoutData - Resolve a `HEAD` call with no data, as
+ *   `headResponse()` does (`requestResponse()`); otherwise its data is `null`,
+ *   as `head()`'s is (`request()`).
  * @internal
  */
-export const runRequest = <T>(init: unknown, client?: ClientDefaults): ResponseEffect<T> =>
+export const runRequest = <T>(
+	init: unknown,
+	client: ClientDefaults | undefined,
+	headWithoutData: boolean,
+): ResponseEffect<T> =>
 	Effect.suspend(() =>
-		// `showKind` is "object" only for a non-null object that is not an array.
-		showKind(init) === "object"
-			? start(init as FetcherOptions<T>, client, readRequestCall)
+		isRequestInit(init)
+			? start(init as FetcherOptions<T>, client, readRequestCall, headWithoutData)
 			: start<T>({}, client, (once) => rejectRequestInit(init, once)),
 	);
 
@@ -127,25 +136,35 @@ const start = <T>(
 	options: FetcherOptions<T>,
 	client: ClientDefaults | undefined,
 	findCall: FindCall<T>,
+	headWithoutData = false,
 ): ResponseEffect<T> => {
 	const { options: own, readAll } = readOnce(options);
-	if (client === undefined) return run(own, readAll, undefined, findCall);
+	if (client === undefined) return run(own, readAll, undefined, findCall, headWithoutData);
 	const merged = mergeDefaults(own, client);
 	return Effect.ensuring(
-		run(merged.options, readAll, client, findCall),
+		run(merged.options, readAll, client, findCall, headWithoutData),
 		Effect.sync(merged.release),
 	);
 };
 
-/** One run, once its options are read, and merged with a client's defaults when it has some. */
+/**
+ * One run, once its options are read, and merged with a client's defaults when
+ * it has some. What the call sends is checked first, then
+ * `redactedQueryParams` (the names every later message is redacted with), then
+ * the other options in pre-flight.
+ */
 const run = <T>(
 	once: FetcherOptions<T>,
 	readAll: () => void,
 	client: ClientDefaults | undefined,
 	findCall: FindCall<T>,
-): ResponseEffect<T> =>
-	Effect.flatMap(
-		currentQueryRedactionNames(once.redactedQueryParams, client?.policy),
+	headWithoutData: boolean,
+): ResponseEffect<T> => {
+	const perCall = readRedactedQueryParams(once);
+	return Effect.flatMap(
+		// A list that is refused is left out, so the refusal is still redacted
+		// with every other name.
+		currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
 		(redactedQueryNames) => {
 			// A rejection before execution has no package span: under
 			// `future.terminalOnError` a failure of `onError` there is not recorded
@@ -153,16 +172,52 @@ const run = <T>(
 			const reject = (rejected: Rejected) =>
 				failPreflight(
 					rejected.error,
-					once.onError,
+					rejectionHook(once, client),
 					rejected.terminalOnError ? { record: false } : undefined,
 				);
 			const call = findCall(once, redactedQueryNames);
 			if (call._tag === "Rejected") return reject(call);
+			if (!perCall.ok) {
+				// A JavaScript caller's URL may not be a string: report none then.
+				const url =
+					typeof call.input === "string"
+						? redactUrlWithPatterns(call.input, redactedQueryNames)
+						: "";
+				return reject(rejectCall(once, perCall.message, url, "invalid-option"));
+			}
 			const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
 			if (preflight._tag === "Rejected") return reject(preflight);
-			return executeFetch(preflight, call.method, once, call.body, redactedQueryNames);
+			const response = executeFetch(preflight, call.method, once, call.body, redactedQueryNames);
+			return headWithoutData && call.method === "HEAD"
+				? (withoutData(response) as ResponseEffect<T>)
+				: response;
 		},
 	);
+};
+
+/**
+ * The `onError` a rejection runs: the run's, or the client's default when the
+ * run's cannot be read (a getter that throws), so a rejection is always the
+ * call's failure, never a defect.
+ */
+const rejectionHook = <T>(
+	once: FetcherOptions<T>,
+	client: ClientDefaults | undefined,
+): FetcherOptions<T>["onError"] => {
+	try {
+		return once.onError;
+	} catch {
+		return client?.values.get("onError") as FetcherOptions<T>["onError"];
+	}
+};
+
+/**
+ * A `HEAD` response as `headResponse()` resolves to it: with no data.
+ *
+ * @internal
+ */
+export const withoutData = (response: ResponseEffect<unknown>): ResponseEffect<void> =>
+	Effect.map(response, (resolved): FetcherResponse<void> => ({ ...resolved, data: undefined }));
 
 /**
  * The data of a call's response: what `fetcher()` and the plain verbs resolve to.

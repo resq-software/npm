@@ -627,6 +627,10 @@ export interface FetcherOptions<T = unknown> {
 	 * case-insensitively; a `RegExp` is tested against the decoded name. The same
 	 * rules apply to `key=value` pairs in the URL fragment. The unredacted URL is
 	 * still sent on the wire.
+	 *
+	 * Anything but an array of names and `RegExp`s (or `null`, for none) fails the
+	 * call as `invalid-option` before anything is sent. The array is read once,
+	 * by index, and copied.
 	 */
 	redactedQueryParams?: readonly (string | RegExp)[];
 	/** Extra request headers, merged onto the built request. Later duplicate keys win over defaults. */

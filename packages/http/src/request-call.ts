@@ -73,8 +73,26 @@ const QUOTABLE_METHOD = /^[A-Za-z]{0,16}$/;
 //#region Internal
 
 /**
- * Refuses a `request()` given something other than an options object. The URL
- * is unknown, so the error reports `""`.
+ * Whether `init` is an options object `request()` can read: not `null`, not an
+ * array, and not one that refuses every read (a revoked `Proxy`, whose
+ * prototype cannot be read either).
+ *
+ * @internal
+ */
+export const isRequestInit = (init: unknown): init is object => {
+	// `showKind` is "object" only for a non-null object that is not an array.
+	if (showKind(init) !== "object") return false;
+	try {
+		Reflect.getPrototypeOf(init as object);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * Refuses a `request()` given something other than an options object it can
+ * read. The URL is unknown, so the error reports `""`.
  *
  * @param options - The run's options: the client's defaults alone, when it has some.
  * @internal
@@ -82,7 +100,9 @@ const QUOTABLE_METHOD = /^[A-Za-z]{0,16}$/;
 export const rejectRequestInit = (init: unknown, options: PreflightOptions): Rejected =>
 	rejectCall(
 		options,
-		`Invalid request: expected an options object, got ${showKind(init)}`,
+		`Invalid request: expected an options object, got ${
+			showKind(init) === "object" ? "an object that cannot be read" : showKind(init)
+		}`,
 		"",
 		"invalid-option",
 	);

@@ -34,6 +34,7 @@ import {
 	get,
 	getResponse,
 	head,
+	headResponse,
 	type HttpMethod,
 	makeFetcher,
 	options,
@@ -268,6 +269,39 @@ describe("request(): the same run as the verbs", () => {
 		expect(steady(response)).toEqual(steady(viaVerb as FetcherResponse<unknown>));
 	});
 
+	it("a HEAD call resolves as head() and headResponse() do, on a client too", async () => {
+		const steady = (resolved: FetcherResponse<unknown>) => ({
+			...resolved,
+			durationMs: 0,
+			headers: {},
+			traceId: typeof resolved.traceId,
+		});
+		// A HEAD response has no body.
+		const empty = () => new Response(null, { status: 200 });
+		const viaResponse = valueOf(
+			(await run(requestResponse({ url: URL_, method: "HEAD" }), empty)).exit,
+		);
+		const viaVerb = valueOf((await run(headResponse(URL_), empty)).exit);
+		expect(viaResponse.data).toBeUndefined();
+		expect(steady(viaResponse)).toEqual(steady(viaVerb));
+		expect(valueOf((await run(request({ url: URL_, method: "HEAD" }), empty)).exit)).toBeNull();
+		expect(valueOf((await run(head(URL_), empty)).exit)).toBeNull();
+
+		const api = makeFetcher({ baseUrl: BASE });
+		const client = valueOf(
+			(await run(api.requestResponse({ url: "/resource", method: "HEAD" }), empty)).exit,
+		);
+		expect(client.data).toBeUndefined();
+		expect(
+			valueOf((await run(api.request({ url: "/resource", method: "HEAD" }), empty)).exit),
+		).toBeNull();
+
+		// A method chosen at run time resolves the same way.
+		const chosen: HttpMethod = "HEAD";
+		const loose = valueOf((await run(requestResponse({ url: URL_, method: chosen }), empty)).exit);
+		expect(loose.data).toBeUndefined();
+	});
+
 	it("is cold: building it reads nothing, and each run reads the object again", async () => {
 		const { proxy, reads } = counting({ url: URL_ });
 		const effect = request(proxy);
@@ -461,6 +495,24 @@ describe("request(): the call's own fields are checked first", () => {
 		expect(error.attempt).toBe(1);
 		expect(error.url).toBe("");
 		expect(error.message).toBe(`Invalid request: expected an options object, got ${kind}`);
+	});
+
+	it("refuses an object it cannot read, such as a revoked Proxy, with a client's onError", async () => {
+		const { proxy, revoke } = Proxy.revocable({ url: URL_ }, {});
+		revoke();
+		const { exit, sent } = await run(looseRequest(proxy));
+		const error = failureOf(exit);
+		expect(sent).toHaveLength(0);
+		expect(error.reason).toBe("invalid-option");
+		expect(error.url).toBe("");
+		expect(error.message).toBe(
+			"Invalid request: expected an options object, got an object that cannot be read",
+		);
+
+		const seen: unknown[] = [];
+		const api = makeFetcher({ onError: (failure) => seen.push(failure) });
+		const viaClient = await run((api.requestResponse as unknown as typeof looseRequest)(proxy));
+		expect(seen).toEqual([failureOf(viaClient.exit)]);
 	});
 
 	it.each([

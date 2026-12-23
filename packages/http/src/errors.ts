@@ -61,8 +61,8 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * Rejected before a send:
  * - `invalid-option`: a numeric option, `retryJitter`, a retry hook (and
  *   `onError` or `retryOn` under `future.terminalOnError`), `idempotencyKey`,
- *   an `originHeaders` key, the `signal`, `bodyType`, `validation`, `tracing`
- *   or `future` is invalid; or `request()` was given something other than an
+ *   an `originHeaders` key, `redactedQueryParams`, the `signal`, `bodyType`,
+ *   `validation`, `tracing` or `future` is invalid; or `request()` was given something other than an
  *   options object, a `method` the package does not send or `params` that are
  *   not an object, or a `body` it cannot read.
  * - `invalid-url`, `invalid-base-url`: the URL (`request()`'s `url` included)

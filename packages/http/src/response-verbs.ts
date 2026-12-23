@@ -25,9 +25,9 @@
  * @module @resq-systems/http/response-verbs
  */
 
-import { Effect, type Schema } from "effect";
+import type { Schema } from "effect";
 import type { EncodableBody } from "./request-body.js";
-import { BODY_OPTION, type ResponseEffect, runFetch } from "./run-fetch.js";
+import { BODY_OPTION, type ResponseEffect, runFetch, withoutData } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -433,13 +433,5 @@ export function headResponse(
 ): ResponseEffect<void> {
 	return withoutData(runFetch<unknown>(url, "HEAD", options, params, undefined));
 }
-
-/**
- * A `HEAD` response as {@link headResponse} resolves to it: with no data.
- *
- * @internal
- */
-export const withoutData = (response: ResponseEffect<unknown>): ResponseEffect<void> =>
-	Effect.map(response, (resolved): FetcherResponse<void> => ({ ...resolved, data: undefined }));
 
 //#endregion

@@ -91,8 +91,12 @@ export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
 export function request<T = unknown>(
 	init: FetcherRequest<T>,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
-	return dataOf(runRequest<T>(init));
+	return dataOf(runRequest<T>(init, undefined, false));
 }
+
+export function requestResponse(
+	init: FetcherRequest<unknown> & { readonly method: "HEAD" },
+): ResponseEffect<void>;
 
 export function requestResponse<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	init: FetcherRequest<ResponseData<R>> & {
@@ -110,7 +114,8 @@ export function requestResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 /**
  * Issue a request as {@link request} does, and resolve to the
  * {@link FetcherResponse}: its `data`, `status`, `headers`, URLs, `attempts` and
- * duration.
+ * duration. A `HEAD` call resolves with no data (`undefined`), as
+ * `headResponse()` does; `request()` resolves it to `null`, as `head()` does.
  *
  * @example
  * ```ts
@@ -118,7 +123,7 @@ export function requestResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
  * ```
  */
 export function requestResponse<T = unknown>(init: FetcherRequest<T>): ResponseEffect<T> {
-	return runRequest<T>(init);
+	return runRequest<T>(init, undefined, true);
 }
 
 //#endregion

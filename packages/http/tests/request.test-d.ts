@@ -89,6 +89,19 @@ describe("request(): the result", () => {
 			Result<FetcherResponse<string>>
 		>();
 	});
+
+	it("requestResponse() resolves a HEAD call with no data, as headResponse() does", () => {
+		expectTypeOf(requestResponse({ url: URL, method: "HEAD" })).toEqualTypeOf<
+			Result<FetcherResponse<void>>
+		>();
+		expectTypeOf(requestResponse({ url: URL, method: "HEAD", responseType: "text" })).toEqualTypeOf<
+			Result<FetcherResponse<void>>
+		>();
+		const client = makeFetcher();
+		expectTypeOf(client.requestResponse({ url: URL, method: "HEAD" })).toEqualTypeOf<
+			Result<FetcherResponse<void>>
+		>();
+	});
 });
 
 describe("request(): the request", () => {

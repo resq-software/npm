@@ -488,6 +488,54 @@ const readFlag = (
 };
 
 /**
+ * Reads `redactedQueryParams` once, inside a guard, and checks it before any URL
+ * is redacted with it: `undefined` or `null` (none), or an array of names and
+ * `RegExp`s. A getter that throws, anything but an array, an array that cannot
+ * be read and an entry of any other kind are refused, so a mistaken list fails
+ * the call as an invalid option rather than as a defect. The array is read by
+ * index, never through its iterator, and copied: the run redacts with the
+ * names it checked.
+ *
+ * @internal
+ */
+export const readRedactedQueryParams = (options: {
+	readonly redactedQueryParams?: unknown;
+}):
+	| { readonly ok: true; readonly names: ReadonlyArray<string | RegExp> | undefined }
+	| { readonly ok: false; readonly message: string } => {
+	const invalid = 'Invalid option "redactedQueryParams"';
+	let value: unknown;
+	try {
+		value = options.redactedQueryParams;
+	} catch {
+		return { ok: false, message: `${invalid}: got a value that cannot be read` };
+	}
+	if (value === undefined || value === null) return { ok: true, names: undefined };
+	if (!isArraySafely(value)) {
+		return {
+			ok: false,
+			message: `${invalid}: expected an array of names or RegExps, got ${showKind(value)}`,
+		};
+	}
+	const entries: unknown[] = [];
+	try {
+		const list = value as ArrayLike<unknown>;
+		for (let index = 0; index < list.length; index++) entries.push(list[index]);
+	} catch {
+		return { ok: false, message: `${invalid}: got an array that cannot be read` };
+	}
+	for (const entry of entries) {
+		if (typeof entry !== "string" && !(entry instanceof RegExp)) {
+			return {
+				ok: false,
+				message: `${invalid}: expected names or RegExps, got ${showKind(entry)} in the list`,
+			};
+		}
+	}
+	return { ok: true, names: Object.freeze(entries as Array<string | RegExp>) };
+};
+
+/**
  * Checks the `future` option and reads each flag once, inside a guard, as
  * {@link resolveTracing} does for `tracing`: a getter that throws (on the option
  * or on a flag) or a revoked `Proxy` is an invalid option rather than a defect,
