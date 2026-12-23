@@ -144,6 +144,7 @@ const policy = (overrides: Partial<RetryPolicy> = {}): RetryPolicy => ({
 	maxRetryDelay: Number.POSITIVE_INFINITY,
 	strictRetry: false,
 	keyedSend: undefined,
+	terminalOnError: false,
 	...overrides,
 });
 

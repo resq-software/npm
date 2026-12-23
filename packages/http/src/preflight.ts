@@ -27,6 +27,7 @@ import { Effect } from "effect";
 import { UrlParams } from "effect/http";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
 import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
+import { runObserver } from "./hooks.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import {
 	type BodyType,
@@ -84,6 +85,8 @@ export type PreflightOptions = Pick<
 	| "signal"
 	| "onAttemptError"
 	| "onRetry"
+	| "onError"
+	| "retryOn"
 	| "headers"
 	| "validation"
 	| "bodyType"
@@ -113,6 +116,19 @@ export type Preflight =
 			/** The 4.0 opt-ins, each read once from `future`. */
 			readonly future: ResolvedFuture;
 	  }
+	| {
+			readonly _tag: "Rejected";
+			readonly error: FetcherError;
+			/**
+			 * Whether `future.terminalOnError` is on, so `onError` runs as a hook for
+			 * the rejection. `false` when `future` itself is invalid.
+			 */
+			readonly terminalOnError: boolean;
+	  };
+
+/** What the checks find, before the rejection learns the `onError` mode. */
+type Checked =
+	| Extract<Preflight, { readonly _tag: "Ready" }>
 	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
 //#endregion
@@ -159,6 +175,26 @@ export const runPreflight = (
 	params: QueryParams | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Preflight => {
+	// Read first, so that every rejection knows whether `onError` follows the hook
+	// rules, and whether the hooks that flag governs must be functions. An invalid
+	// `future` keeps today's `onError`, and is still reported in its place below,
+	// after the options checked before it.
+	const future = resolveFuture(options);
+	const checked = checkPreflight(input, options, params, redactedQueryNames, future);
+	return checked._tag === "Ready"
+		? checked
+		: { ...checked, terminalOnError: future.ok && future.future.terminalOnError };
+};
+
+/** {@link runPreflight}'s checks, in the order they report. */
+const checkPreflight = (
+	input: string,
+	options: PreflightOptions,
+	params: QueryParams | undefined,
+	redactedQueryNames: ReadonlyArray<string | RegExp>,
+	future: ReturnType<typeof resolveFuture>,
+): Checked => {
+	const terminalOnError = future.ok && future.future.terminalOnError;
 	const { allowedHosts, blockedHosts } = options;
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
@@ -169,6 +205,10 @@ export const runPreflight = (
 		findInvalidSignal(options.signal) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
 		findInvalidHook("onRetry", options.onRetry) ??
+		// Under `future.terminalOnError` these follow the hook rules too.
+		(terminalOnError
+			? (findInvalidHook("onError", options.onError) ?? findInvalidHook("retryOn", options.retryOn))
+			: undefined) ??
 		findInvalidIdempotencyKey(options.idempotencyKey, options.headers, options.originHeaders);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
@@ -185,7 +225,6 @@ export const runPreflight = (
 	if (!tracing.ok) {
 		return rejectPreflight(tracing.message, safeInput, "invalid-option");
 	}
-	const future = resolveFuture(options);
 	if (!future.ok) {
 		return rejectPreflight(future.message, safeInput, "invalid-option");
 	}
@@ -282,16 +321,32 @@ export const hasHostLists = (options: PreflightOptions): boolean =>
  * therefore surfaces from the running effect (as a defect, like the other
  * `onError` call sites) instead of escaping `fetcher()` synchronously.
  *
+ * Under `future.terminalOnError` (`asHook` given), `onError` runs as a hook
+ * instead: what it returns is waited for, without a bound (no deadline or
+ * signal has started yet), and a failure of it is dropped, recorded on the
+ * current span only when `asHook.record` says the call has a span of its own.
+ * One that is not a function (pre-flight refuses that under the flag) is
+ * skipped rather than called.
+ *
  * @internal
  */
 export const failPreflight = (
 	error: FetcherError,
 	onError?: (error: unknown) => void,
-): Effect.Effect<never, FetcherError> =>
-	Effect.suspend(() => {
-		if (onError) onError(error);
-		return Effect.fail(error);
-	});
+	asHook?: { readonly record: boolean },
+): Effect.Effect<never, FetcherError> => {
+	if (asHook === undefined) {
+		return Effect.suspend(() => {
+			if (onError) onError(error);
+			return Effect.fail(error);
+		});
+	}
+	const notify =
+		typeof onError === "function"
+			? runObserver("onError", () => onError(error), { record: asHook.record })
+			: Effect.void;
+	return Effect.andThen(notify, Effect.fail(error));
+};
 
 /**
  * A pre-flight rejection: a `rejected` failure of the call's first attempt,
@@ -302,7 +357,7 @@ const rejectPreflight = (
 	url: string,
 	reason: PreflightReason,
 	cause?: unknown,
-): Preflight => ({
+): Checked => ({
 	_tag: "Rejected",
 	error: new FetcherError(message, url, undefined, undefined, 1, {
 		kind: "rejected",

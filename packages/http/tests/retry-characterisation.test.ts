@@ -982,6 +982,7 @@ describe("retry decision characterisation", () => {
 				maxRetryDelay: Number.POSITIVE_INFINITY,
 				strictRetry: false,
 				keyedSend: undefined,
+				terminalOnError: false,
 			};
 			decideRetry(error, 0, policy, 0, undefined);
 			return told ?? "final";

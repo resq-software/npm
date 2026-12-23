@@ -38,9 +38,19 @@ describe("future option type", () => {
 		get(URL, { future: flags });
 	});
 
+	it("accepts terminalOnError as a boolean, alone or with strictRetry", () => {
+		get(URL, { future: { terminalOnError: true } });
+		get(URL, { future: { terminalOnError: false } });
+		post(URL, { id: 1 }, { future: { strictRetry: true, terminalOnError: true } });
+		const flags: FutureOptions = { terminalOnError: true };
+		get(URL, { future: flags });
+	});
+
 	it("refuses anything but known boolean flags", () => {
 		// @ts-expect-error: strictRetry is a boolean.
 		get(URL, { future: { strictRetry: "true" } });
+		// @ts-expect-error: terminalOnError is a boolean.
+		get(URL, { future: { terminalOnError: 1 } });
 		// @ts-expect-error: the option is an object, not a boolean.
 		get(URL, { future: true });
 		// @ts-expect-error: an unknown flag is refused (and at run time too).
@@ -49,6 +59,9 @@ describe("future option type", () => {
 
 	it("exposes FutureOptions as the option's type, read-only", () => {
 		expectTypeOf<FetcherOptions["future"]>().toEqualTypeOf<FutureOptions | undefined>();
-		expectTypeOf<FutureOptions>().toEqualTypeOf<{ readonly strictRetry?: boolean }>();
+		expectTypeOf<FutureOptions>().toEqualTypeOf<{
+			readonly strictRetry?: boolean;
+			readonly terminalOnError?: boolean;
+		}>();
 	});
 });

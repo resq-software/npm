@@ -169,6 +169,8 @@ export const executeFetch = <T>(
 						...(encoded.cause === undefined ? {} : { cause: encoded.cause }),
 					}),
 					onError,
+					// Inside the package span, so a failure of `onError` is recorded there.
+					future.terminalOnError ? { record: true } : undefined,
 				);
 			}
 
@@ -204,7 +206,9 @@ export const executeFetch = <T>(
 				clientSpan,
 				strictRetry: future.strictRetry,
 				keyWitness,
-				onError,
+				// Under `future.terminalOnError` a schema failure inside the retry cycle
+				// is not reported: `onError` fires once, for the failure the call ends with.
+				onError: future.terminalOnError ? undefined : onError,
 				safeUrl,
 				scrub,
 				redactedQueryNames,
@@ -221,6 +225,7 @@ export const executeFetch = <T>(
 				retryJitter,
 				maxRetryDelay,
 				strictRetry: future.strictRetry,
+				terminalOnError: future.terminalOnError,
 				// Read when an attempt has failed, from what that attempt sent.
 				get keyedSend() {
 					return keyWitness.keyed;
@@ -291,10 +296,16 @@ export const executeFetch = <T>(
 				deadline,
 				deadlineFailure,
 				abortWatch,
-				{ onAttemptError, onRetry },
+				{
+					onAttemptError,
+					onRetry,
+					// Under `future.terminalOnError` the run calls `onError` itself, as a
+					// hook bounded by the deadline and the signal.
+					...(future.terminalOnError && onError !== undefined ? { onError } : {}),
+				},
 			).pipe(
 				Effect.catch((error: AttemptFailure): Effect.Effect<never, AttemptFailure> => {
-					if (onError) onError(error);
+					if (!future.terminalOnError && onError) onError(error);
 					return Effect.fail(error);
 				}),
 				Effect.tapError((error) =>
