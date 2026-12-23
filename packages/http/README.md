@@ -93,7 +93,7 @@ Each run reads the numeric options (`retries`, `deadline`, `timeout`, `maxRespon
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
 | `tracing` | `{ clientSpan?: boolean }` | `{ clientSpan: true }` | `clientSpan: false` turns off Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
-| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
+| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it. Under `future.terminalOnError` it fires once per failed call and follows the [hook rules](#retry-hooks) instead (see [Opting into 4.0](#opting-into-40)) |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
@@ -106,7 +106,7 @@ Numeric options are validated when the effect runs. `NaN`, negative numbers, a f
 
 The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply to absolute URLs and to relative paths that resolve to another origin than the base (in a browser, `//evil.com/x`, `/\evil.com/x` or `" https://evil.com"` all do). A plain relative path on the base origin is not checked, so `fetcher("/api/...")` is never blocked. The check is repeated on the URL the client actually sends, so a custom client that rewrites requests (`prependUrl`, a gateway) cannot move one past the lists. Outside browsers, every redirect hop is checked too (see [Redirects](#redirects)).
 
-A URL that leaves the base origin must use `http:` or `https:` outside browsers, and everywhere once host lists or origin headers are set: `file:` and `data:` targets fail before anything is sent (Bun's `fetch` reads `file:` URLs, and an empty `file:` hostname would pass a block-list). This is basic hostname filtering, not full SSRF defence against DNS rebinding or alternate IP encodings.
+A URL that leaves the base origin must use `http:` or `https:` outside browsers, and everywhere once host lists or origin headers are set: `file:` and `data:` targets fail before anything is sent (Bun's `fetch` reads `file:` URLs, and an empty `file:` hostname would pass a block-list). An input that names another scheme but stays on the base origin (`file:///etc/passwd` with a `baseUrl`) is joined onto the base as a relative path; under `future.strictUrls` it fails pre-flight on every runtime instead (see [Opting into 4.0](#opting-into-40)). This is basic hostname filtering, not full SSRF defence against DNS rebinding or alternate IP encodings.
 
 ### Origin-scoped headers
 
@@ -251,6 +251,7 @@ post("https://api.example.com/payments", payment, {
     strictBody: true,
     boundedDefaults: true,
     checkedRedirects: true,
+    strictUrls: true,
   },
 });
 ```
@@ -265,6 +266,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 | `strictBody` | A body is sent as written or refused: `null` is sent, a `GET`/`HEAD` body is refused, a `DELETE`/`OPTIONS` body is sent, an object JSON would mangle (or a function or symbol) is refused |
 | `boundedDefaults` | Bounded defaults: 10 MiB `2xx` bodies, 64 KiB error bodies, full jitter, a 30-second backoff cap, and no `retries: Infinity` without a finite `deadline` |
 | `checkedRedirects` | Outside browser pages every redirect is followed and checked by the fetcher: `maxRedirects` always applies, a loop fails once as `redirect-limit` (with the redacted `location`), and a hop to another scheme is refused |
+| `strictUrls` | An input that names a scheme other than `http` or `https` fails pre-flight as `scheme-not-allowed` on every runtime, rather than being joined onto the base URL or sent as it is |
 
 **`strictRetry`** replaces the built-in retry rule with 4.0's:
 
@@ -315,6 +317,12 @@ The option is checked and read once, before anything is sent. Anything but an ob
 - **A cross-origin hop drops `Authorization`, `Proxy-Authorization`, `Cookie` and `baggage`**, as Effect's redirect follower does; `fetch` drops only `Authorization`. Other headers still go to every hop. Effect opens one client span per hop.
 
 In a browser page or worker the browser keeps following redirects: a manual redirect is opaque there, and the browser sets the limit.
+
+**`strictUrls`** applies 4.0's input rule: an input that names a scheme other than `http` or `https` (`file:`, `data:`, `blob:`, `javascript:`, `ftp:`, ...) fails pre-flight as `rejected` with reason `scheme-not-allowed`, before anything is sent, on every runtime. Without the flag a server joins such an input onto the base URL as a relative path (`<base>/file:///etc/passwd`), and a browser page sends it as it is (a page's `fetch` serves `data:` and `blob:` URLs).
+
+- **The scheme is read as the URL parser reads it.** Leading and trailing spaces and control characters, and any tab or newline, are ignored, and case does not matter: `" FILE:///x"` and `"fi\tle:///x"` both name `file:`.
+- **A colon in the first path segment names a scheme.** `users:search` and `localhost:8080/x` are refused, as `fetch` and `new URL` would read them; write `./users:search` or `/users:search`. `v1/items:batchGet` names none and is sent.
+- **The options are checked first,** so an invalid option is still reported as `invalid-option`.
 
 ### Composing with Effect
 

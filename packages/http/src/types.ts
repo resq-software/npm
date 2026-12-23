@@ -370,6 +370,20 @@ export interface FutureOptions {
 	 * there, and the browser sets the limit.
 	 */
 	readonly checkedRedirects?: boolean;
+	/**
+	 * Applies 4.0's input rule: an input that names a scheme other than `http` or
+	 * `https` (`file:`, `data:`, `blob:`, `javascript:`, ...) fails pre-flight as
+	 * `scheme-not-allowed`, before anything is sent, on every runtime. Without
+	 * the flag a server joins it onto the base URL as a relative path
+	 * (`<base>/file:///etc/passwd`), and a page sends it as it is.
+	 *
+	 * The scheme is read as the URL parser reads it: leading and trailing
+	 * spaces and control characters, and any tab or newline, are ignored, and
+	 * letters are matched in any case. So `users:search` and `localhost:8080`
+	 * name a scheme; write a relative path with a colon in its first segment as
+	 * `./users:search` or `/users:search`. The options are checked first.
+	 */
+	readonly strictUrls?: boolean;
 }
 
 /**
@@ -707,8 +721,9 @@ export interface FetcherOptions<T = unknown> {
 	 * (no upstream body in messages or serialised errors), `strictBody`
 	 * 4.0's request-body rules (sent as written, or refused), `boundedDefaults`
 	 * 4.0's defaults (size limits, jittered and capped backoff, no endless
-	 * retries), and `checkedRedirects` 4.0's redirect handling (every redirect
-	 * followed and checked outside browser pages); see {@link FutureOptions}. Checked and read once in
+	 * retries), `checkedRedirects` 4.0's redirect handling (every redirect
+	 * followed and checked outside browser pages), and `strictUrls` 4.0's input
+	 * rule (no scheme but http(s)); see {@link FutureOptions}. Checked and read once in
 	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
 	 * may hold nothing but flags) or a getter that throws fails with
 	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in

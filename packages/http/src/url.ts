@@ -122,6 +122,37 @@ const trimTrailing = (value: string, char: string): string => {
 /** Whether `input` names its own `http:`/`https:` scheme (case-insensitive, any slashes). */
 export const isAbsoluteHttpUrl = (input: string): boolean => /^https?:/i.test(input);
 
+const SCHEME_START = /^[A-Za-z]$/;
+const SCHEME_CHAR = /^[A-Za-z0-9+.-]$/;
+
+/**
+ * The scheme `input` names, lowercased, read as the URL parser reads it: leading
+ * C0 controls and spaces are skipped (trailing ones cannot hold the `:`) and
+ * every tab or newline is ignored, then a letter followed by letters, digits, `+`, `-` or `.` up to a
+ * `:`. So `users:search` names `users`, while `/users:search`,
+ * `./users:search` and `v1/items:batchGet` name none.
+ *
+ * @returns The scheme without its `:`, or `undefined` when `input` names none
+ *   (a relative reference) or is not a string.
+ * @internal
+ */
+export const namedScheme = (input: unknown): string | undefined => {
+	if (typeof input !== "string") return undefined;
+	// Trailing controls and spaces need no trimming: the scheme ends at the first
+	// `:`, and a space or control character before it means there is none.
+	let start = 0;
+	while (start < input.length && input.charCodeAt(start) <= 0x20) start++;
+	let scheme = "";
+	for (let index = start; index < input.length; index++) {
+		const char = input.charAt(index);
+		if (char === "\t" || char === "\n" || char === "\r") continue;
+		if (char === ":") return scheme === "" ? undefined : scheme.toLowerCase();
+		if (!(scheme === "" ? SCHEME_START : SCHEME_CHAR).test(char)) return undefined;
+		scheme += char;
+	}
+	return undefined;
+};
+
 /** Whether a parsed URL's `protocol` is `http:` or `https:`. */
 export const isHttpProtocol = (protocol: string): boolean =>
 	protocol === "http:" || protocol === "https:";

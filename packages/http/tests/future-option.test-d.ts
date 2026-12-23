@@ -38,6 +38,24 @@ describe("future option type", () => {
 		get(URL, { future: flags });
 	});
 
+	it("accepts strictUrls as a boolean, alone or with the other flags", () => {
+		get(URL, { future: { strictUrls: true } });
+		get(URL, { future: { strictUrls: false } });
+		get(URL, {
+			future: {
+				strictRetry: true,
+				terminalOnError: true,
+				bodyFreeMessages: true,
+				strictBody: true,
+				boundedDefaults: true,
+				checkedRedirects: true,
+				strictUrls: true,
+			},
+		});
+		const flags: FutureOptions = { strictUrls: true };
+		get(URL, { future: flags });
+	});
+
 	it("accepts checkedRedirects as a boolean, alone or with the other flags", () => {
 		get(URL, { future: { checkedRedirects: true } });
 		get(URL, { future: { checkedRedirects: false } });
@@ -115,6 +133,8 @@ describe("future option type", () => {
 		get(URL, { future: { boundedDefaults: "on" } });
 		// @ts-expect-error: checkedRedirects is a boolean.
 		get(URL, { future: { checkedRedirects: 1 } });
+		// @ts-expect-error: strictUrls is a boolean.
+		get(URL, { future: { strictUrls: "on" } });
 		// @ts-expect-error: the option is an object, not a boolean.
 		get(URL, { future: true });
 		// @ts-expect-error: an unknown flag is refused (and at run time too).
@@ -130,6 +150,7 @@ describe("future option type", () => {
 			readonly strictBody?: boolean;
 			readonly boundedDefaults?: boolean;
 			readonly checkedRedirects?: boolean;
+			readonly strictUrls?: boolean;
 		}>();
 	});
 });
