@@ -566,6 +566,28 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 		});
 	});
 
+	it.each(["error", "manual"] as const)(
+		"still checks the request a client rewrote against the host lists under redirect: %s",
+		async (redirectMode) => {
+			const { seen, client } = observing(startTo("/landing"));
+			const rewriting = HttpClient.mapRequest(client, (request) =>
+				HttpClientRequest.setUrl(request, "https://other.test/x"),
+			);
+
+			const exit = await Effect.runPromise(
+				Effect.exit(
+					call(START, { allowedHosts: ["api.test"], future: ON }).pipe(
+						Effect.provide(Layer.succeed(HttpClient.HttpClient, rewriting)),
+						Effect.provideService(FetchHttpClient.RequestInit, { redirect: redirectMode }),
+					),
+				),
+			);
+
+			expect(failureOf(exit)).toMatchObject({ kind: "rejected", reason: "host-not-allowed" });
+			expect(seen).toHaveLength(0);
+		},
+	);
+
 	it("still checks the first request against the host lists under the flag", async () => {
 		const { exit, seen } = await runWith(
 			startTo("/landing"),
