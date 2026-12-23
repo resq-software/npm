@@ -30,6 +30,12 @@ import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
 import { recordHookFailure, runObserver } from "./hooks.js";
 import { isIdempotentMethod } from "./idempotency.js";
+import {
+	earnRetryTokens,
+	type RetryBudget,
+	returnRetryToken,
+	takeRetryToken,
+} from "./retry-budget.js";
 import { isBrowser } from "./runtime.js";
 import type { FetcherOptions, HttpMethod, RetryContext } from "./types.js";
 
@@ -153,6 +159,11 @@ export interface RetryHooks {
 	readonly onRetry?: FetcherOptions["onRetry"];
 	/** Where the loop records its attempts and its deadline for `onSettled`. */
 	readonly progress?: CallProgress;
+	/**
+	 * The call's `retryBudget`, as pre-flight accepted it. Not a hook: asked
+	 * once a retry is decided, before `onAttemptError` (see {@link RetryBudget}).
+	 */
+	readonly budget?: RetryBudget;
 	/**
 	 * The call's `onError`, set only under `future.terminalOnError`: run once,
 	 * as a hook, with the failure the run ends with. Its wait counts against the
@@ -355,6 +366,47 @@ const defaultVerdict = (error: AttemptFailure, policy: RetryPolicy): DefaultVerd
 };
 
 /**
+ * Whether a call that ended with `status` earns retry-budget tokens: the
+ * built-in rule does not retry that status. Today's rule retries a `429` and
+ * every `5xx`; 4.0's, under `future.strictRetry`, the statuses in
+ * {@link DEFAULT_RETRY_STATUSES}. Those are what a struggling service answers,
+ * so they earn nothing.
+ *
+ * @internal
+ */
+export const statusEarns = (status: number, strictRetry: boolean): boolean =>
+	strictRetry ? !DEFAULT_RETRY_STATUSES.includes(status) : status !== 429 && status < 500;
+
+/**
+ * Whether a call that failed with `error` earns retry-budget tokens: the
+ * service answered, and properly. A status failure earns when
+ * {@link statusEarns} says so; a `2xx` body that was not JSON or did not match
+ * the schema earns too, since the service did answer. Every other failure
+ * (no answer, a timeout, the deadline, the signal, a refusal before any send
+ * or at a redirect hop, a body over the limits) earns nothing.
+ *
+ * @internal
+ */
+export const failureEarns = (error: AttemptFailure, strictRetry: boolean): boolean => {
+	switch (error.kind) {
+		case "validation":
+			return true;
+		case "status":
+		case "parse":
+			return error.status !== undefined && statusEarns(error.status, strictRetry);
+		case "timeout":
+		case "transport":
+		case "rejected":
+		case "deadline":
+		case "too-large":
+		case "aborted":
+			return false;
+		default:
+			return assertNever(error);
+	}
+};
+
+/**
  * The computed backoff before the next retry: `retryDelay` doubled per retry
  * done, capped at `maxRetryDelay`, then, under full jitter, a random share of
  * that. Capping first is what keeps late retries spread out: jittering first
@@ -486,6 +538,11 @@ export const decideRetry = (
  * deadline error. An attempt cut off by the deadline or the signal did not fail
  * on its own, so it reaches no hook.
  *
+ * A retry budget, when the call has one, is asked after the decision and
+ * before `onAttemptError`: an empty budget turns the decision into a stop (see
+ * {@link RetryBudget}). A token taken for a retry that then never sends goes
+ * back, and the run's outcome decides what the call earns.
+ *
  * State (the attempt in progress and the last failure) is created per run, so
  * the returned effect can be run more than once.
  *
@@ -494,12 +551,14 @@ export const decideRetry = (
  * @param deadlineFailure - The failure to end with once the deadline passes.
  * @param abort - The caller's signal and the failure to end with once it fires,
  *   or `undefined` for none.
- * @param hooks - The caller's `onAttemptError` and `onRetry`, if any.
+ * @param hooks - The hooks that observe the run (`onAttempt`, `onAttemptError`,
+ *   `onRetry`, the terminal `onError`), where it records its progress, and the
+ *   call's retry budget, if any.
  * @throws Whatever {@link FetcherOptions.retryOn} throws, as a defect, after
  *   `onAttemptError` has seen the attempt's failure (with `willRetry: false`).
  * @internal
  */
-export const runWithRetries = <T>(
+export const runWithRetries = <T extends { readonly status: number }>(
 	runAttempt: (attempt: number) => Effect.Effect<T, AttemptFailure>,
 	policy: RetryPolicy,
 	deadlineMs: number | undefined,
@@ -579,7 +638,7 @@ export const runWithRetries = <T>(
 								return Effect.andThen(reportFailure(false), exceeded);
 							case "Wait": {
 								const { delayMs } = decision;
-								const { onRetry } = hooks;
+								const { onRetry, budget } = hooks;
 								const announceRetry =
 									onRetry === undefined
 										? Effect.void
@@ -594,18 +653,60 @@ export const runWithRetries = <T>(
 								// The hooks' time counts toward the deadline: once they are done,
 								// a wait that no longer fits fails now, as the decision would have,
 								// instead of sleeping until the deadline cuts it off. The chosen
-								// delay is kept; `retryOn` and the jitter do not run again.
-								const waitThenRetry = Effect.flatMap(Clock.currentTimeMillis, (afterHooks) =>
-									deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
-										? exceeded
-										: Effect.sleep(Duration.millis(delayMs)).pipe(
-												Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
-											),
-								);
-								return reportFailure(true).pipe(
+								// delay is kept; `retryOn` and the jitter do not run again. `true`
+								// once the wait is over, `false` when it no longer fits.
+								const hooksThenWait: Effect.Effect<boolean> = reportFailure(true).pipe(
 									Effect.andThen(announceRetry),
-									Effect.andThen(waitThenRetry),
+									Effect.andThen(Clock.currentTimeMillis),
+									Effect.flatMap((afterHooks) =>
+										deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
+											? Effect.succeed(false)
+											: Effect.as(Effect.sleep(Duration.millis(delayMs)), true),
+									),
 								);
+								const retryNext = attemptWithRetries(retriesDone + 1, deadlineAt);
+								if (budget === undefined) {
+									return Effect.flatMap(hooksThenWait, (fits) => (fits ? retryNext : exceeded));
+								}
+								// The budget is asked after the decision and before `onAttemptError`,
+								// so `willRetry` is exact. The token is taken and its give-back armed
+								// in one uninterruptible step: when the deadline or the signal ends
+								// the call during the hooks or the wait, or the wait no longer fits,
+								// the retry never sends and the token goes back.
+								const giveBack = returnRetryToken(budget);
+								const reserved = Effect.uninterruptibleMask((restore) =>
+									Effect.flatMap(
+										takeRetryToken(budget),
+										(granted): Effect.Effect<"retry" | "exceeded" | "vetoed"> =>
+											granted
+												? restore(hooksThenWait).pipe(
+														Effect.onInterrupt(() => giveBack),
+														Effect.flatMap((fits) =>
+															fits
+																? Effect.succeed("retry" as const)
+																: Effect.as(giveBack, "exceeded" as const),
+														),
+													)
+												: Effect.succeed("vetoed" as const),
+									),
+								);
+								return Effect.flatMap(reserved, (next) => {
+									switch (next) {
+										case "retry":
+											return retryNext;
+										case "exceeded":
+											return exceeded;
+										case "vetoed":
+											return Effect.annotateCurrentSpan({
+												"resq.http.retry_budget_exhausted": true,
+											}).pipe(
+												Effect.andThen(reportFailure(false)),
+												Effect.andThen(Effect.fail(error)),
+											);
+										default:
+											return assertNever(next);
+									}
+								});
 							}
 							default:
 								return assertNever(decision);
@@ -644,9 +745,25 @@ export const runWithRetries = <T>(
 			return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
 		})();
 
+		// The call's earnings, once it has its outcome: an interruption earns nothing.
+		const { budget } = hooks;
+		const earned =
+			budget === undefined
+				? ended
+				: ended.pipe(
+						Effect.tap((success) =>
+							statusEarns(success.status, policy.strictRetry)
+								? earnRetryTokens(budget)
+								: Effect.void,
+						),
+						Effect.tapError((error) =>
+							failureEarns(error, policy.strictRetry) ? earnRetryTokens(budget) : Effect.void,
+						),
+					);
+
 		const { onError } = hooks;
-		if (onError === undefined) return ended;
-		return Effect.catch(ended, (error) =>
+		if (onError === undefined) return earned;
+		return Effect.catch(earned, (error) =>
 			Effect.andThen(
 				runObserver("onError", () => onError(error), {
 					limitWait: withinCall(deadlineAt, abort?.signal),

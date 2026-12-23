@@ -42,6 +42,7 @@ export const OPTION_NAMES = Object.keys({
 	retryDelay: true,
 	retryJitter: true,
 	maxRetryDelay: true,
+	retryBudget: true,
 	retryOn: true,
 	onError: true,
 	onAttemptError: true,
