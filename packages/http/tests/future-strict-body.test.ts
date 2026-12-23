@@ -832,7 +832,7 @@ describe("future.strictBody: with other flags", () => {
 
 describe("future.strictBody: option validation", () => {
 	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean }';
+		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }';
 
 	it.each([
 		["yes", "string"],

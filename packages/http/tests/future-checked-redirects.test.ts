@@ -803,7 +803,7 @@ describe("future.checkedRedirects: over a real socket with the fetch client", ()
 
 describe("future.checkedRedirects: option validation", () => {
 	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean }';
+		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }';
 
 	it.each([
 		["yes", "string"],

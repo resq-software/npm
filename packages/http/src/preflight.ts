@@ -52,6 +52,7 @@ import {
 	checkHostPolicy,
 	compileOriginHeaders,
 	isAbsoluteHttpUrl,
+	namedScheme,
 	isHttpProtocol,
 	joinBaseUrl,
 	type RequestTarget,
@@ -279,6 +280,17 @@ const checkPreflight = (
 		return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput, "invalid-base-url");
 	}
 
+	// Under `future.strictUrls`, an input naming another scheme is refused wherever
+	// the call runs, before it could be joined onto the base as a path.
+	const foreign = future.future.strictUrls ? foreignScheme(input) : undefined;
+	if (foreign !== undefined) {
+		return rejectPreflight(
+			`URL scheme '${foreign}' is not allowed`,
+			safeInput,
+			"scheme-not-allowed",
+		);
+	}
+
 	const absoluteInput = isAbsoluteHttpUrl(input);
 	const url = appendQueryString(
 		absoluteInput ? input : joinBaseUrl(base.base, input),
@@ -334,6 +346,21 @@ const checkPreflight = (
 		// `findInvalidJitter` accepted it above: "none", "full" or unset.
 		retryJitter,
 	};
+};
+
+/** Most characters of a refused scheme a message quotes. */
+const MAX_SHOWN_SCHEME = 32;
+
+/**
+ * The scheme `input` names, as a message shows it (`file:`, or its first
+ * {@link MAX_SHOWN_SCHEME} characters and `...`), when it is not http(s).
+ */
+const foreignScheme = (input: string): string | undefined => {
+	const scheme = namedScheme(input);
+	if (scheme === undefined || scheme === "http" || scheme === "https") return undefined;
+	return scheme.length > MAX_SHOWN_SCHEME
+		? `${scheme.slice(0, MAX_SHOWN_SCHEME)}...`
+		: `${scheme}:`;
 };
 
 /**

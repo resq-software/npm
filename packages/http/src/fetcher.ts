@@ -172,7 +172,9 @@ export function fetcher<T = unknown>(
  *   provided, otherwise `unknown`.
  *
  * @param input - URL or path. Absolute (`http(s)://…`) is used
- *   verbatim; relative paths are joined to the resolved base URL.
+ *   verbatim; relative paths are joined to the resolved base URL. Under
+ *   `future.strictUrls` an input naming another scheme (`file:`, `data:`, ...)
+ *   fails pre-flight as `scheme-not-allowed`.
  * @param method - HTTP verb. Defaults to `"GET"`.
  * @param options - {@link FetcherOptions} (retries, timeout, headers,
  *   schema, abort signal, …).
