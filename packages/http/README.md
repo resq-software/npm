@@ -542,6 +542,7 @@ A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fe
 | `received` | `number?` | On a `too-large` failure, the declared `Content-Length` (`source: "content-length"`), or the bytes read when reading stopped (`source: "stream"`) |
 | `source` | `FetcherErrorSizeSource?` | On a `too-large` failure, where `received` came from: `"content-length"` or `"stream"` |
 | `location` | `string?` | Under `future.checkedRedirects`, on a `redirect-limit` failure: where the redirect not followed pointed, absolute and redacted like `url` |
+| `headers` | `FetcherErrorHeaders?` | On a `status` failure (and a `deadline` error after one): the response's headers named in `STATUS_ERROR_HEADERS`, frozen, with the URLs in `location` and `link` redacted like `url` (see [Headers on a status failure](#headers-on-a-status-failure)) |
 
 | Method | Returns | Description |
 |--------|---------|-------------|
@@ -598,6 +599,29 @@ Building `issues` is bounded however large or deep the failure: at most 64 issue
 
 `issues` is empty when the schema throws instead of reporting a problem (a filter or transformation that throws). `problems` then holds what it threw, so check `issues.length` before reading `issues[0]`.
 
+#### Headers on a status failure
+
+A `status` failure keeps a short list of the response's headers, so a conditional request answered `304 Not Modified` can read its validators:
+
+```ts
+// `cached` holds the users and the `etag` read last time.
+const fresh = getResponse<User[]>("/users", { headers: { "if-none-match": cached.etag } }).pipe(
+  Effect.map((response) => ({ users: response.data, etag: response.headers.etag ?? cached.etag })),
+  Effect.catchTag("FetcherError", (error) =>
+    error.status === 304
+      ? Effect.succeed({ users: cached.users, etag: error.headers?.etag ?? cached.etag })
+      : Effect.fail(error),
+  ),
+);
+```
+
+- **The names** are `STATUS_ERROR_HEADERS`: `cache-control`, `content-type`, `etag`, `last-modified`, `link`, `location` and `retry-after`, matched ignoring case and keyed in lowercase. Any other header (`set-cookie`, `www-authenticate` and the rest) is dropped.
+- **`headers` is always set on a `status` failure the fetcher builds**: a frozen object, empty when the response carried none of the names. Other kinds have none, except a `deadline` error, which carries its last failure's.
+- **`location` and `link` are redacted** like `url` (userinfo, sensitive and `redactedQueryParams` values). `location` is kept as the server sent it, relative or absolute. In `link`, every `<...>` target, every quoted value (an `anchor` holds a URL) and the text between them is redacted word by word, so a URL is redacted wherever a malformed header puts it. A token in a URL's path, or nested inside a parameter's value, is not redacted.
+- **`retry-after` is the value as sent**, beside the parsed `retryAfterMs`. The other names are kept as received.
+- **`toSafeJSON()` leaves `headers` out**, and so does `JSON.stringify(error)` under `future.bodyFreeMessages`. Without the flag, `JSON.stringify(error)` and `util.inspect` show it, as they show `url`.
+- **A `FetcherError` you construct** keeps a frozen copy of `metadata.headers`: only the names above whose value is a string (a getter that throws is skipped). It does not redact them, so redact a URL before you pass it.
+
 #### Logging errors
 
 An error's `message`, `toString()`, `responseData` and `bodyExcerpt`, and `JSON.stringify(error)`, can all carry upstream body text: personal data, tokens or stack traces. Log `toSafeJSON()` instead. It returns a new plain object with no body text. [`future.bodyFreeMessages`](#opting-into-40) keeps the body out of the message and `JSON.stringify(error)` too, leaving it on `responseData`, `bodyExcerpt` and a validation error's `problems`:
@@ -608,7 +632,7 @@ program.pipe(
 );
 ```
 
-- A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received`, `source` and `location` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause` and `abortReason` are left out.
+- A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received`, `source` and `location` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause`, `abortReason` and `headers` are left out.
 - A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt`, `traceId`, `issues` and `issuesTruncated`.
 - Fields an error does not have are left out rather than set to `undefined`.
 - A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.

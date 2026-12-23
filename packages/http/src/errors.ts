@@ -124,6 +124,32 @@ export type FetcherErrorReason =
 	| "rate-limited";
 
 /**
+ * The response headers a `status` failure keeps, by lowercase name: the
+ * validators a conditional request needs, where the resource is, when to come
+ * back, and how the body was typed. Any other header is dropped, so nothing such
+ * as `set-cookie` or `www-authenticate` reaches an error.
+ */
+export const STATUS_ERROR_HEADERS = Object.freeze([
+	"cache-control",
+	"content-type",
+	"etag",
+	"last-modified",
+	"link",
+	"location",
+	"retry-after",
+] as const);
+
+/** A name in {@link STATUS_ERROR_HEADERS}. */
+export type StatusErrorHeaderName = (typeof STATUS_ERROR_HEADERS)[number];
+
+/**
+ * The headers on {@link FetcherError.headers}: each name in
+ * {@link STATUS_ERROR_HEADERS} the response carried, with its value as the
+ * `HttpClient` gave it (`location` and `link` redacted).
+ */
+export type FetcherErrorHeaders = { readonly [Name in StatusErrorHeaderName]?: string };
+
+/**
  * Optional diagnostic metadata attached to a {@link FetcherError}.
  */
 export interface FetcherErrorMetadata {
@@ -168,6 +194,13 @@ export interface FetcherErrorMetadata {
 	 * redirect not followed pointed, absolute and redacted like the request URL.
 	 */
 	readonly location?: string | undefined;
+	/**
+	 * On a `status` failure: the response's headers named in
+	 * {@link STATUS_ERROR_HEADERS}. The error keeps a frozen copy of those names
+	 * whose value is a string; it does not redact them, so a caller building one
+	 * redacts any URL first, as the fetcher does.
+	 */
+	readonly headers?: FetcherErrorHeaders | undefined;
 }
 
 /**
@@ -233,6 +266,28 @@ export interface FetcherValidationErrorSafeJSON {
 	/** Whether {@link issues} was cut at a limit. Always set by `toSafeJSON()`. */
 	readonly issuesTruncated?: boolean;
 }
+
+//#endregion
+
+//#region Headers
+
+/**
+ * A frozen copy of the names in {@link STATUS_ERROR_HEADERS} whose value is a
+ * string. Each is read once, in a guard: a getter that throws drops that header.
+ */
+const copyErrorHeaders = (given: FetcherErrorHeaders): FetcherErrorHeaders => {
+	const copy: { [Name in StatusErrorHeaderName]?: string } = {};
+	for (const name of STATUS_ERROR_HEADERS) {
+		let value: unknown;
+		try {
+			value = given[name];
+		} catch {
+			continue;
+		}
+		if (typeof value === "string") copy[name] = value;
+	}
+	return Object.freeze(copy);
+};
 
 //#endregion
 
@@ -362,6 +417,7 @@ const copyBodyFree = (error: FetcherError, copying: Set<FetcherError>): FetcherE
 				received: error.received,
 				source: error.source,
 				location: error.location,
+				headers: error.headers,
 			},
 		),
 	);
@@ -565,6 +621,14 @@ export class FetcherError extends Error {
 	public readonly received?: number;
 	public readonly source?: FetcherErrorSizeSource;
 	public readonly location?: string;
+	/**
+	 * On a `status` failure the fetcher builds: the response's headers named in
+	 * {@link STATUS_ERROR_HEADERS}, frozen, and an empty object when it carried
+	 * none of them. A `304` answering a conditional request keeps its `etag` and
+	 * `last-modified` here. `location` and every URL in `link` are redacted as
+	 * {@link url} is. {@link toSafeJSON} leaves them out.
+	 */
+	public readonly headers?: FetcherErrorHeaders;
 
 	constructor(
 		message: string,
@@ -613,13 +677,17 @@ export class FetcherError extends Error {
 		if (metadata?.location !== undefined) {
 			this.location = metadata.location;
 		}
+		if (metadata?.headers !== undefined) {
+			this.headers = copyErrorHeaders(metadata.headers);
+		}
 		Object.setPrototypeOf(this, FetcherError.prototype);
 	}
 
 	/**
 	 * The failure as a plain object for logging, without any response body text.
 	 * `responseData`, `bodyExcerpt`, `cause` (which can be another failure with a
-	 * body) and `abortReason` (the caller's own value) are left out, and the
+	 * body), `abortReason` (the caller's own value) and `headers` (whose URLs can
+	 * carry more than the redacted query names) are left out, and the
 	 * message of a `status` or `parse` failure, which quotes the body, is rebuilt
 	 * from its status and content type. Every other kind keeps its message: the
 	 * fetcher builds those without body text (a `FetcherError` a custom client

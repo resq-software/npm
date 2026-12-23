@@ -32,11 +32,15 @@ import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js"
 import {
 	asBodyFree,
 	FetcherError,
+	type FetcherErrorHeaders,
 	FetcherValidationError,
 	parseMessage,
 	statusMessage,
 	VALIDATION_FAILED_MESSAGE,
+	STATUS_ERROR_HEADERS,
+	type StatusErrorHeaderName,
 } from "./errors.js";
+import { redactLinkHeader, redactUrlWithPatterns } from "./observability.js";
 import type { ResponseType, ValidationMode } from "./options.js";
 import { releaseBody } from "./redirect.js";
 import { resolveTraceId } from "./tracing.js";
@@ -114,7 +118,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
  *
  * @internal
  */
-export interface BodyLimits {
+export interface ResponseReading {
 	/** `maxErrorBodyChars`: cap for upstream text kept on an error. */
 	readonly maxBodyChars: number;
 	/** `maxResponseBytes`: a larger `2xx` body fails as `too-large`. */
@@ -128,7 +132,33 @@ export interface BodyLimits {
 	readonly bodyFreeMessages: boolean;
 	/** `responseType`: how a `2xx` body is read; a non-2xx body is read as before. */
 	readonly responseType: ResponseType;
+	/** The call's redacted query names, for the URLs a status failure's headers hold. */
+	readonly redactedQueryNames: ReadonlyArray<string | RegExp>;
 }
+
+/**
+ * A status failure's headers: each name in {@link STATUS_ERROR_HEADERS} the
+ * response carried (Effect's headers are lowercase-keyed, so names match
+ * ignoring case), with `location` and the URLs in `link` redacted as the
+ * request URL is.
+ */
+const statusErrorHeaders = (
+	headers: HttpHeaders.Headers,
+	redactedNames: ReadonlyArray<string | RegExp>,
+): FetcherErrorHeaders => {
+	const kept: { [Name in StatusErrorHeaderName]?: string } = {};
+	for (const name of STATUS_ERROR_HEADERS) {
+		const value = Option.getOrUndefined(HttpHeaders.get(headers, name));
+		if (value === undefined) continue;
+		kept[name] =
+			name === "location"
+				? redactUrlWithPatterns(value, redactedNames)
+				: name === "link"
+					? redactLinkHeader(value, redactedNames)
+					: value;
+	}
+	return kept;
+};
 
 /** JSON as Effect's `json` reads it: an empty body is `null`. Throws when it is not JSON. */
 const parseJson = (text: string): unknown => (text === "" ? null : JSON.parse(text));
@@ -209,7 +239,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 	url: string,
 	attempt: number,
 	retryAfterMs: number | undefined,
-	limits: BodyLimits,
+	limits: ResponseReading,
 ): Effect.fn.Return<unknown, FetcherError> {
 	const { maxBodyChars } = limits;
 	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
@@ -247,6 +277,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 				retryAfterMs,
 				kind: "status",
 				bodyExcerpt,
+				headers: statusErrorHeaders(response.headers, limits.redactedQueryNames),
 			}),
 		);
 	}

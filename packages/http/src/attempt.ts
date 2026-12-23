@@ -354,6 +354,7 @@ const attemptOnce = <T>(
 							maxErrorBodyBytes: plan.maxErrorBodyBytes,
 							bodyFreeMessages: plan.bodyFreeMessages,
 							responseType: plan.responseType,
+							redactedQueryNames: plan.redactedQueryNames,
 						});
 						// Read once the body is: `toWeb` stops a collected wrapper from
 						// aborting its request, which the attempt's scope does anyway.
