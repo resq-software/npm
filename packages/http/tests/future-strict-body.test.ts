@@ -508,6 +508,70 @@ describe("future.strictBody: object bodies", () => {
 	});
 
 	it.each([
+		["an object", "json", () => ({ id: 7 })],
+		["an object", "text", () => ({ id: 7 })],
+		["an array", "json", () => [1, 2]],
+		["an array", "text", () => [1, 2]],
+	] as const)(
+		'refuses %s whose prototype read throws only the first time, with bodyType "%s"',
+		async (_label, bodyType, target) => {
+			const trapError = new Error("no prototype the first time");
+			let reads = 0;
+			const body = new Proxy(target(), {
+				getPrototypeOf: (inner) => {
+					reads += 1;
+					if (reads === 1) throw trapError;
+					return Reflect.getPrototypeOf(inner);
+				},
+			});
+
+			const { exit, sent } = await send("POST", body, { bodyType, future: ON });
+
+			const error = failureOf(exit);
+			expect(error).toMatchObject({ kind: "rejected", reason: "body-encoding", attempt: 1 });
+			expect(error.cause).toBe(trapError);
+			expect(sent).toEqual([]);
+			expect(reads).toBe(1);
+		},
+	);
+
+	it("reads a body's prototype once to check it", () => {
+		let reads = 0;
+		const body = new Proxy(
+			{ id: 7 },
+			{
+				getPrototypeOf: (inner) => {
+					reads += 1;
+					return Reflect.getPrototypeOf(inner);
+				},
+			},
+		);
+
+		const encoded = encodeRequest(
+			"POST",
+			"https://api.test/x",
+			body as EncodableBody,
+			"json",
+			true,
+		);
+
+		expect(encoded._tag).toBe("Encoded");
+		// One read to check it; the encoder's own FormData test reads it once more.
+		expect(reads).toBe(2);
+	});
+
+	it("still sends a FormData subclass's instance as a FormData", () => {
+		class Form extends FormData {}
+		const form = new Form();
+		form.set("note", "kept");
+
+		const encoded = encodeRequest("POST", "https://api.test/x", form, "json", true);
+
+		expect(encoded._tag).toBe("Encoded");
+		expect(encoded._tag === "Encoded" ? encoded.request.body._tag : undefined).toBe("FormData");
+	});
+
+	it.each([
 		["an object", "json", () => ({ id: 7 }), '{"id":7}'],
 		["an object", "text", () => ({ id: 7 }), '{"id":7}'],
 		["an array", "json", () => [1, 2], "[1,2]"],

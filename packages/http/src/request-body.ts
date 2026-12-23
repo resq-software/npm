@@ -194,9 +194,11 @@ const encodeBody = (
  * instance. JSON would turn it into something the caller did not mean (`{}`, a
  * date string, its own fields). Only the body itself is checked. `undefined` to
  * encode it as usual. A body whose prototype cannot be read (a revoked `Proxy`,
- * or one whose `getPrototypeOf` trap throws) is refused as `body-encoding` with
- * the thrown error as `cause`, the way the encoder reports a body it cannot
- * read, rather than sent unchecked.
+ * or one whose `getPrototypeOf` trap throws, even only the first time) is
+ * refused as `body-encoding` with the thrown error as `cause`, the way the
+ * encoder reports a body it cannot read, rather than sent unchecked. The
+ * prototype is read once, here, and everything is decided from that one read,
+ * so no helper can swallow its error and read again.
  */
 const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest | undefined => {
 	if (bodyType !== "json" && bodyType !== "text") return undefined;
@@ -208,10 +210,11 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
 	// `EncodableBody` has no function or symbol, but a JavaScript caller can pass one.
 	const kind: string = typeof body;
 	if (kind === "function" || kind === "symbol") return mismatch;
-	if (typeof body !== "object" || body === null || isFormData(body)) return undefined;
+	if (typeof body !== "object" || body === null) return undefined;
 	let plain: boolean;
 	try {
-		plain = isSendableAsJson(body);
+		const proto: unknown = Object.getPrototypeOf(body);
+		plain = isFormDataPrototype(proto) || isSendableAsJson(body, proto);
 	} catch (cause) {
 		return {
 			_tag: "Refused",
@@ -230,17 +233,35 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
  */
 const OWN_OBJECT_PROTOTYPE: object = Object.prototype;
 
+/** `Object.prototype.isPrototypeOf`, taken when the module loads. */
+const isPrototypeOf: (this: object, value: object) => boolean = Object.prototype.isPrototypeOf;
+
 /**
- * Whether `future.strictBody` lets `"json"` or `"text"` send `body`: an array,
- * or a plain object (no prototype, or `Object.prototype` of some realm). This
- * realm's `Object.prototype` is recognised by identity, whatever its
- * `constructor` property now holds; another realm's by
- * {@link isRealmObjectPrototype}. The prototype is read first, so a trap that
- * throws fails the call even for an array, whose `Array.isArray` would not run
- * it. Throws when a trap does.
+ * Whether an object whose prototype is `proto` is a `FormData` of this realm,
+ * as `instanceof FormData` decides: `FormData.prototype` is `proto` or on its
+ * chain. Taking the prototype already read, rather than the body, means the
+ * body's own `getPrototypeOf` trap is not run again. Throws when a trap further
+ * up the chain does.
  */
-const isSendableAsJson = (body: object): boolean => {
-	const proto: unknown = Object.getPrototypeOf(body);
+const isFormDataPrototype = (proto: unknown): boolean => {
+	if (typeof FormData !== "function" || typeof proto !== "object" || proto === null) {
+		return false;
+	}
+	const formData: object = FormData.prototype;
+	return proto === formData || isPrototypeOf.call(formData, proto);
+};
+
+/**
+ * Whether `future.strictBody` lets `"json"` or `"text"` send `body`, whose
+ * prototype `proto` the caller has read: an array, or a plain object (no
+ * prototype, or `Object.prototype` of some realm). This realm's
+ * `Object.prototype` is recognised by identity, whatever its `constructor`
+ * property now holds; another realm's by {@link isRealmObjectPrototype}. The
+ * caller reads the prototype first, so a trap that throws fails the call even
+ * for an array, whose `Array.isArray` would not run it. Throws when a trap
+ * does.
+ */
+const isSendableAsJson = (body: object, proto: unknown): boolean => {
 	if (Array.isArray(body)) return true;
 	return (
 		proto === null ||
