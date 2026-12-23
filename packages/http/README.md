@@ -66,22 +66,24 @@ URL resolution: absolute URLs are used as-is; relative paths are joined to `opti
 
 Nothing is read when the effect is built. The base URL, the environment and any `baseUrl` function are resolved each time the effect runs, so the effect is safe to build at module load and in runtimes without `process` (edge, workers, browsers).
 
+Each run reads the numeric options (`retries`, `deadline`, `timeout`, `maxResponseBytes`, ...) and `retryJitter` once, before it calls a `baseUrl` function, and uses what it read. A `baseUrl` function that changes them affects the next run, not the current one.
+
 ### FetcherOptions
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `retries` | `number` | `0` | Retry count on failure (integer, or `Infinity` bounded by `deadline` / `retryOn`) |
+| `retries` | `number` | `0` | Retry count on failure (integer, or `Infinity` bounded by `deadline` / `retryOn`; under `future.boundedDefaults`, `Infinity` needs a finite `deadline`) |
 | `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff); must be finite |
-| `maxRetryDelay` | `number` | `Infinity` | Most milliseconds the computed backoff may reach; never applied to `Retry-After` |
-| `retryJitter` | `"none" \| "full"` | `"none"` | `"full"` waits a random share of the capped backoff, drawn from Effect's `Random` |
+| `maxRetryDelay` | `number` | `Infinity` (`30000` under `future.boundedDefaults`) | Most milliseconds the computed backoff may reach; never applied to `Retry-After` |
+| `retryJitter` | `"none" \| "full"` | `"none"` (`"full"` under `future.boundedDefaults`) | `"full"` waits a random share of the capped backoff, drawn from Effect's `Random` |
 | `retryOn` | `(context: RetryContext) => boolean` | -- | Replaces the built-in retry rule; receives its verdict as `retryableByDefault` (see [Retry Behavior](#retry-behavior)) |
 | `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers, body and redirects; `Infinity` for none |
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
 | `respectRetryAfter` | `boolean` | `true` | Honours `Retry-After` headers (seconds or HTTP-date) on `429`/`503` responses, and on every status 4.0's rule retries under `future.strictRetry` |
 | `maxRetryAfter` | `number` | `60000` | Longest `Retry-After` (ms) that is waited out; a longer one fails fast instead of sleeping |
 | `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in a non-2xx error message, in `bodyExcerpt`, and in `responseData.responseText` of an unparseable 2xx body (`Infinity` keeps all) |
-| `maxResponseBytes` | `number` | `Infinity` | Most bytes of a `2xx` body read; a larger body is cancelled and fails as `too-large` (see [Response size limits](#response-size-limits)) |
-| `maxErrorBodyBytes` | `number` | `Infinity` | Most bytes of a non-2xx body read for the error; the rest is cancelled and the call still fails as the status (see [Response size limits](#response-size-limits)) |
+| `maxResponseBytes` | `number` | `Infinity` (10 MiB under `future.boundedDefaults`) | Most bytes of a `2xx` body read; a larger body is cancelled and fails as `too-large` (see [Response size limits](#response-size-limits)) |
+| `maxErrorBodyBytes` | `number` | `Infinity` (64 KiB under `future.boundedDefaults`) | Most bytes of a non-2xx body read for the error; the rest is cancelled and the call still fails as the status (see [Response size limits](#response-size-limits)) |
 | `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults |
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
@@ -91,7 +93,7 @@ Nothing is read when the effect is built. The base URL, the environment and any 
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
 | `tracing` | `{ clientSpan?: boolean }` | `{ clientSpan: true }` | `clientSpan: false` turns off Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
-| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
+| `future` | `{ strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean }` | `{}` | Opt-ins to 4.0 behaviour, each off by default (see [Opting into 4.0](#opting-into-40)) |
 | `onError` | `(error: unknown) => void` | -- | Error callback, also fired for pre-flight failures (invalid option, base URL or URL, host filter rejection, body encoding). Called synchronously and never awaited, so a rejection from an `async` callback goes unhandled: catch inside it. Under `future.terminalOnError` it fires once per failed call and follows the [hook rules](#retry-hooks) instead (see [Opting into 4.0](#opting-into-40)) |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
 | `onRetry` | `({ attempt, nextAttempt, delayMs, error }) => FetcherHookResult` | -- | Observes every retry, before its wait (see [Retry hooks](#retry-hooks)) |
@@ -218,7 +220,7 @@ controller.abort("user left the page"); // users rejects with a FetcherError of 
 
 ### Response size limits
 
-By default the fetcher reads a whole body, whatever its size. Two options bound that, counting bytes as they arrive:
+By default the fetcher reads a whole body, whatever its size (under `future.boundedDefaults`, at most 10 MiB of a `2xx` body and 64 KiB of an error body; see [Opting into 4.0](#opting-into-40)). Two options bound that, counting bytes as they arrive:
 
 ```ts
 const report = fetcher<Report>("https://api.example.com/report", "GET", {
@@ -232,7 +234,7 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 - Bytes are counted after any decompression the `HttpClient` does, so a small compressed download cannot expand past the limit. A `Content-Length` above `maxResponseBytes` fails before a byte is read, unless the body is compressed (the header then counts encoded bytes) or the header is not one plain number.
 - A response with no body (a `HEAD` response, `204`, `205`, `304`) reads as empty under any limit, `0` included.
 - Both accept a non-negative integer, or `Infinity` (the default). Anything else fails pre-flight as `rejected` with reason `invalid-option`.
-- With neither option set, bodies are read whole and parsed as before.
+- With neither option set, bodies are read whole and parsed as before (without `future.boundedDefaults`; under it, the 10 MiB and 64 KiB defaults apply).
 
 ### Opting into 4.0
 
@@ -242,7 +244,13 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 post("https://api.example.com/payments", payment, {
   retries: 3,
   idempotencyKey: true,
-  future: { strictRetry: true, terminalOnError: true, bodyFreeMessages: true, strictBody: true },
+  future: {
+    strictRetry: true,
+    terminalOnError: true,
+    bodyFreeMessages: true,
+    strictBody: true,
+    boundedDefaults: true,
+  },
 });
 ```
 
@@ -254,6 +262,7 @@ The option is checked and read once, before anything is sent. Anything but an ob
 | `terminalOnError` | `onError` fires once per failed call and follows the hook rules; a throw from `retryOn` is isolated |
 | `bodyFreeMessages` | No upstream body text in error messages or in `JSON.stringify(error)`; the body stays on `responseData` and `bodyExcerpt` |
 | `strictBody` | A body is sent as written or refused: `null` is sent, a `GET`/`HEAD` body is refused, a `DELETE`/`OPTIONS` body is sent, an object JSON would mangle (or a function or symbol) is refused |
+| `boundedDefaults` | Bounded defaults: 10 MiB `2xx` bodies, 64 KiB error bodies, full jitter, a 30-second backoff cap, and no `retries: Infinity` without a finite `deadline` |
 
 **`strictRetry`** replaces the built-in retry rule with 4.0's:
 
@@ -285,6 +294,13 @@ The option is checked and read once, before anything is sent. Anything but an ob
 - **A `GET` or `HEAD` body is refused** with `body-not-allowed`, a `null` body included, rather than dropped. `fetch` itself refuses one.
 - **A `DELETE` or `OPTIONS` body is sent,** encoded as for any other method, rather than dropped.
 - **A body that would not be sent as written is refused.** With `bodyType` `"json"` or `"text"`, a function, a symbol, or an object that is not a plain object (of this realm, of any other realm whose `Object.prototype.constructor` is intact, or with no prototype), an array or a `FormData` of this realm fails with `body-type-mismatch`. That covers a `Blob`, `ArrayBuffer`, typed array, `URLSearchParams`, `ReadableStream`, `Date`, `Map` or class instance, which JSON would turn into `{}`, a date string or its own fields, and a `FormData` from another realm or a polyfill. Send those with `bodyType: "raw"` or `"urlencoded"`, or convert them first. Only the body itself is checked, not the values inside it. A body whose prototype cannot be read (a revoked `Proxy`, or a throwing `getPrototypeOf` trap) fails with `body-encoding`, its `cause` the thrown error.
+
+**`boundedDefaults`** applies 4.0's defaults, so a call is bounded unless you lift a bound on purpose. Each default applies only to an option you leave unset; any value you set, `Infinity` included, is used as it is:
+
+- **`maxResponseBytes` is 10 MiB** (10 485 760 bytes), so a larger `2xx` body fails as `too-large`. Raise it, or set `Infinity`, to read larger bodies.
+- **`maxErrorBodyBytes` is 64 KiB** (65 536 bytes), which only cuts an error body short: the call still fails as its status, and a longer body keeps its `bodyExcerpt` but has no parsed `responseData`.
+- **`retryJitter` is `"full"` and `maxRetryDelay` is 30 seconds.** Both apply to the computed backoff only, which is capped first and then jittered. A server's `Retry-After` is still honoured up to `maxRetryAfter`.
+- **`retries: Infinity` needs a finite `deadline`.** Without one (`deadline: Infinity` does not count) the call fails pre-flight as `rejected` with reason `invalid-option`, before anything is sent, so it cannot retry forever.
 
 ### Composing with Effect
 

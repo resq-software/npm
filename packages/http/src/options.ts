@@ -56,36 +56,60 @@ const NUMERIC_RULES = {
 /** The numeric options the fetcher validates. */
 export type NumericOptionName = keyof typeof NUMERIC_RULES;
 
+/** The numeric options as pre-flight validated them: each a number, or unset. */
+export type NumericOptions = Readonly<Partial<Record<NumericOptionName, number>>>;
+
 const describeRule = (rule: NumericRule): string =>
 	`a non-negative ${rule.integer ? "integer" : "number"}${rule.infinite ? " or Infinity" : ""}`;
 
 const describeValue = (value: unknown): string =>
 	typeof value === "number" ? String(value) : typeof value;
 
+/** Whether `value` is a number `rule` accepts. */
+const isAcceptedNumber = (value: unknown, rule: NumericRule): value is number =>
+	typeof value === "number" &&
+	!Number.isNaN(value) &&
+	value >= 0 &&
+	(Number.isFinite(value) ? !rule.integer || Number.isInteger(value) : rule.infinite);
+
+/** {@link readNumericOptions}'s result: the validated values, or why one was refused. */
+export type NumericRead =
+	| { readonly ok: true; readonly numbers: NumericOptions }
+	| { readonly ok: false; readonly message: string };
+
 /**
- * Finds the first numeric option whose value is not accepted.
+ * Reads and validates the numeric options in a fixed order, each read once, and
+ * stops at the first value that is not accepted, so a later option is never read
+ * (a getter there that throws cannot stand in for the refusal). The accepted
+ * values go into a frozen record that execution then uses instead of `options`:
+ * a getter, or a `baseUrl` function that changes `options` after pre-flight,
+ * cannot hand execution a value pre-flight did not check (a `retries: Infinity`
+ * it would have refused without a deadline, say). A getter that throws
+ * propagates, as it did when pre-flight read it directly.
  *
- * @param values - Option values as passed; `undefined` means "use the default".
- * @returns A message naming the option, what it accepts and what it got, or
- *   `undefined` when every value is valid.
+ * @param options - The options as passed; an option set to `undefined` is unset
+ *   and gets its default.
+ * @returns The record, or a message naming the first refused option, what it
+ *   accepts and what it got.
+ * @internal
  */
-export const findInvalidNumericOption = (
-	values: Readonly<Partial<Record<NumericOptionName, unknown>>>,
-): string | undefined => {
+export const readNumericOptions = (
+	options: Readonly<Partial<Record<NumericOptionName, unknown>>>,
+): NumericRead => {
+	const numbers: Partial<Record<NumericOptionName, number>> = {};
 	for (const name of Object.keys(NUMERIC_RULES) as NumericOptionName[]) {
-		const value = values[name];
+		const value = options[name];
 		if (value === undefined) continue;
 		const rule: NumericRule = NUMERIC_RULES[name];
-		const valid =
-			typeof value === "number" &&
-			!Number.isNaN(value) &&
-			value >= 0 &&
-			(Number.isFinite(value) ? !rule.integer || Number.isInteger(value) : rule.infinite);
-		if (!valid) {
-			return `Invalid option "${name}": expected ${describeRule(rule)}, got ${describeValue(value)}`;
+		if (!isAcceptedNumber(value, rule)) {
+			return {
+				ok: false,
+				message: `Invalid option "${name}": expected ${describeRule(rule)}, got ${describeValue(value)}`,
+			};
 		}
+		numbers[name] = value;
 	}
-	return undefined;
+	return { ok: true, numbers: Object.freeze(numbers) };
 };
 
 /** Longest string value quoted in full in an invalid-option message. */
@@ -260,12 +284,44 @@ export const resolveTracing = (options: {
  */
 export type ResolvedFuture = { readonly [Flag in keyof Required<FutureOptions>]: boolean };
 
+/**
+ * The defaults `future.boundedDefaults` gives the options it bounds, each used
+ * only when the option is left unset: 10 MiB for a `2xx` body, 64 KiB for an
+ * error body, full jitter, and a 30-second cap on the computed backoff.
+ *
+ * @internal
+ */
+export const BOUNDED_DEFAULTS = Object.freeze({
+	maxResponseBytes: 10 * 1024 * 1024,
+	maxErrorBodyBytes: 64 * 1024,
+	retryJitter: "full",
+	maxRetryDelay: 30_000,
+} as const);
+
+/**
+ * Under `future.boundedDefaults`, refuses `retries: Infinity` without a finite
+ * `deadline` (`deadline: Infinity` is no deadline), which could retry forever.
+ *
+ * @returns The `invalid-option` message, or `undefined` when the call is
+ *   bounded.
+ * @internal
+ */
+export const findUnboundedRetries = (options: {
+	readonly retries?: unknown;
+	readonly deadline?: unknown;
+}): string | undefined =>
+	options.retries === Number.POSITIVE_INFINITY &&
+	!(typeof options.deadline === "number" && Number.isFinite(options.deadline))
+		? 'Invalid option "retries": Infinity needs a finite "deadline" under future.boundedDefaults'
+		: undefined;
+
 /** Every flag off: the option left out, or an empty object. */
 const FUTURE_OFF: ResolvedFuture = Object.freeze({
 	strictRetry: false,
 	terminalOnError: false,
 	bodyFreeMessages: false,
 	strictBody: false,
+	boundedDefaults: false,
 });
 
 /**
@@ -278,6 +334,7 @@ const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
 	"terminalOnError",
 	"bodyFreeMessages",
 	"strictBody",
+	"boundedDefaults",
 ]);
 
 /** A refused flag value as the message names it: by type, never its text. */
@@ -356,6 +413,8 @@ export const resolveFuture = (options: {
 	if (!bodyFreeMessages.ok) return bodyFreeMessages;
 	const strictBody = readFlag(value, "strictBody", expected);
 	if (!strictBody.ok) return strictBody;
+	const boundedDefaults = readFlag(value, "boundedDefaults", expected);
+	if (!boundedDefaults.ok) return boundedDefaults;
 	return {
 		ok: true,
 		future: Object.freeze({
@@ -363,6 +422,7 @@ export const resolveFuture = (options: {
 			terminalOnError: terminalOnError.on,
 			bodyFreeMessages: bodyFreeMessages.on,
 			strictBody: strictBody.on,
+			boundedDefaults: boundedDefaults.on,
 		}),
 	};
 };

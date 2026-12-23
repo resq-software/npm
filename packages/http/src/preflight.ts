@@ -33,10 +33,12 @@ import {
 	type BodyType,
 	findInvalidHook,
 	findInvalidJitter,
-	findInvalidNumericOption,
+	type NumericOptions,
 	findInvalidSignal,
 	type ResolvedFuture,
 	resolveBodyType,
+	findUnboundedRetries,
+	readNumericOptions,
 	resolveFuture,
 	resolveTracing,
 	resolveValidationMode,
@@ -115,6 +117,17 @@ export type Preflight =
 			readonly clientSpan: boolean;
 			/** The 4.0 opt-ins, each read once from `future`. */
 			readonly future: ResolvedFuture;
+			/**
+			 * The numeric options (`retries`, `deadline`, `timeout`, ...), each read
+			 * once and validated here; execution uses these, not `options`, so what
+			 * runs is what pre-flight checked.
+			 */
+			readonly numbers: NumericOptions;
+			/**
+			 * `retryJitter`, read once and validated here, like {@link numbers};
+			 * `undefined` when unset.
+			 */
+			readonly retryJitter: FetcherOptions["retryJitter"];
 	  }
 	| {
 			readonly _tag: "Rejected";
@@ -206,9 +219,16 @@ const checkPreflight = (
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
 
+	// The numeric options, then `retryJitter`: each read once, in this order, up
+	// to the first refusal; execution uses these values, not `options`.
+	const numeric = readNumericOptions(options);
+	if (!numeric.ok) {
+		return rejectPreflight(numeric.message, safeInput, "invalid-option");
+	}
+	const { numbers } = numeric;
+	const { retryJitter } = options;
 	const invalidOption =
-		findInvalidNumericOption(options) ??
-		findInvalidJitter(options.retryJitter) ??
+		findInvalidJitter(retryJitter) ??
 		findInvalidSignal(options.signal) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
 		findInvalidHook("onRetry", options.onRetry) ??
@@ -234,6 +254,10 @@ const checkPreflight = (
 	}
 	if (!future.ok) {
 		return rejectPreflight(future.message, safeInput, "invalid-option");
+	}
+	const unbounded = future.future.boundedDefaults ? findUnboundedRetries(numbers) : undefined;
+	if (unbounded !== undefined) {
+		return rejectPreflight(unbounded, safeInput, "invalid-option");
 	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
@@ -306,6 +330,9 @@ const checkPreflight = (
 		bodyType: body.bodyType,
 		clientSpan: tracing.clientSpan,
 		future: future.future,
+		numbers,
+		// `findInvalidJitter` accepted it above: "none", "full" or unset.
+		retryJitter,
 	};
 };
 
