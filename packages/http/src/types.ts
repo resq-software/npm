@@ -461,7 +461,8 @@ export interface FetcherOptions<T = unknown> {
 	 * How the call is traced. `{ clientSpan: false }` turns off Effect's own
 	 * `HttpClient` span, whose exit holds the raw response, and makes the package
 	 * write the trace headers from its own span instead. Checked and read once in
-	 * pre-flight: any other value, an unknown key or a getter that throws fails
+	 * pre-flight: any other value, an unknown key (own or inherited, so a class
+	 * may hold nothing but `clientSpan`) or a getter that throws fails
 	 * with `invalid-option`. See {@link TracingOptions}.
 	 */
 	tracing?: TracingOptions;

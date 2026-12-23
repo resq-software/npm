@@ -22,6 +22,7 @@
 
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { runInNewContext } from "node:vm";
 import { Cause, Effect, Exit, Layer, Option, Tracer } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -304,6 +305,141 @@ describe("tracing option: checked and read once in pre-flight", () => {
 		expect(clientSpanReads).toBe(1);
 		expect(client.requests).toHaveLength(3);
 		expect(effectClientSpansOf(tracer.spans)).toEqual([]);
+	});
+
+	describe("keys it cannot list with Object.keys", () => {
+		const refusal = async (tracing: unknown): Promise<string> => {
+			const client = recordingClient();
+			const error = failureOf(
+				await run(
+					get(`${BASE}/orders`, { tracing: tracing as FetcherOptions["tracing"] }),
+					client.layer,
+				),
+			);
+			expect(error.reason).toBe("invalid-option");
+			expect(client.requests).toEqual([]);
+			return error.message;
+		};
+
+		it("refuses a misspelt getter on a class, without calling it", async () => {
+			let calls = 0;
+			class Settings {
+				get clientspan(): boolean {
+					calls++;
+					throw new Error(SECRET);
+				}
+			}
+
+			expect(await refusal(new Settings())).toBe(
+				`${expected}, got an object with the unknown key "clientspan"`,
+			);
+			expect(calls).toBe(0);
+		});
+
+		it("refuses a misspelt key that is not enumerable", async () => {
+			const tracing = Object.defineProperty({}, "clientspan", { value: false, enumerable: false });
+
+			expect(await refusal(tracing)).toBe(
+				`${expected}, got an object with the unknown key "clientspan"`,
+			);
+		});
+
+		it("refuses a misspelt key inherited from a plain prototype", async () => {
+			expect(await refusal(Object.create({ clientspan: false }))).toBe(
+				`${expected}, got an object with the unknown key "clientspan"`,
+			);
+		});
+
+		it("refuses a misspelt key on a null-prototype root", async () => {
+			const root = Object.assign(Object.create(null), { clientspan: false });
+
+			expect(await refusal(Object.create(root))).toBe(
+				`${expected}, got an object with the unknown key "clientspan"`,
+			);
+		});
+
+		it("refuses a method a settings class adds, even one Object.prototype also has", async () => {
+			class Settings {
+				readonly clientSpan = false;
+				toString(): string {
+					return "off";
+				}
+			}
+
+			expect(await refusal(new Settings())).toBe(
+				`${expected}, got an object with the unknown key "toString"`,
+			);
+		});
+
+		it("refuses a key Object.prototype has on an object with no prototype of its own", async () => {
+			const tracing = Object.assign(Object.create(null), { clientSpan: false, valueOf: 1 });
+
+			expect(await refusal(tracing)).toBe(
+				`${expected}, got an object with the unknown key "valueOf"`,
+			);
+		});
+
+		it("walks a chain of up to 32 prototypes and refuses a longer one", async () => {
+			const chain = (length: number): object => {
+				let current: object = { clientSpan: false };
+				for (let i = 0; i < length; i++) current = Object.create(current);
+				return current;
+			};
+			const tracer = recordingTracer();
+
+			const exit = await run(
+				get(`${BASE}/orders`, { tracing: chain(31) as FetcherOptions["tracing"] }),
+				recordingClient().layer,
+				tracer.layer,
+			);
+
+			expect(Exit.isSuccess(exit)).toBe(true);
+			expect(effectClientSpansOf(tracer.spans)).toEqual([]);
+			expect(await refusal(chain(33))).toBe(`${expected}, got an object whose keys cannot be read`);
+		});
+
+		it("refuses an object whose prototype cannot be read", async () => {
+			const tracing = new Proxy(
+				{},
+				{
+					getPrototypeOf() {
+						throw new Error(SECRET);
+					},
+				},
+			);
+
+			const message = await refusal(tracing);
+			expect(message).toBe(`${expected}, got an object whose keys cannot be read`);
+		});
+
+		it("refuses an endless prototype chain instead of walking it forever", async () => {
+			const endless = (): object => new Proxy({}, { getPrototypeOf: () => endless() });
+
+			expect(await refusal(endless())).toBe(`${expected}, got an object whose keys cannot be read`);
+		});
+
+		it("accepts a getter a subclass inherits, a null-prototype object, symbol keys and an object from another realm", async () => {
+			class Base {
+				get clientSpan(): boolean {
+					return false;
+				}
+			}
+			class Sub extends Base {}
+			const nullPrototype = Object.assign(Object.create(null), { clientSpan: false });
+			const withSymbol = { clientSpan: false, [Symbol.toStringTag]: "Tracing" };
+			const otherRealm: unknown = runInNewContext("({ clientSpan: false })");
+
+			for (const tracing of [new Sub(), nullPrototype, withSymbol, otherRealm]) {
+				const tracer = recordingTracer();
+				const exit = await run(
+					get(`${BASE}/orders`, { tracing: tracing as FetcherOptions["tracing"] }),
+					recordingClient().layer,
+					tracer.layer,
+				);
+				expect(Exit.isSuccess(exit)).toBe(true);
+				expect(effectClientSpansOf(tracer.spans)).toEqual([]);
+			}
+		});
 	});
 
 	it("accepts an empty object, clientSpan true and a getter on a prototype", async () => {
