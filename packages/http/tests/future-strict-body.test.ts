@@ -150,6 +150,25 @@ const NOT_PLAIN: ReadonlyArray<readonly [string, () => object]> = [
 	["a class instance", () => new Order()],
 	["an Error", () => new Error(MARKER)],
 	["a boxed string", () => Object(MARKER) as object],
+	[
+		"a null-rooted class instance",
+		() =>
+			runInNewContext(
+				"new (class extends null { constructor() { return Object.assign(Object.create(new.target.prototype), { note }); } })()",
+				{ note: MARKER },
+			) as object,
+	],
+	[
+		"an object inheriting from a null-prototype object",
+		() => Object.create(Object.assign(Object.create(null) as object, { note: MARKER })) as object,
+	],
+	[
+		"an object whose prototype claims Object as its constructor",
+		() =>
+			Object.create(
+				Object.assign(Object.create(null) as object, { constructor: Object, note: MARKER }),
+			) as object,
+	],
 ];
 
 //#endregion
@@ -487,18 +506,20 @@ describe("future.strictBody: object bodies", () => {
 		expect(sent).toEqual([]);
 	});
 
-	it.each(["json", "text"] as const)(
-		'refuses a body whose prototype cannot be read with bodyType "%s", rather than sending it unchecked',
-		async (bodyType) => {
+	it.each([
+		["an object", "json", () => ({ id: 7 }), '{"id":7}'],
+		["an object", "text", () => ({ id: 7 }), '{"id":7}'],
+		["an array", "json", () => [1, 2], "[1,2]"],
+		["an array", "text", () => [1, 2], "[1,2]"],
+	] as const)(
+		'refuses %s whose prototype cannot be read with bodyType "%s", rather than sending it unchecked',
+		async (_label, bodyType, target, sentWithoutFlag) => {
 			const trapError = new Error("no prototype for you");
-			const body = new Proxy(
-				{ id: 7 },
-				{
-					getPrototypeOf: () => {
-						throw trapError;
-					},
+			const body = new Proxy(target(), {
+				getPrototypeOf: () => {
+					throw trapError;
 				},
-			);
+			});
 
 			const on = await send("POST", body, { bodyType, future: ON });
 			const off = await send("POST", body, { bodyType });
@@ -511,7 +532,7 @@ describe("future.strictBody: object bodies", () => {
 			expect(error.cause).toBe(trapError);
 			expect(on.sent).toEqual([]);
 			expectSucceeded(off.exit);
-			expect(off.sent[0]?.text).toBe('{"id":7}');
+			expect(off.sent[0]?.text).toBe(sentWithoutFlag);
 		},
 	);
 

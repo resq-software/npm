@@ -211,7 +211,7 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
 	if (typeof body !== "object" || body === null || isFormData(body)) return undefined;
 	let plain: boolean;
 	try {
-		plain = Array.isArray(body) || isPlainRecord(body);
+		plain = isSendableAsJson(body);
 	} catch (cause) {
 		return {
 			_tag: "Refused",
@@ -221,6 +221,38 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
 		};
 	}
 	return plain ? undefined : mismatch;
+};
+
+/**
+ * Whether `future.strictBody` lets `"json"` or `"text"` send `body`: an array,
+ * or a plain object (no prototype, or `Object.prototype` of some realm). The
+ * prototype is read first, so a trap that throws fails the call even for an
+ * array, whose `Array.isArray` would not run it. Throws when a trap does.
+ */
+const isSendableAsJson = (body: object): boolean => {
+	const proto: unknown = Object.getPrototypeOf(body);
+	if (Array.isArray(body)) return true;
+	return proto === null || (typeof proto === "object" && isRealmObjectPrototype(proto));
+};
+
+/** The source text engines give the built-in `Object` constructor. */
+const NATIVE_OBJECT_SOURCE = /^function Object\(\) \{\s*\[native code\]\s*\}$/;
+
+/**
+ * Whether `proto` is `Object.prototype` of some realm: its own `constructor` is
+ * that realm's built-in `Object`, whose `prototype` is `proto`. Nothing else
+ * passes, so this also means a root prototype. A null-rooted class
+ * (`class C extends null`) has a root prototype too, but its constructor is the
+ * class, so its instances are not plain. Read through property descriptors, so
+ * no getter runs; a trap that throws propagates.
+ */
+const isRealmObjectPrototype = (proto: object): boolean => {
+	const constructor: unknown = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+	if (typeof constructor !== "function") return false;
+	return (
+		Object.getOwnPropertyDescriptor(constructor, "prototype")?.value === proto &&
+		NATIVE_OBJECT_SOURCE.test(Function.prototype.toString.call(constructor))
+	);
 };
 
 /** `application/x-www-form-urlencoded`, the content type of a URL-encoded body. */
