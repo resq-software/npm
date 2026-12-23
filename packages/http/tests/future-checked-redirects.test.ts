@@ -514,6 +514,69 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 		},
 	);
 
+	/** Options that make the fetcher follow redirects itself without the flag. */
+	const followingWithoutTheFlag = [
+		["host lists", { allowedHosts: ["api.test"] }],
+		["origin-scoped headers", { originHeaders: { [ORIGIN]: { "x-origin": "1" } } }],
+		["an idempotency key", { idempotencyKey: "key-1" }],
+	] as const satisfies ReadonlyArray<readonly [string, FetcherOptions<unknown>]>;
+
+	describe.each(followingWithoutTheFlag)("with %s", (_name, options) => {
+		it.each(["error", "manual"] as const)(
+			"replaces redirect: %s and follows without the flag",
+			async (redirectMode) => {
+				const { exit, seen } = await runWith(startTo("/landing"), options, {
+					redirect: redirectMode,
+				});
+
+				expect(valueOf(exit)).toEqual({ ok: true });
+				expect(seen.map((entry) => entry.redirect)).toEqual(["manual", "manual"]);
+			},
+		);
+
+		it.each(["error", "manual"] as const)(
+			"leaves redirect: %s to the transport under the flag, which does not follow",
+			async (redirectMode) => {
+				const { exit, seen } = await runWith(
+					startTo("/landing"),
+					{ ...options, future: ON },
+					{ redirect: redirectMode },
+				);
+
+				expect(failureOf(exit)).toMatchObject({ kind: "status", status: 302 });
+				expect(seen.map((entry) => entry.redirect)).toEqual([redirectMode]);
+			},
+		);
+
+		it("still prepares the first request under the flag", async () => {
+			const { seen } = await runWith(
+				startTo("/landing"),
+				{ ...options, future: ON },
+				{ redirect: "manual" },
+			);
+
+			expect(seen).toHaveLength(1);
+			const [first] = seen;
+			if ("originHeaders" in options) {
+				expect(first?.request.headers["x-origin"]).toBe("1");
+			}
+			if ("idempotencyKey" in options) {
+				expect(first?.request.headers["idempotency-key"]).toBe("key-1");
+			}
+		});
+	});
+
+	it("still checks the first request against the host lists under the flag", async () => {
+		const { exit, seen } = await runWith(
+			startTo("/landing"),
+			{ blockedHosts: ["api.test"], future: ON },
+			{ redirect: "manual" },
+		);
+
+		expect(failureOf(exit)).toMatchObject({ kind: "rejected", reason: "host-blocked" });
+		expect(seen).toHaveLength(0);
+	});
+
 	it("redacts the RequestInit headers it moves onto the request", async () => {
 		const { exit, seen } = await runWith(
 			startTo("/landing"),
@@ -786,6 +849,26 @@ describe("future.checkedRedirects: over a real socket with the fetch client", ()
 		expect(error).toMatchObject({ kind: "rejected", reason: "redirect-limit", status: 302 });
 		expect(error.location).toBe(`http://127.0.0.1:${port}/loop3`);
 		expect(hits).toBe(3);
+	});
+
+	it("leaves a redirect to fetch under redirect: error, which fails it as a retried transport failure", async () => {
+		const exit = await Effect.runPromise(
+			Effect.exit(
+				call(`http://127.0.0.1:${port}/start`, {
+					allowedHosts: ["127.0.0.1"],
+					future: ON,
+					retries: 1,
+					retryDelay: 1,
+				}).pipe(
+					Effect.provide(FetchHttpClient.layer),
+					Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+				),
+			),
+		);
+
+		expect(failureOf(exit)).toMatchObject({ kind: "transport", attempt: 2 });
+		// One request per attempt: neither fetch nor the fetcher followed the hop.
+		expect(hits).toBe(2);
 	});
 
 	it("leaves the loop to fetch without the flag, which retries it", async () => {
