@@ -39,6 +39,7 @@ import { type CallBody, encodeRequest } from "./request-body.js";
 import {
 	type AbortWatch,
 	type AttemptFailure,
+	type CallProgress,
 	DEFAULT_MAX_RETRY_AFTER_MS,
 	type RetryPolicy,
 	type RunState,
@@ -71,6 +72,8 @@ const readAbortReason = (signal: AbortSignal): unknown => {
  *
  * @param redactedQueryNames - Names redacted wherever the call reports its URL
  *   (see `currentQueryRedactionNames`); the same list pre-flight used.
+ * @param progress - Where the retry loop records its attempts and deadline,
+ *   for the run's `onSettled`.
  * @internal
  */
 export const executeFetch = <T>(
@@ -79,6 +82,7 @@ export const executeFetch = <T>(
 	options: FetcherOptions<T>,
 	body: CallBody,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
+	progress?: CallProgress,
 ): Effect.Effect<
 	FetcherResponse<T>,
 	FetcherError | FetcherValidationError,
@@ -105,6 +109,7 @@ export const executeFetch = <T>(
 	const retryJitter = preflight.retryJitter ?? (bounded ? BOUNDED_DEFAULTS.retryJitter : "none");
 	const {
 		onError,
+		onAttempt,
 		onAttemptError,
 		onRetry,
 		respectRetryAfter = true,
@@ -345,6 +350,10 @@ export const executeFetch = <T>(
 				{
 					onAttemptError,
 					onRetry,
+					...(onAttempt === undefined
+						? {}
+						: { onAttempt: (attempt: number) => onAttempt({ attempt, method, url: safeUrl }) }),
+					...(progress === undefined ? {} : { progress }),
 					// Under `future.terminalOnError` the run calls `onError` itself, as a
 					// hook bounded by the deadline and the signal.
 					...(future.terminalOnError && onError !== undefined ? { onError } : {}),

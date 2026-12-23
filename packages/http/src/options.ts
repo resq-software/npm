@@ -46,6 +46,8 @@ export const OPTION_NAMES = Object.keys({
 	onError: true,
 	onAttemptError: true,
 	onRetry: true,
+	onAttempt: true,
+	onSettled: true,
 	timeout: true,
 	deadline: true,
 	respectRetryAfter: true,
@@ -773,7 +775,7 @@ export const findInvalidSignal = (signal: unknown): string | undefined =>
  *   value is absent or a function.
  */
 export const findInvalidHook = (
-	name: "onAttemptError" | "onRetry" | "onError" | "retryOn",
+	name: "onAttemptError" | "onRetry" | "onAttempt" | "onSettled" | "onError" | "retryOn",
 	hook: unknown,
 ): string | undefined =>
 	hook === undefined || typeof hook === "function"

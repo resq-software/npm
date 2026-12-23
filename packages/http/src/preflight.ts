@@ -92,6 +92,8 @@ export type PreflightOptions = Pick<
 	| "signal"
 	| "onAttemptError"
 	| "onRetry"
+	| "onAttempt"
+	| "onSettled"
 	| "onError"
 	| "retryOn"
 	| "headers"
@@ -279,6 +281,8 @@ const checkPreflight = (
 		findInvalidSignal(options.signal) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
 		findInvalidHook("onRetry", options.onRetry) ??
+		findInvalidHook("onAttempt", options.onAttempt) ??
+		findInvalidHook("onSettled", options.onSettled) ??
 		// Under `future.terminalOnError` these follow the hook rules too.
 		(terminalOnError
 			? (findInvalidHook("onError", options.onError) ?? findInvalidHook("retryOn", options.retryOn))

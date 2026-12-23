@@ -114,7 +114,65 @@ export interface RetryEvent {
 }
 
 /**
- * What {@link FetcherOptions.onAttemptError} and {@link FetcherOptions.onRetry}
+ * What {@link FetcherOptions.onAttempt} receives before each attempt is sent.
+ */
+export interface AttemptEvent {
+	/** The attempt about to start, counting from `1`. */
+	readonly attempt: number;
+	/** The request's method. */
+	readonly method: HttpMethod;
+	/**
+	 * The request URL, absolute and redacted as {@link FetcherError.url} is
+	 * (userinfo, and the values of sensitive and `redactedQueryParams` names).
+	 * Redirect hops are part of the attempt and are not reported.
+	 */
+	readonly url: string;
+}
+
+/**
+ * How a call ended, as {@link FetcherOptions.onSettled} reports it:
+ * - `"success"`: it resolved;
+ * - `"failure"`: it failed, pre-flight rejections included;
+ * - `"interrupted"`: it was interrupted (by the caller, or an Effect timeout
+ *   around it) before it resolved or failed. The `signal` is not an
+ *   interruption: it fails the call as `kind: "aborted"`.
+ */
+export type SettledOutcome = "success" | "failure" | "interrupted";
+
+/**
+ * What {@link FetcherOptions.onSettled} receives once a call has ended.
+ */
+export interface SettledEvent {
+	/** How the call ended. */
+	readonly outcome: SettledOutcome;
+	/**
+	 * The attempts the call made, counting the one a failure or an interruption
+	 * ended. A call that ends before its first attempt (a pre-flight rejection)
+	 * reports `1`, as its error's `attempt` does.
+	 */
+	readonly attempts: number;
+	/**
+	 * From when the call started running, before pre-flight, to when it ended,
+	 * in milliseconds. It can be a little longer than
+	 * {@link FetcherResponse.durationMs}, which starts after pre-flight.
+	 */
+	readonly durationMs: number;
+	/**
+	 * The final response's status: on success, and on a failure that carries
+	 * one (a status error, or a `deadline` error after a status error).
+	 */
+	readonly status?: number;
+	/**
+	 * The failure the call ended with, for `"failure"`. Absent only when the call
+	 * died of a defect rather than a typed failure (in legacy mode, an
+	 * {@link FetcherOptions.onError} that throws), which is never passed on.
+	 */
+	readonly error?: FetcherError | FetcherValidationError;
+}
+
+/**
+ * What {@link FetcherOptions.onAttemptError}, {@link FetcherOptions.onRetry},
+ * {@link FetcherOptions.onAttempt} and {@link FetcherOptions.onSettled}
  * may return: nothing, a promise, or an Effect that needs no services. The
  * fetcher waits for a promise or an Effect before it goes on, unlike
  * {@link FetcherOptions.onError}, which is never awaited (except under
@@ -543,6 +601,36 @@ export interface FetcherOptions<T = unknown> {
 	 * how its failures are handled, are {@link onAttemptError}'s.
 	 */
 	onRetry?: (event: RetryEvent) => FetcherHookResult;
+	/**
+	 * Called before every attempt is sent, with {@link AttemptEvent}: the
+	 * attempt, the method and the redacted URL. The attempt starts once it has
+	 * finished, so a slow hook delays the send. Its time counts against
+	 * {@link deadline} but not {@link timeout}, which starts with the send.
+	 * Redirect hops are part of their attempt. It does not fire for a call
+	 * rejected before its first attempt (a pre-flight rejection or a body that
+	 * cannot be encoded). Its other rules, including what it may return and how
+	 * its failures are handled, are {@link onAttemptError}'s. The order within a
+	 * call is fixed: `onAttempt`, then `onAttemptError`, then `onRetry` or
+	 * `onError`, then {@link onSettled}.
+	 */
+	onAttempt?: (event: AttemptEvent) => FetcherHookResult;
+	/**
+	 * Called exactly once per call, when it has ended, with {@link SettledEvent}:
+	 * the outcome (`"success"`, `"failure"` or `"interrupted"`), the attempts,
+	 * the duration, and the status and error when there are some. It runs after
+	 * {@link onError}, pre-flight rejections included, and before the call
+	 * resolves or fails, so it cannot change the outcome.
+	 *
+	 * What it returns (a promise, or an Effect that needs no services) is waited
+	 * for, within what is left of the {@link deadline} and until the
+	 * {@link signal} fires: once either ends the wait, the call ends with the
+	 * outcome it reported, and the hook is interrupted in the background. An
+	 * interrupted call starts it but does not wait for it: it runs on in the
+	 * background. If it throws, rejects or fails, the call ends as if it had
+	 * returned. Unlike the other hooks, a failure of it is not recorded on a
+	 * span: it runs after the package's span has ended.
+	 */
+	onSettled?: (event: SettledEvent) => FetcherHookResult;
 	/**
 	 * Per-attempt timeout in **milliseconds** — applied to each retry attempt
 	 * independently, not to the call as a whole. The budget covers the whole

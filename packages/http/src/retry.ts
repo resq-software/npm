@@ -125,13 +125,34 @@ export interface AbortWatch {
 }
 
 /**
+ * What one run has done so far, kept for `onSettled`, which the run reports
+ * once it has ended, outside the retry loop. The loop writes it; nothing else
+ * does.
+ *
+ * @internal
+ */
+export interface CallProgress {
+	/** The attempts started so far. */
+	attempts: number;
+	/** When the deadline ends, set once the first attempt starts. */
+	deadlineAt: number | undefined;
+}
+
+/**
  * The hooks that observe the retry loop, taken from {@link FetcherOptions}.
  *
  * @internal
  */
 export interface RetryHooks {
+	/**
+	 * The call's `onAttempt`, given the attempt that is about to start: run as a
+	 * hook before each attempt, inside the deadline and the signal race.
+	 */
+	readonly onAttempt?: (attempt: number) => unknown;
 	readonly onAttemptError?: FetcherOptions["onAttemptError"];
 	readonly onRetry?: FetcherOptions["onRetry"];
+	/** Where the loop records its attempts and its deadline for `onSettled`. */
+	readonly progress?: CallProgress;
 	/**
 	 * The call's `onError`, set only under `future.terminalOnError`: run once,
 	 * as a hook, with the failure the run ends with. Its wait counts against the
@@ -497,7 +518,15 @@ export const runWithRetries = <T>(
 		): Effect.Effect<T, AttemptFailure> =>
 			Effect.suspend(() => {
 				attempt = retriesDone + 1;
-				return runAttempt(attempt);
+				const starting = attempt;
+				if (hooks.progress !== undefined) hooks.progress.attempts = starting;
+				const { onAttempt } = hooks;
+				return onAttempt === undefined
+					? runAttempt(starting)
+					: Effect.andThen(
+							runObserver("onAttempt", () => onAttempt(starting)),
+							runAttempt(starting),
+						);
 			}).pipe(
 				Effect.catch((error) => {
 					lastFailure = error;
@@ -584,6 +613,7 @@ export const runWithRetries = <T>(
 		let deadlineAt: number | undefined;
 		const retried = Effect.flatMap(Clock.currentTimeMillis, (startedAt) => {
 			deadlineAt = deadlineMs === undefined ? undefined : startedAt + deadlineMs;
+			if (hooks.progress !== undefined) hooks.progress.deadlineAt = deadlineAt;
 			return attemptWithRetries(0, deadlineAt);
 		});
 
@@ -611,28 +641,41 @@ export const runWithRetries = <T>(
 
 		const { onError } = hooks;
 		if (onError === undefined) return ended;
-		// Within what is left of the deadline and until the signal fires, so the call
-		// never outlives its deadline for the hook. Once the deadline has passed or
-		// the signal has fired, the wait is cut off at once, after the hook has
-		// started. A `deadline` failure decided early (the next wait would not fit)
-		// leaves the hook the time up to the deadline.
-		const withinCall = (wait: Effect.Effect<void>): Effect.Effect<void> =>
-			Effect.flatMap(Clock.currentTimeMillis, (now) => {
-				const timed =
-					deadlineAt === undefined
-						? wait
-						: deadlineAt - now <= 0
-							? Effect.raceFirst(wait, Effect.void)
-							: Effect.asVoid(Effect.timeoutOption(wait, Duration.millis(deadlineAt - now)));
-				return abort === undefined ? timed : Effect.raceFirst(timed, whenAborted(abort.signal));
-			});
 		return Effect.catch(ended, (error) =>
 			Effect.andThen(
-				runObserver("onError", () => onError(error), { limitWait: withinCall }),
+				runObserver("onError", () => onError(error), {
+					limitWait: withinCall(deadlineAt, abort?.signal),
+				}),
 				Effect.fail(error),
 			),
 		);
 	});
+
+/**
+ * Bounds the wait for a hook that runs once the call has its outcome (the
+ * terminal `onError`, `onSettled`): within what is left of the deadline and
+ * until the signal fires, so the call never outlives its deadline for the hook.
+ * Once the deadline has passed or the signal has fired, the wait is cut off at
+ * once, after the hook has started. A `deadline` failure decided early (the
+ * next wait would not fit) leaves the hook the time up to the deadline.
+ *
+ * @param deadlineAt - When the deadline ends; `undefined` for none (no
+ *   `deadline`, or a call that ended before its first attempt).
+ * @param signal - The call's signal, if it has one.
+ * @internal
+ */
+export const withinCall =
+	(deadlineAt: number | undefined, signal: AbortSignal | undefined) =>
+	(wait: Effect.Effect<void>): Effect.Effect<void> =>
+		Effect.flatMap(Clock.currentTimeMillis, (now) => {
+			const timed =
+				deadlineAt === undefined
+					? wait
+					: deadlineAt - now <= 0
+						? Effect.raceFirst(wait, Effect.void)
+						: Effect.asVoid(Effect.timeoutOption(wait, Duration.millis(deadlineAt - now)));
+			return signal === undefined ? timed : Effect.raceFirst(timed, whenAborted(signal));
+		});
 
 /**
  * Completes once `signal` fires. The listener is removed when the waiting fiber
