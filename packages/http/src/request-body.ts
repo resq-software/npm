@@ -224,27 +224,44 @@ const refuseNonPlain = (body: EncodableBody, bodyType: BodyType): EncodedRequest
 };
 
 /**
+ * This realm's `Object.prototype`, taken when the module loads, so a later
+ * change to the global `Object` binding or to `Object.prototype.constructor`
+ * does not change which objects are plain.
+ */
+const OWN_OBJECT_PROTOTYPE: object = Object.prototype;
+
+/**
  * Whether `future.strictBody` lets `"json"` or `"text"` send `body`: an array,
- * or a plain object (no prototype, or `Object.prototype` of some realm). The
- * prototype is read first, so a trap that throws fails the call even for an
- * array, whose `Array.isArray` would not run it. Throws when a trap does.
+ * or a plain object (no prototype, or `Object.prototype` of some realm). This
+ * realm's `Object.prototype` is recognised by identity, whatever its
+ * `constructor` property now holds; another realm's by
+ * {@link isRealmObjectPrototype}. The prototype is read first, so a trap that
+ * throws fails the call even for an array, whose `Array.isArray` would not run
+ * it. Throws when a trap does.
  */
 const isSendableAsJson = (body: object): boolean => {
 	const proto: unknown = Object.getPrototypeOf(body);
 	if (Array.isArray(body)) return true;
-	return proto === null || (typeof proto === "object" && isRealmObjectPrototype(proto));
+	return (
+		proto === null ||
+		proto === OWN_OBJECT_PROTOTYPE ||
+		(typeof proto === "object" && isRealmObjectPrototype(proto))
+	);
 };
 
 /** The source text engines give the built-in `Object` constructor. */
 const NATIVE_OBJECT_SOURCE = /^function Object\(\) \{\s*\[native code\]\s*\}$/;
 
 /**
- * Whether `proto` is `Object.prototype` of some realm: its own `constructor` is
- * that realm's built-in `Object`, whose `prototype` is `proto`. Nothing else
+ * Whether `proto` is `Object.prototype` of another realm: its own `constructor`
+ * is that realm's built-in `Object`, whose `prototype` is `proto`. Nothing else
  * passes, so this also means a root prototype. A null-rooted class
  * (`class C extends null`) has a root prototype too, but its constructor is the
- * class, so its instances are not plain. Read through property descriptors, so
- * no getter runs; a trap that throws propagates.
+ * class, so its instances are not plain. It fails closed: in a realm whose
+ * `Object.prototype.constructor` was removed or replaced, plain objects are
+ * refused, as nothing then tells that prototype from a null-rooted one. Read
+ * through property descriptors, so no getter runs; a trap that throws
+ * propagates.
  */
 const isRealmObjectPrototype = (proto: object): boolean => {
 	const constructor: unknown = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;

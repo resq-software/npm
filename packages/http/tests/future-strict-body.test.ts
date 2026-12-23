@@ -27,6 +27,7 @@ import { runInNewContext } from "node:vm";
 import { Effect, Exit } from "effect";
 import { FetchHttpClient, type HttpClient } from "effect/http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { type EncodableBody, encodeRequest } from "../src/request-body.js";
 import {
 	FetcherError,
 	type FetcherOptions,
@@ -736,6 +737,70 @@ describe("future.strictBody: option validation", () => {
 		expect(off.sent[0]?.text).toBe("");
 		expectSucceeded(unset.exit);
 		expect(unset.sent[0]?.text).toBe("");
+	});
+});
+
+//#endregion
+
+//#region A realm whose Object.prototype.constructor was changed
+
+describe("future.strictBody: a realm whose Object.prototype.constructor was changed", () => {
+	const encode = (body: object) =>
+		encodeRequest("POST", "https://api.test/x", body as EncodableBody, "json", true);
+
+	/** Runs `body` with this realm's `Object.prototype.constructor` set by `change`, then restores it. */
+	const withConstructor = <A>(change: () => void, body: () => A): A => {
+		const original = Object.getOwnPropertyDescriptor(Object.prototype, "constructor");
+		if (original === undefined) throw new Error("expected Object.prototype.constructor");
+		try {
+			change();
+			return body();
+		} finally {
+			Object.defineProperty(Object.prototype, "constructor", original);
+		}
+	};
+
+	it.each([
+		[
+			"removed",
+			() => {
+				delete (Object.prototype as { constructor?: unknown }).constructor;
+			},
+		],
+		[
+			"replaced",
+			() => {
+				Object.defineProperty(Object.prototype, "constructor", {
+					value: function Other() {},
+					configurable: true,
+					writable: true,
+				});
+			},
+		],
+	])("still sends this realm's plain objects when it is %s", (_name, change) => {
+		const encoded = withConstructor(change, () => encode({ id: 7 }));
+
+		expect(encoded._tag).toBe("Encoded");
+		expect(Object.getOwnPropertyDescriptor(Object.prototype, "constructor")?.value).toBe(Object);
+	});
+
+	it("refuses another realm's plain objects when it is removed there, failing closed", () => {
+		const body = runInNewContext("delete Object.prototype.constructor; ({ id: 7 })") as object;
+
+		expect(encode(body)).toMatchObject({ _tag: "Refused", reason: "body-type-mismatch" });
+	});
+
+	it("still refuses a null-rooted prototype while this realm's is removed", () => {
+		const body = Object.create(Object.assign(Object.create(null) as object, { id: 7 })) as object;
+
+		const encoded = withConstructor(
+			() => {
+				delete (Object.prototype as { constructor?: unknown }).constructor;
+			},
+			() => encode(body),
+		);
+
+		expect(encoded).toMatchObject({ _tag: "Refused", reason: "body-type-mismatch" });
 	});
 });
 

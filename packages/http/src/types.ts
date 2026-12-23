@@ -304,7 +304,9 @@ export interface FutureOptions {
 	 *   method. Without the flag it is dropped.
 	 * - Under `bodyType` `"json"` or `"text"`, a body that would not be sent as
 	 *   written fails with `body-type-mismatch`: a function or a symbol, or an
-	 *   object that is not a plain object (of any realm, or with no prototype),
+	 *   object that is not a plain object (of any realm whose
+	 *   `Object.prototype.constructor` is intact, or of this one, or with no
+	 *   prototype),
 	 *   an array or a `FormData` of this realm. That covers a `Blob`,
 	 *   `ArrayBuffer`, typed array, `URLSearchParams`, `ReadableStream`, `Date`,
 	 *   `Map` or class instance, which JSON would silently turn into something
