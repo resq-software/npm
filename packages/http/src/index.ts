@@ -77,10 +77,14 @@ export type {
 	QueryParams,
 	RawBody,
 	RequestBody,
+	ResponseData,
+	ResponseDataByType,
+	ResponseType,
 	RetryContext,
 	RetryEvent,
 	UrlEncodedBody,
 	TracingOptions,
+	TypedResponseType,
 	ValidationOptions,
 } from "./types.js";
 export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";

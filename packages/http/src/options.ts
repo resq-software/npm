@@ -26,7 +26,7 @@
  * @module @resq-systems/http/options
  */
 
-import type { FetcherOptions, FutureOptions } from "./types.js";
+import type { FetcherOptions, FutureOptions, ResponseType } from "./types.js";
 
 /**
  * Every option's name. `satisfies` fails the type check when an option is added
@@ -60,6 +60,7 @@ const OPTION_NAMES = Object.keys({
 	future: true,
 	signal: true,
 	bodyType: true,
+	responseType: true,
 	allowedHosts: true,
 	blockedHosts: true,
 } satisfies Record<keyof FetcherOptions, true>);
@@ -520,6 +521,42 @@ export const resolveFuture = (options: {
 export type BodyType = "json" | "text" | "form" | "raw" | "urlencoded";
 
 const BODY_TYPES: ReadonlyArray<string> = ["json", "text", "form", "raw", "urlencoded"];
+
+/** How a `2xx` body is read: `FetcherOptions.responseType` with its default applied. */
+export type { ResponseType };
+
+const RESPONSE_TYPES: ReadonlyArray<string> = [
+	"json",
+	"text",
+	"bytes",
+	"void",
+] satisfies ReadonlyArray<ResponseType>;
+
+/**
+ * Checks the `responseType` option and reads it once, inside a guard, as
+ * {@link resolveBodyType} reads `bodyType`.
+ *
+ * @param options - The call's options; a missing `responseType` means `"json"`.
+ * @returns The response type, or a message naming the option, what it accepts
+ *   and what it got.
+ */
+export const resolveResponseType = (options: {
+	readonly responseType?: unknown;
+}):
+	| { readonly ok: true; readonly responseType: ResponseType }
+	| { readonly ok: false; readonly message: string } => {
+	const expected = 'Invalid option "responseType": expected "json", "text", "bytes" or "void"';
+	let value: unknown;
+	try {
+		value = options.responseType;
+	} catch {
+		return { ok: false, message: `${expected}, got a value that cannot be read` };
+	}
+	if (value === undefined) return { ok: true, responseType: "json" };
+	return typeof value === "string" && RESPONSE_TYPES.includes(value)
+		? { ok: true, responseType: value as ResponseType }
+		: { ok: false, message: `${expected}, got ${showValue(value)}` };
+};
 
 /**
  * Checks the `bodyType` option and reads it once, inside a guard: a getter that

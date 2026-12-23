@@ -783,6 +783,30 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	bodyType?: "json" | "text" | "form" | "raw" | "urlencoded";
 	/**
+	 * How a `2xx` body is read; a status failure's body is read as before,
+	 * whatever this says.
+	 *
+	 * - `"json"` (default) parses it as JSON: an empty body is `null`, and a body
+	 *   that is not JSON fails as `parse`.
+	 * - `"text"` decodes it as a string, with the `charset` the `Content-Type`
+	 *   names when it is a label `TextDecoder` knows, and UTF-8 otherwise (a
+	 *   leading byte-order mark dropped, malformed bytes replaced). An empty body
+	 *   is `""`.
+	 * - `"bytes"` returns it as a `Uint8Array` of its own, exactly the body's
+	 *   length. An empty body is an empty array.
+	 * - `"void"` does not read it, and the call resolves to `undefined`. A fetch
+	 *   body is cancelled at once; on any other backend the body goes when the
+	 *   attempt ends, as every response does. Nothing is read, so
+	 *   `maxResponseBytes` does not apply.
+	 *
+	 * `"json"`, `"text"` and `"bytes"` read within {@link maxResponseBytes}. A
+	 * {@link schema} validates the value read (the parsed JSON, the string, the
+	 * bytes or `undefined`). The plain verbs type the result as the type reads
+	 * it (`string`, `Uint8Array`, `void`) when this is a literal; with a schema,
+	 * as the schema's type. Any other value fails pre-flight (`invalid-option`).
+	 */
+	responseType?: ResponseType;
+	/**
 	 * Optional list of allowed hosts (e.g. `['api.example.com']` or `['*.example.com']`).
 	 * If provided, requests to other hosts fail with FetcherError.
 	 *
@@ -857,6 +881,31 @@ export interface FetcherResponse<T, S extends number = number> {
 	 */
 	readonly traceId?: string | undefined;
 }
+
+/** How a `2xx` body is read: {@link FetcherOptions.responseType}. */
+export type ResponseType = "json" | "text" | "bytes" | "void";
+
+/** What each {@link ResponseType} other than `"json"` reads a body as. */
+export interface ResponseDataByType {
+	readonly text: string;
+	readonly bytes: Uint8Array<ArrayBuffer>;
+	// biome-ignore lint/suspicious/noConfusingVoidType: a call that reads no body resolves to `void`, as `headResponse`'s data is; it is `undefined` at runtime.
+	readonly void: void;
+}
+
+/** A {@link ResponseType} with a fixed result type: every one but `"json"`. */
+export type TypedResponseType = keyof ResponseDataByType;
+
+/**
+ * The second type parameter of the `responseType` overloads: never passed, and
+ * there only so they take two. A call with one explicit type argument
+ * (`get<User>(...)`, even `get<"text">(...)`) skips them, so that argument stays
+ * its result type.
+ */
+export type ModeFromOptions = "from-options";
+
+/** What a body read as `R` is. */
+export type ResponseData<R extends TypedResponseType> = ResponseDataByType[R];
 
 /**
  * The HTTP verbs {@link fetcher} can issue: `GET`, `POST`, `PUT`, `PATCH`,

@@ -36,7 +36,9 @@ import {
 	type NumericOptions,
 	findInvalidSignal,
 	type ResolvedFuture,
+	type ResponseType,
 	resolveBodyType,
+	resolveResponseType,
 	findUnboundedRetries,
 	readNumericOptions,
 	resolveFuture,
@@ -93,6 +95,7 @@ export type PreflightOptions = Pick<
 	| "headers"
 	| "validation"
 	| "bodyType"
+	| "responseType"
 	| "tracing"
 	| "idempotencyKey"
 	| "future"
@@ -114,6 +117,8 @@ export type Preflight =
 			readonly validationErrors: ValidationMode;
 			/** How the body is sent, read once from `bodyType`. */
 			readonly bodyType: BodyType;
+			/** How a `2xx` body is read, read once from `responseType`. */
+			readonly responseType: ResponseType;
 			/** Whether Effect's own client span is made, read once from `tracing`. */
 			readonly clientSpan: boolean;
 			/** The 4.0 opt-ins, each read once from `future`. */
@@ -256,6 +261,10 @@ const checkPreflight = (
 	if (!body.ok) {
 		return rejectPreflight(body.message, safeInput, "invalid-option");
 	}
+	const reading = resolveResponseType(options);
+	if (!reading.ok) {
+		return rejectPreflight(reading.message, safeInput, "invalid-option");
+	}
 	const tracing = resolveTracing(options);
 	if (!tracing.ok) {
 		return rejectPreflight(tracing.message, safeInput, "invalid-option");
@@ -361,6 +370,7 @@ const checkPreflight = (
 		idempotencyKey: idempotency.key,
 		validationErrors: validation.mode,
 		bodyType: body.bodyType,
+		responseType: reading.responseType,
 		clientSpan: tracing.clientSpan,
 		future: future.future,
 		numbers,
