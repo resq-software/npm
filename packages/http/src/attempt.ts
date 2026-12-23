@@ -33,6 +33,7 @@ import {
 	type HttpClientResponse,
 	UrlParams,
 } from "effect/http";
+import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
 import { FetcherError, type FetcherErrorReason } from "./errors.js";
 import type { ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
@@ -190,7 +191,10 @@ export const runAttempt = <T>(
 						// A FetcherError the client raised itself (a custom client that calls the
 						// fetcher, say) passes through unchanged, and the built-in rule classifies
 						// it by its own `kind`: a nested `deadline` or `rejected` failure is final.
+						// Through `asHttpClient` it arrives inside the client's rejection.
 						if (error instanceof FetcherError) return Effect.fail(error);
+						const nested = clientRejectionOf(error)?.nested;
+						if (nested !== undefined) return Effect.fail(nested);
 						// A 3xx that is not a redirect, carried past the follower.
 						const held = heldResponseOf(error);
 						if (held !== undefined) return Effect.succeed(held);
@@ -199,10 +203,13 @@ export const runAttempt = <T>(
 							return rejectAttempt(refusal.message, refusal.reason, undefined, undefined);
 						}
 
+						// A client provided through `asHttpClient` is described by its marker,
+						// as a client provided with a cast is by its own error's message.
+						const described = clientRejectionOf(error)?.message;
 						return Effect.flatMap(currentTraceId, (traceId) =>
 							Effect.fail(
 								new FetcherError(
-									plan.scrub(error instanceof Error ? error.message : String(error)),
+									plan.scrub(described ?? (error instanceof Error ? error.message : String(error))),
 									safeUrl,
 									undefined,
 									undefined,
@@ -264,17 +271,21 @@ export const runAttempt = <T>(
 //#region Helpers
 
 /**
- * Why the HttpClient failed: `network` for Effect's transport failure, and
- * `client-error` for anything else, such as another `HttpClientError` reason a
- * custom client raises or the error of a client combinator (a circuit breaker, a
- * rate limiter).
+ * Why the HttpClient failed: what a client provided through `asHttpClient`
+ * refused (`circuit-open`, `rate-limited` or `client-error`), `network` for
+ * Effect's transport failure, and `client-error` for anything else, such as
+ * another `HttpClientError` reason a custom client raises or the error of a
+ * client combinator provided with a cast.
  */
 const transportReason = (
 	error: unknown,
-): Extract<FetcherErrorReason, "network" | "client-error"> =>
-	HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError"
+): Extract<FetcherErrorReason, "network" | ClientRejectionReason> => {
+	const rejection = clientRejectionOf(error);
+	if (rejection !== undefined) return rejection.reason;
+	return HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError"
 		? "network"
 		: "client-error";
+};
 
 /**
  * Wraps an Effect with a per-attempt timeout, converting timeout errors to

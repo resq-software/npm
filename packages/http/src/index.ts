@@ -51,6 +51,7 @@ export type {
 	FetcherValidationErrorMetadata,
 	FetcherValidationErrorSafeJSON,
 } from "./errors.js";
+export { asHttpClient, provideHttpClient } from "./client.js";
 export { FetcherError, FetcherValidationError } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 export { DEFAULT_RETRY_STATUSES } from "./retry.js";

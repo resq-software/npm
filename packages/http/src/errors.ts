@@ -81,8 +81,16 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  *   which does not say whether DNS, the connection or TLS failed).
  * - `body-read`: a 2xx body could not be read.
  * - `client-error`: the HttpClient failed with anything else, such as the
- *   error of a client built with a circuit breaker or a rate limiter. Retried
+ *   error of a client built with a circuit breaker or a rate limiter that is not
+ *   provided through `asHttpClient`, or a combinator's store failure. Retried
  *   like any transport failure unless `retryOn` refuses it.
+ * - `circuit-open`: a client provided through `asHttpClient` or
+ *   `provideHttpClient` refused to send because its circuit breaker is open, or
+ *   half open with its probe in flight. Retried like any transport failure
+ *   unless `retryOn` refuses it, which against an open circuit only waits.
+ * - `rate-limited`: such a client refused to send because its rate limiter's
+ *   limit was exceeded (a limiter consumed with `onExceeded: "fail"`; Effect's
+ *   `withRateLimiter` waits instead). Retried the same way.
  */
 export type FetcherErrorReason =
 	| "invalid-option"
@@ -99,7 +107,9 @@ export type FetcherErrorReason =
 	| "redirect-limit"
 	| "network"
 	| "body-read"
-	| "client-error";
+	| "client-error"
+	| "circuit-open"
+	| "rate-limited";
 
 /**
  * Optional diagnostic metadata attached to a {@link FetcherError}.

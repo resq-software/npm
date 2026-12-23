@@ -237,7 +237,27 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 The fetcher runs on whatever `HttpClient` you provide, so Effect's client combinators apply to every attempt. Some combinations need care:
 
 - **Let one layer own retries.** `Effect.retry` around the fetcher, or `HttpClient.retryTransient` on the client, multiplies with `retries`: `retries: 2` inside a three-try `retryTransient` sends up to 9 requests.
-- **Combinator errors and the service type.** A client built with `HttpClient.withCircuitBreaker`, or with `HttpClient.withRateLimiter` without `failsWith: "HttpClientError"`, carries the combinator's error in its type, so it does not satisfy the `HttpClient` service without a cast. Whatever the client fails with (a `RateLimiterError`, a `CircuitBreakerError`, or a `TransportError` from `failsWith: "HttpClientError"`) reaches you as a `FetcherError` of kind `transport` without `status` and without the original error as `cause`, and the default rule retries it, against an open circuit too. Anything but Effect's own `TransportError` has the reason `client-error`, so `retryOn: ({ error, retryableByDefault }) => retryableByDefault && !(error.kind === "transport" && error.reason === "client-error")` refuses it; or keep the combinator off the client and wrap the call instead (below).
+- **Combinator clients.** A client built with `HttpClient.withCircuitBreaker`, or with `HttpClient.withRateLimiter` without `failsWith: "HttpClientError"`, carries the combinator's error in its type, so it does not satisfy the `HttpClient` service. Provide it with `provideHttpClient` instead of a cast, or turn it into the service with `asHttpClient`, for a layer:
+
+  ```ts
+  import { asHttpClient, get, provideHttpClient } from "@resq-systems/http";
+  import { Effect } from "effect";
+  import { HttpClient } from "effect/http";
+  import { CircuitBreaker } from "effect/persistence";
+
+  const program = Effect.gen(function* () {
+    const breaker = yield* CircuitBreaker.make({ tripPolicy: CircuitBreaker.consecutive(5), openDuration: "30 seconds" });
+    const client = (yield* HttpClient.HttpClient).pipe(HttpClient.withCircuitBreaker({ breaker }));
+    return yield* get<User>("/api/users/1").pipe(provideHttpClient(client));
+  }).pipe(Effect.scoped, Effect.provide(CircuitBreaker.layerStoreMemory()));
+
+  // Or, once for the whole app: Layer.succeed(HttpClient.HttpClient, asHttpClient(client))
+  ```
+
+  What the client refuses then reaches you as a `FetcherError` of kind `transport` whose `reason` names it: `circuit-open` (an open circuit, or a half-open one with its probe in flight), `rate-limited` (an exceeded limit, from a limiter consumed with `onExceeded: "fail"`; `withRateLimiter` itself waits instead), or `client-error` (anything else, a breaker's or limiter's store failure included). A combinator's error that Effect wraps in a `TransportError` (`withRateLimiter`'s `failsWith: "HttpClientError"`) is named the same way. A combinator's error is described in fixed words, since its own message can name a key or a store's address; any other error keeps its message, scrubbed of URLs as any transport message is; the error itself is never kept (`cause` stays unset). The client runs as it would if provided directly: its request step (`mapRequest`, `mapRequestEffect`) runs inside its send step, so what it wraps around its requests (`transformResponse`, `retryTransient`, a timeout, a fallback) covers that step too. The client must need no other services (provide those first) and its error type must admit `HttpClientError`, as one built on Effect's clients does unless it catches every error, since the package's own refusals pass through its send step. A function generic over the client's error spells that out: `<E>(client: HttpClient.HttpClient.With<E | HttpClientError.HttpClientError>) => ...`. Effect's own transport failures stay `network`; the package's own refusals, timeouts, cancellations and defects are untouched; and a `FetcherError` from a fetcher call the client makes itself is handed on unchanged. The client gets no span of its own, and a combinator applied on top of an `asHttpClient` client (`withCircuitBreaker` again, say) sees only `HttpClientError`s.
+  - The default rule retries these like any transport failure, against an open circuit too. `retryOn: ({ error, retryableByDefault }) => retryableByDefault && (error.kind !== "transport" || error.reason === "network" || error.reason === "body-read")` keeps only the transport failures that asking again can fix.
+  - A client provided with a cast keeps the older reasons: `client-error` for a combinator's error, which the `retryOn` above refuses, and `network` for one wrapped in a `TransportError` (`withRateLimiter`'s `failsWith: "HttpClientError"`), which no `retryOn` or classifier can tell from a real network failure, so it is retried and counts as an outage. Provide such a client through `provideHttpClient` or `asHttpClient` wherever a combinator's refusal must be told apart from the network.
+  - Code that uses the `HttpClient` service directly under `provideHttpClient` gets an `HttpClientError`; for a refusal its `TransportError`'s `cause` holds the original error as its own `cause`.
 - **Circuit breakers belong around the call.** A client-level breaker sees only the response headers, so a body that stalls never counts against it. Wrap the whole call in `breaker.execute` from `effect/persistence` (experimental in Effect 4.2) with a classifier over the fetcher's errors:
 
   ```ts
@@ -246,14 +266,16 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
   import { CircuitBreaker } from "effect/persistence";
 
   // Count outages; ignore other 4xx, validation failures, calls refused before a
-  // send (`rejected`), client-side errors and interruptions.
+  // send (`rejected`), client-side refusals and errors, and interruptions. A
+  // combinator's refusal is told apart only from a client provided through
+  // `provideHttpClient` or `asHttpClient` (above).
   const isOutage = (error: FetcherError | FetcherValidationError): boolean => {
     switch (error.kind) {
       case "timeout":
       case "deadline":
         return true;
       case "transport":
-        return error.reason !== "client-error";
+        return error.reason === "network" || error.reason === "body-read";
       case "status":
         return error.status !== undefined && (error.status >= 500 || error.status === 408 || error.status === 429);
       default:
@@ -341,7 +363,7 @@ Thrown for every failure other than a schema rejection. Tell them apart by `kind
 | `status` | a non-2xx response | -- | unless it is a `3xx` or a `4xx` other than `429` |
 | `timeout` | an attempt's `timeout` elapsed; `status` is set when a non-2xx response's body stalled | -- | as `status` when a status is set, otherwise yes |
 | `deadline` | the call's `deadline` elapsed | -- | no (it ends the call) |
-| `transport` | the request or its body did not complete | `network` (Effect's `TransportError`), `body-read` (a `2xx` body could not be read), `client-error` (anything else the `HttpClient` failed with, such as a combinator's error) | yes |
+| `transport` | the request or its body did not complete | `network` (Effect's `TransportError`), `body-read` (a `2xx` body could not be read), `client-error` (anything else the `HttpClient` failed with, such as a combinator's error), `circuit-open` and `rate-limited` (what a client provided through `asHttpClient` or `provideHttpClient` refused: see [Composing with Effect](#composing-with-effect)) | yes |
 | `parse` | a `2xx` body arrived and is not valid JSON | -- | yes |
 | `too-large` | a `2xx` body went over `maxResponseBytes`; see `limit`, `received` and `source` | -- | never, and `retryOn` is not asked |
 | `aborted` | the call's `signal` fired; the signal's `reason` is on `abortReason` | -- | never, and `retryOn` is not asked |

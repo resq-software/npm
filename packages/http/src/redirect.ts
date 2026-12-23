@@ -91,7 +91,11 @@ export class HeldResponse extends Error {
 	}
 }
 
-const transportCause = (error: unknown): unknown => {
+/**
+ * The `cause` of an HttpClient error's `TransportError`, where the package and
+ * `asHttpClient` keep their markers; `undefined` for any other error.
+ */
+export const transportCause = (error: unknown): unknown => {
 	if (!HttpClientError.isHttpClientError(error)) return undefined;
 	const { reason } = error;
 	return reason._tag === "TransportError" ? reason.cause : undefined;
