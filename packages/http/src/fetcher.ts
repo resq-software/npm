@@ -29,8 +29,17 @@ import { Effect, type Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import type { FetcherError, FetcherValidationError } from "./errors.js";
 import { executeFetch } from "./execute.js";
+import type { EncodableBody } from "./request-body.js";
 import { currentQueryRedactionNames, failPreflight, runPreflight } from "./preflight.js";
-import type { FetcherOptions, HttpMethod, QueryParams, RequestBody, SyncSchema } from "./types.js";
+import type {
+	FetcherOptions,
+	HttpMethod,
+	QueryParams,
+	RawBody,
+	RequestBody,
+	SyncSchema,
+	UrlEncodedBody,
+} from "./types.js";
 
 //#region Public API
 
@@ -68,6 +77,46 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
 	body?: RequestBody,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
+export function fetcher<T = unknown>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<T> & { readonly bodyType: "raw" },
+	params?: QueryParams,
+	body?: RawBody,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
+	params?: QueryParams,
+	body?: RawBody,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
+export function fetcher<T = unknown>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
+	params?: QueryParams,
+	body?: UrlEncodedBody,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	input: string,
+	method: "POST" | "PUT" | "PATCH",
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
+	params?: QueryParams,
+	body?: UrlEncodedBody,
 ): Effect.Effect<
 	Schema.Schema.Type<S>,
 	FetcherError | FetcherValidationError,
@@ -142,12 +191,27 @@ export function fetcher<T = unknown>(
 	method: HttpMethod = "GET",
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-	body?: RequestBody,
+	body?: EncodableBody,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	return runFetch(input, method, options, params, body);
+}
+
+/**
+ * The call every public function makes. The overloads above decide which body
+ * goes with which `bodyType` for a typed caller; this takes any body, and the
+ * encoder checks it when the call runs.
+ */
+const runFetch = <T>(
+	input: string,
+	method: HttpMethod,
+	options: FetcherOptions<T>,
+	params: QueryParams | undefined,
+	body: EncodableBody | undefined,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> =>
 	// Everything happens when the effect runs, never when it is built: the base URL
 	// (environment, globals, a `baseUrl` function) is read on every run, and nothing
 	// here can throw synchronously, even in runtimes without `process`.
-	return Effect.suspend(() =>
+	Effect.suspend(() =>
 		Effect.flatMap(
 			currentQueryRedactionNames(options.redactedQueryParams),
 			(redactedQueryNames) => {
@@ -157,7 +221,6 @@ export function fetcher<T = unknown>(
 			},
 		),
 	);
-}
 
 export function get<T = unknown>(
 	url: string,
@@ -210,6 +273,42 @@ export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function post<T = unknown>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<T> & { readonly bodyType: "raw" },
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
+	params?: QueryParams,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
+export function post<T = unknown>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
+	params?: QueryParams,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
 /**
  * Issue an HTTP POST with a JSON body (or text/form when overridden
  * via `options.bodyType`). Convenience wrapper around {@link fetcher}.
@@ -221,11 +320,11 @@ export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
  */
 export function post<T = unknown>(
 	url: string,
-	body?: RequestBody,
-	options?: FetcherOptions<T>,
+	body?: EncodableBody,
+	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-) {
-	return fetcher<T>(url, "POST", options, params, body);
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	return runFetch(url, "POST", options, params, body);
 }
 
 export function put<T = unknown>(
@@ -246,17 +345,53 @@ export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function put<T = unknown>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<T> & { readonly bodyType: "raw" },
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
+	params?: QueryParams,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
+export function put<T = unknown>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
+	params?: QueryParams,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
 /**
  * Issue an HTTP PUT (full-resource replace). Convenience wrapper
  * around {@link fetcher}.
  */
 export function put<T = unknown>(
 	url: string,
-	body?: RequestBody,
-	options?: FetcherOptions<T>,
+	body?: EncodableBody,
+	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-) {
-	return fetcher<T>(url, "PUT", options, params, body);
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	return runFetch(url, "PUT", options, params, body);
 }
 
 export function patch<T = unknown>(
@@ -277,17 +412,53 @@ export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	HttpClient.HttpClient
 >;
 
+export function patch<T = unknown>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<T> & { readonly bodyType: "raw" },
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	url: string,
+	body: RawBody,
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
+	params?: QueryParams,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
+export function patch<T = unknown>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
+	params?: QueryParams,
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+
+export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
+	url: string,
+	body: UrlEncodedBody,
+	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
+	params?: QueryParams,
+): Effect.Effect<
+	Schema.Schema.Type<S>,
+	FetcherError | FetcherValidationError,
+	HttpClient.HttpClient
+>;
+
 /**
  * Issue an HTTP PATCH (partial update). Convenience wrapper around
  * {@link fetcher}.
  */
 export function patch<T = unknown>(
 	url: string,
-	body?: RequestBody,
-	options?: FetcherOptions<T>,
+	body?: EncodableBody,
+	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-) {
-	return fetcher<T>(url, "PATCH", options, params, body);
+): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+	return runFetch(url, "PATCH", options, params, body);
 }
 
 export function del<T = unknown>(

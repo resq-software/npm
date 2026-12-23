@@ -58,13 +58,15 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * minor releases, so treat an unknown one like its kind.
  *
  * Rejected before a send:
- * - `invalid-option`: a numeric option, an `originHeaders` key or the
- *   `signal` is invalid.
+ * - `invalid-option`: a numeric option, an `originHeaders` key, the `signal`
+ *   or `bodyType` is invalid.
  * - `invalid-url`, `invalid-base-url`: the URL or `baseUrl` cannot be used.
  * - `host-blocked`, `host-not-allowed`: the host lists refused the target.
  * - `scheme-not-allowed`: the target is not http(s) where that matters.
- * - `body-encoding`: the body has no JSON form (a cycle, a `BigInt`).
- * - `body-type-mismatch`: `bodyType: "form"` without a `FormData` body.
+ * - `body-encoding`: the body has no JSON form (a cycle, a `BigInt`), or its
+ *   bytes or fields cannot be read (a detached buffer, a getter that throws).
+ * - `body-type-mismatch`: the body is not one `bodyType` sends (`"form"`
+ *   without a `FormData`; `"raw"` or `"urlencoded"` with anything else).
  *
  * Rejected at a redirect:
  * - `redirect-refused`: the hop's scheme or host was refused.

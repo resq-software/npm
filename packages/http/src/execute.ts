@@ -34,7 +34,7 @@ import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observab
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
-import { encodeRequest } from "./request-body.js";
+import { type EncodableBody, encodeRequest } from "./request-body.js";
 import {
 	type AbortWatch,
 	type AttemptFailure,
@@ -44,7 +44,7 @@ import {
 	runWithRetries,
 } from "./retry.js";
 import { currentTraceId, withSanitizedSpan } from "./tracing.js";
-import type { FetcherOptions, HttpMethod, RequestBody } from "./types.js";
+import type { FetcherOptions, HttpMethod } from "./types.js";
 import { isAbsoluteHttpUrl, stripFragment } from "./url.js";
 
 //#region Internal
@@ -74,7 +74,7 @@ export const executeFetch = <T>(
 	preflight: Extract<Preflight, { _tag: "Ready" }>,
 	method: HttpMethod,
 	options: FetcherOptions<T>,
-	body: RequestBody | undefined,
+	body: EncodableBody | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> => {
 	const {
@@ -96,10 +96,9 @@ export const executeFetch = <T>(
 		retryOn,
 		headers = {},
 		schema,
-		bodyType = "json",
 		signal,
 	} = options;
-	const { target, originEntries, idempotencyKey, validationErrors } = preflight;
+	const { target, originEntries, idempotencyKey, validationErrors, bodyType } = preflight;
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
 	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;

@@ -29,10 +29,12 @@ import { FetcherError, type FetcherErrorReason } from "./errors.js";
 import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import {
+	type BodyType,
 	findInvalidHook,
 	findInvalidJitter,
 	findInvalidNumericOption,
 	findInvalidSignal,
+	resolveBodyType,
 	resolveValidationMode,
 	type ValidationMode,
 } from "./options.js";
@@ -81,6 +83,7 @@ export type PreflightOptions = Pick<
 	| "onRetry"
 	| "headers"
 	| "validation"
+	| "bodyType"
 	| "idempotencyKey"
 >;
 
@@ -98,6 +101,8 @@ export type Preflight =
 			readonly idempotencyKey: string | undefined;
 			/** How the schema reports a rejected body, read once from `validation`. */
 			readonly validationErrors: ValidationMode;
+			/** How the body is sent, read once from `bodyType`. */
+			readonly bodyType: BodyType;
 	  }
 	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
@@ -162,6 +167,10 @@ export const runPreflight = (
 	const validation = resolveValidationMode(options);
 	if (!validation.ok) {
 		return rejectPreflight(validation.message, safeInput, "invalid-option");
+	}
+	const body = resolveBodyType(options);
+	if (!body.ok) {
+		return rejectPreflight(body.message, safeInput, "invalid-option");
 	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
@@ -231,6 +240,7 @@ export const runPreflight = (
 		originEntries: origins.entries,
 		idempotencyKey: idempotency.key,
 		validationErrors: validation.mode,
+		bodyType: body.bodyType,
 	};
 };
 

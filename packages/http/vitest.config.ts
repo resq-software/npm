@@ -20,5 +20,14 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
 	test: {
 		include: ["tests/**/*.test.ts"],
+		// Type-level assertions (overloads, `@ts-expect-error`) live in
+		// tests/**/*.test-d.ts and are checked by the typechecker, not run. `enabled:
+		// true` makes `vitest run` (the `test` script) type-check them as part of the
+		// suite.
+		typecheck: {
+			enabled: true,
+			include: ["tests/**/*.test-d.ts"],
+			tsconfig: "./tsconfig.test.json",
+		},
 	},
 });
