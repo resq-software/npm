@@ -16,6 +16,16 @@
   limitations under the License.
 -->
 
+## 3.6.0
+
+### Minor Changes
+
+- [#468](https://github.com/resq-software/npm/pull/468) [`f7586a5`](https://github.com/resq-software/npm/commit/f7586a53cfff1d51982a3b59567a3713e174dc2a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add onAttempt and onSettled hooks: onAttempt observes each attempt before its send, and onSettled reports once how a call ended, with its attempts, duration, status and error
+
+### Patch Changes
+
+- [#468](https://github.com/resq-software/npm/pull/468) [`f7586a5`](https://github.com/resq-software/npm/commit/f7586a53cfff1d51982a3b59567a3713e174dc2a) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Read each option at most once per call even when its getter throws: later reads throw the same value instead of calling the getter again
+
 ## 3.5.0
 
 ### Minor Changes
