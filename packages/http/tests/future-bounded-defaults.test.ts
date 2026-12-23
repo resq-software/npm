@@ -117,6 +117,11 @@ const failureOf = (exit: Run["exit"]): FetcherError => {
 	return reason.error;
 };
 
+/** Options a test can change after building them, as a `baseUrl` function might. */
+type MutableOptions = {
+	-readonly [K in keyof FetcherOptions<unknown>]: FetcherOptions<unknown>[K];
+};
+
 const valueOf = (exit: Run["exit"]): unknown => {
 	if (!Exit.isSuccess(exit)) throw new Error("expected the call to succeed");
 	return exit.value;
@@ -295,6 +300,121 @@ describe("future.boundedDefaults: retries: Infinity", () => {
 		expect(failureOf(exit).message).toBe(
 			'Invalid option "retries": expected a non-negative integer or Infinity, got -1',
 		);
+	});
+});
+
+describe("future.boundedDefaults: retries and deadline are read once", () => {
+	it("refuses a retries getter that answers Infinity first, reading it once", async () => {
+		let reads = 0;
+		const options = {
+			future: ON,
+			get retries() {
+				reads += 1;
+				return reads === 1 ? Number.POSITIVE_INFINITY : 0;
+			},
+		};
+
+		const { exit, requests } = await run(options, flaky(5));
+
+		expect(failureOf(exit)).toMatchObject({ kind: "rejected", reason: "invalid-option" });
+		expect(requests).toBe(0);
+		expect(reads).toBe(1);
+	});
+
+	it("runs a retries getter's first answer, not a later Infinity", async () => {
+		let reads = 0;
+		const options = {
+			future: ON,
+			retryDelay: 1,
+			get retries() {
+				reads += 1;
+				return reads === 1 ? 0 : Number.POSITIVE_INFINITY;
+			},
+		};
+
+		const { exit, requests } = await run(options, flaky(5));
+
+		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 503 });
+		expect(requests).toBe(1);
+		expect(reads).toBe(1);
+	});
+
+	it("keeps the deadline pre-flight saw when a baseUrl function removes it", async () => {
+		const options: MutableOptions = {
+			future: ON,
+			retries: Number.POSITIVE_INFINITY,
+			retryDelay: 1_000,
+			retryJitter: "none",
+			deadline: 2_500,
+		};
+		options.baseUrl = () => {
+			options.deadline = undefined;
+			return "https://api.test";
+		};
+
+		const { exit, requests } = await run(options, flaky(1_000));
+
+		expect(failureOf(exit)).toMatchObject({ kind: "deadline" });
+		// Requests at 0 and 1000 ms; the 2000 ms backoff would pass the 2500 ms deadline.
+		expect(requests).toBe(2);
+	});
+
+	it("runs the retries pre-flight saw when a baseUrl function raises them", async () => {
+		const options: MutableOptions = {
+			future: ON,
+			retries: 1,
+			retryDelay: 1,
+		};
+		options.baseUrl = () => {
+			options.retries = Number.POSITIVE_INFINITY;
+			return "https://api.test";
+		};
+
+		const { exit, requests } = await run(options, flaky(1_000));
+
+		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 503 });
+		expect(requests).toBe(2);
+	});
+
+	it("reads every numeric option once, with or without the flag", async () => {
+		for (const future of [ON, {}]) {
+			const reads = new Map<string, number>();
+			const counted = (name: string, value: number) => ({
+				get: () => {
+					reads.set(name, (reads.get(name) ?? 0) + 1);
+					return value;
+				},
+				enumerable: true,
+			});
+			const options = Object.defineProperties({ future } as FetcherOptions<unknown>, {
+				retries: counted("retries", 1),
+				retryDelay: counted("retryDelay", 1),
+				maxRetryDelay: counted("maxRetryDelay", 10),
+				timeout: counted("timeout", 1_000),
+				deadline: counted("deadline", 60_000),
+				maxRetryAfter: counted("maxRetryAfter", 1_000),
+				maxErrorBodyChars: counted("maxErrorBodyChars", 100),
+				maxResponseBytes: counted("maxResponseBytes", MIB),
+				maxErrorBodyBytes: counted("maxErrorBodyBytes", KIB),
+				maxRedirects: counted("maxRedirects", 3),
+			});
+
+			const { requests } = await run(options, flaky(1));
+
+			expect(requests).toBe(2);
+			expect(Object.fromEntries(reads)).toEqual({
+				retries: 1,
+				retryDelay: 1,
+				maxRetryDelay: 1,
+				timeout: 1,
+				deadline: 1,
+				maxRetryAfter: 1,
+				maxErrorBodyChars: 1,
+				maxResponseBytes: 1,
+				maxErrorBodyBytes: 1,
+				maxRedirects: 1,
+			});
+		}
 	});
 });
 

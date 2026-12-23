@@ -81,22 +81,26 @@ export const executeFetch = <T>(
 	// Under `future.boundedDefaults`, the defaults of the options it bounds; a value
 	// the caller set, `Infinity` included, is used as it is.
 	const bounded = preflight.future.boundedDefaults;
+	// The numeric options come from pre-flight's snapshot, read once and validated
+	// there, never from `options` again.
 	const {
 		retries = 0,
 		retryDelay = 1_000,
-		retryJitter = bounded ? BOUNDED_DEFAULTS.retryJitter : "none",
 		maxRetryDelay = bounded ? BOUNDED_DEFAULTS.maxRetryDelay : Number.POSITIVE_INFINITY,
-		onError,
-		onAttemptError,
-		onRetry,
 		timeout = 10_000,
 		deadline: deadlineOption,
-		respectRetryAfter = true,
 		maxRetryAfter = DEFAULT_MAX_RETRY_AFTER_MS,
 		maxErrorBodyChars = DEFAULT_MAX_ERROR_BODY_CHARS,
 		maxResponseBytes = bounded ? BOUNDED_DEFAULTS.maxResponseBytes : Number.POSITIVE_INFINITY,
 		maxErrorBodyBytes = bounded ? BOUNDED_DEFAULTS.maxErrorBodyBytes : Number.POSITIVE_INFINITY,
 		maxRedirects = DEFAULT_MAX_REDIRECTS,
+	} = preflight.numbers;
+	const {
+		retryJitter = bounded ? BOUNDED_DEFAULTS.retryJitter : "none",
+		onError,
+		onAttemptError,
+		onRetry,
+		respectRetryAfter = true,
 		retryOn,
 		headers = {},
 		schema,

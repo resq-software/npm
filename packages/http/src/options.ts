@@ -56,6 +56,29 @@ const NUMERIC_RULES = {
 /** The numeric options the fetcher validates. */
 export type NumericOptionName = keyof typeof NUMERIC_RULES;
 
+/** The numeric options as pre-flight validated them: each a number, or unset. */
+export type NumericOptions = Readonly<Partial<Record<NumericOptionName, number>>>;
+
+/**
+ * Reads each numeric option from `options` once, into a frozen record that
+ * pre-flight validates and execution then uses. A getter, or a `baseUrl`
+ * function that changes `options` after validation, cannot hand execution a
+ * value pre-flight did not check (a `retries: Infinity` it would have refused
+ * without a deadline, say). A getter that throws propagates, as it did when
+ * pre-flight read it directly.
+ *
+ * @internal
+ */
+export const readNumericOptions = (
+	options: Readonly<Partial<Record<NumericOptionName, unknown>>>,
+): Readonly<Partial<Record<NumericOptionName, unknown>>> => {
+	const values: Partial<Record<NumericOptionName, unknown>> = {};
+	for (const name of Object.keys(NUMERIC_RULES) as NumericOptionName[]) {
+		values[name] = options[name];
+	}
+	return Object.freeze(values);
+};
+
 const describeRule = (rule: NumericRule): string =>
 	`a non-negative ${rule.integer ? "integer" : "number"}${rule.infinite ? " or Infinity" : ""}`;
 

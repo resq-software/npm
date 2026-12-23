@@ -34,10 +34,12 @@ import {
 	findInvalidHook,
 	findInvalidJitter,
 	findInvalidNumericOption,
+	type NumericOptions,
 	findInvalidSignal,
 	type ResolvedFuture,
 	resolveBodyType,
 	findUnboundedRetries,
+	readNumericOptions,
 	resolveFuture,
 	resolveTracing,
 	resolveValidationMode,
@@ -116,6 +118,12 @@ export type Preflight =
 			readonly clientSpan: boolean;
 			/** The 4.0 opt-ins, each read once from `future`. */
 			readonly future: ResolvedFuture;
+			/**
+			 * The numeric options (`retries`, `deadline`, `timeout`, ...), each read
+			 * once and validated here; execution uses these, not `options`, so what
+			 * runs is what pre-flight checked.
+			 */
+			readonly numbers: NumericOptions;
 	  }
 	| {
 			readonly _tag: "Rejected";
@@ -207,8 +215,9 @@ const checkPreflight = (
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
 
+	const numbers = readNumericOptions(options);
 	const invalidOption =
-		findInvalidNumericOption(options) ??
+		findInvalidNumericOption(numbers) ??
 		findInvalidJitter(options.retryJitter) ??
 		findInvalidSignal(options.signal) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
@@ -236,7 +245,7 @@ const checkPreflight = (
 	if (!future.ok) {
 		return rejectPreflight(future.message, safeInput, "invalid-option");
 	}
-	const unbounded = future.future.boundedDefaults ? findUnboundedRetries(options) : undefined;
+	const unbounded = future.future.boundedDefaults ? findUnboundedRetries(numbers) : undefined;
 	if (unbounded !== undefined) {
 		return rejectPreflight(unbounded, safeInput, "invalid-option");
 	}
@@ -311,6 +320,8 @@ const checkPreflight = (
 		bodyType: body.bodyType,
 		clientSpan: tracing.clientSpan,
 		future: future.future,
+		// Every entry passed `findInvalidNumericOption` above: a number, or unset.
+		numbers: numbers as NumericOptions,
 	};
 };
 

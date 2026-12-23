@@ -232,7 +232,7 @@ const report = fetcher<Report>("https://api.example.com/report", "GET", {
 - Bytes are counted after any decompression the `HttpClient` does, so a small compressed download cannot expand past the limit. A `Content-Length` above `maxResponseBytes` fails before a byte is read, unless the body is compressed (the header then counts encoded bytes) or the header is not one plain number.
 - A response with no body (a `HEAD` response, `204`, `205`, `304`) reads as empty under any limit, `0` included.
 - Both accept a non-negative integer, or `Infinity` (the default). Anything else fails pre-flight as `rejected` with reason `invalid-option`.
-- With neither option set, bodies are read whole and parsed as before.
+- With neither option set, bodies are read whole and parsed as before (without `future.boundedDefaults`; under it, the 10 MiB and 64 KiB defaults apply).
 
 ### Opting into 4.0
 
