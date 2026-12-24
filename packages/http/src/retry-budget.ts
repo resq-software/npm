@@ -29,6 +29,7 @@
 
 import { type Brand, unsafeBrand } from "@resq-systems/types";
 import { type Effect, Ref } from "effect";
+import { describeValue, readPolicyOptions } from "./policy-options.js";
 
 //#region Types
 
@@ -108,10 +109,7 @@ export type RetryBudget = Brand<RetryBudgetFields, "RetryBudget">;
 
 const DEFAULTS = { ratio: 0.1, initial: 10, max: 100 } as const;
 
-const FIELDS: ReadonlyArray<string> = ["ratio", "initial", "max"];
-
-/** Longest piece of an unknown option's name shown in an error. */
-const MAX_SHOWN_NAME = 64;
+const FIELDS: ReadonlyArray<keyof typeof DEFAULTS> = ["ratio", "initial", "max"];
 
 /**
  * Each budget's tokens, keyed by the budget itself, so only an object
@@ -126,36 +124,6 @@ const STATE = new WeakMap<object, Ref.Ref<number>>();
  * ten earnings of `0.1` (`0.9999999999999999`) pay for a retry.
  */
 const WHOLE_TOKEN_TOLERANCE = 1e-9;
-
-/** `Array.isArray`, without the throw a revoked `Proxy` gives. */
-const isArraySafely = (value: unknown): boolean => {
-	try {
-		return Array.isArray(value);
-	} catch {
-		return false;
-	}
-};
-
-/** What `value` is, for an error message; never throws, whatever it is given. */
-const describe = (value: unknown): string =>
-	typeof value === "number"
-		? String(value)
-		: value === null
-			? "null"
-			: isArraySafely(value)
-				? "array"
-				: typeof value;
-
-/** `options`' own keys, or a `TypeError` when they cannot be read (a revoked `Proxy`, say). */
-const keysOf = (options: object): ReadonlyArray<string> => {
-	try {
-		return Object.keys(options);
-	} catch (error) {
-		throw new TypeError("retryBudget: expected an options object, got one that cannot be read", {
-			cause: error,
-		});
-	}
-};
 
 /**
  * Makes a retry budget: a token bucket that calls share to limit how many
@@ -175,30 +143,13 @@ const keysOf = (options: object): ReadonlyArray<string> => {
  *   exceeds `max`. A field that could not be read is kept as the `cause`.
  */
 export const retryBudget = (options: RetryBudgetOptions = {}): RetryBudget => {
-	if (typeof options !== "object" || options === null || isArraySafely(options)) {
-		throw new TypeError(`retryBudget: expected an options object, got ${describe(options)}`);
-	}
-	for (const key of keysOf(options)) {
-		if (!FIELDS.includes(key)) {
-			const shown = `${JSON.stringify(key.slice(0, MAX_SHOWN_NAME))}${key.length > MAX_SHOWN_NAME ? "..." : ""}`;
-			throw new TypeError(
-				`retryBudget: unknown option ${shown}: expected "ratio", "initial" or "max"`,
-			);
-		}
-	}
+	const field = readPolicyOptions("retryBudget", options, FIELDS);
 	const read = (name: keyof typeof DEFAULTS): number => {
-		let value: unknown;
-		try {
-			value = options[name];
-		} catch (error) {
-			throw new TypeError(`retryBudget: invalid option "${name}": its value cannot be read`, {
-				cause: error,
-			});
-		}
+		const value = field(name);
 		if (value === undefined) return DEFAULTS[name];
 		if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
 			throw new TypeError(
-				`retryBudget: invalid option "${name}": expected a finite, non-negative number, got ${describe(value)}`,
+				`retryBudget: invalid option "${name}": expected a finite, non-negative number, got ${describeValue(value)}`,
 			);
 		}
 		return value;
@@ -247,7 +198,7 @@ export const isRetryBudget = (value: unknown): value is RetryBudget =>
 export const findInvalidRetryBudget = (value: unknown): string | undefined =>
 	value === undefined || isRetryBudget(value)
 		? undefined
-		: `Invalid option "retryBudget": expected a budget made by retryBudget(), got ${describe(value)}`;
+		: `Invalid option "retryBudget": expected a budget made by retryBudget(), got ${describeValue(value)}`;
 
 /** The budget's tokens. Only called with a budget pre-flight accepted. */
 const stateOf = (budget: RetryBudget): Ref.Ref<number> => {

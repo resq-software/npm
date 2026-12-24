@@ -108,6 +108,11 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  *   limit was exceeded (a limiter consumed with `onExceeded: "fail"`; Effect's
  *   `withRateLimiter` waits instead). Retried the same way, and final under
  *   `future.strictRetry`.
+ *
+ * Rejected while waiting to send:
+ * - `concurrency-limited`: the call's `originLimit` already had `concurrency`
+ *   attempts in flight and `maxQueue` calls waiting for its origin. Nothing was
+ *   sent for that attempt; never retried.
  */
 export type FetcherErrorReason =
 	| "invalid-option"
@@ -127,7 +132,8 @@ export type FetcherErrorReason =
 	| "body-read"
 	| "client-error"
 	| "circuit-open"
-	| "rate-limited";
+	| "rate-limited"
+	| "concurrency-limited";
 
 /**
  * The response headers a `status` failure keeps, by lowercase name: the

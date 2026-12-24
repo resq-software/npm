@@ -32,6 +32,7 @@ import { asBodyFree, FetcherError, type FetcherValidationError, isFetcherError }
 import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { BOUNDED_DEFAULTS } from "./options.js";
+import { withOriginPermit } from "./origin-limit.js";
 import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
@@ -41,6 +42,7 @@ import {
 	type AttemptFailure,
 	type CallProgress,
 	DEFAULT_MAX_RETRY_AFTER_MS,
+	OriginRefusal,
 	type RetryPolicy,
 	type RunState,
 	runWithRetries,
@@ -119,6 +121,8 @@ export const executeFetch = <T>(
 		signal,
 		// Pre-flight accepted it: a budget made by `retryBudget`, or unset.
 		retryBudget,
+		// Pre-flight accepted it: a limit made by `originLimit`, or unset.
+		originLimit,
 	} = options;
 	const {
 		target,
@@ -357,6 +361,34 @@ export const executeFetch = <T>(
 						: { onAttempt: (attempt: number) => onAttempt({ attempt, method, url: safeUrl }) }),
 					...(progress === undefined ? {} : { progress }),
 					...(retryBudget === undefined ? {} : { budget: retryBudget }),
+					...(originLimit === undefined
+						? {}
+						: {
+								// Keyed by the first request's origin, the one every attempt
+								// starts from; hops elsewhere hold this permit, not their own.
+								originPermit: <A>(attempt: number, run: Effect.Effect<A, AttemptFailure>) =>
+									withOriginPermit(
+										originLimit,
+										parsedUrl.origin,
+										Effect.flatMap(currentTraceId, (traceId) =>
+											Effect.fail(
+												new OriginRefusal(
+													finish(
+														new FetcherError(
+															`Too many calls for this origin: originLimit allows ${originLimit.concurrency} at a time and ${originLimit.maxQueue} waiting`,
+															safeUrl,
+															undefined,
+															undefined,
+															attempt,
+															{ traceId, kind: "rejected", reason: "concurrency-limited" },
+														),
+													),
+												),
+											),
+										),
+										run,
+									),
+							}),
 					// Under `future.terminalOnError` the run calls `onError` itself, as a
 					// hook bounded by the deadline and the signal.
 					...(future.terminalOnError && onError !== undefined ? { onError } : {}),
