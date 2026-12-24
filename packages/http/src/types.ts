@@ -524,8 +524,10 @@ export interface FetcherOptions<T = unknown> {
 	 * and is released before the backoff sleep; it is keyed by the first
 	 * request's origin. Waiting for one counts against {@link deadline}, not
 	 * {@link timeout}. Past its `maxQueue` waiting calls, a call fails at once as
-	 * `rejected` with reason `concurrency-limited`. Anything else fails
-	 * pre-flight as `invalid-option`. No limit by default.
+	 * `rejected` with reason `concurrency-limited`. A retry takes its permit when
+	 * its attempt starts, after {@link onRetry} has announced it, so a retry the
+	 * limit refuses was announced but never sent. Anything else fails pre-flight
+	 * as `invalid-option`. No limit by default.
 	 */
 	originLimit?: OriginLimit;
 	/**
@@ -637,7 +639,10 @@ export interface FetcherOptions<T = unknown> {
 	 * cannot be encoded). Its other rules, including what it may return and how
 	 * its failures are handled, are {@link onAttemptError}'s. The order within a
 	 * call is fixed: `onAttempt`, then `onAttemptError`, then `onRetry` or
-	 * `onError`, then {@link onSettled}.
+	 * `onError`, then {@link onSettled}. Under {@link originLimit} it runs once
+	 * the attempt holds its permit, so a call it awaits to the same origin
+	 * through the same limit needs a second permit: give such calls their own
+	 * limit, or none.
 	 */
 	onAttempt?: (event: AttemptEvent) => FetcherHookResult;
 	/**

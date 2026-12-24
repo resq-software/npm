@@ -617,18 +617,21 @@ export const runWithRetries = <T extends { readonly status: number }>(
 					return runAttempt(starting);
 				});
 				const { onAttempt, originPermit } = hooks;
+				if (onAttempt === undefined && originPermit === undefined) return send;
+				// A hook that fires the signal and returns, or a signal that fires as a
+				// permit frees up, could otherwise reach the send before the race's
+				// abort branch runs, though its listener has already fired. Waiting here
+				// leaves the outcome to that branch, which ends the run as aborted, with
+				// nothing sent.
+				const guardedSend = Effect.suspend(() =>
+					abort?.signal.aborted === true ? Effect.never : send,
+				);
 				const announced =
 					onAttempt === undefined
-						? send
+						? guardedSend
 						: Effect.andThen(
 								runObserver("onAttempt", () => onAttempt(starting)),
-								Effect.suspend(() =>
-									// A hook that fires the signal and returns would otherwise reach
-									// the send before the race's abort branch runs, though its
-									// listener has already fired. Waiting here leaves the outcome to
-									// that branch, which ends the run as aborted, with nothing sent.
-									abort?.signal.aborted === true ? Effect.never : send,
-								),
+								guardedSend,
 							);
 				// The permit comes first, then `onAttempt`, then the send; it is held
 				// until the attempt ends, so it is released before the backoff sleep.

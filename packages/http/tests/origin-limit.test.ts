@@ -537,6 +537,45 @@ describe("limiting attempts per origin", () => {
 		expect(svc.sends.map((send) => new URL(send.url).pathname)).toEqual(["/slow-hook", "/other"]);
 	});
 
+	it("leaves a call onAttempt awaits through the same limit waiting until the deadline", async () => {
+		const limit = originLimit({ concurrency: 1 });
+		const svc = service();
+		const { exits, endedAt } = await runTogether(
+			[
+				get(`${A}/outer`, {
+					originLimit: limit,
+					deadline: 500,
+					// The hook runs under the outer call's only permit, so the call it
+					// awaits waits for that permit until the outer call's deadline.
+					onAttempt: () => Effect.provide(get(`${A}/nested`, { originLimit: limit }), svc.layer),
+				}),
+			],
+			svc.layer,
+		);
+		expect(failureOf(exits[0])).toMatchObject({ kind: "deadline" });
+		expect(endedAt[0]).toBe(500);
+		expect(svc.sends).toEqual([]);
+		expect(trackedOrigins(limit)).toBe(0);
+	});
+
+	it("runs a call onAttempt awaits through its own limit", async () => {
+		const limit = originLimit({ concurrency: 1 });
+		const forHooks = originLimit({ concurrency: 1 });
+		const svc = service();
+		const { exits } = await runTogether(
+			[
+				get(`${A}/outer`, {
+					originLimit: limit,
+					onAttempt: () => Effect.provide(get(`${A}/nested`, { originLimit: forHooks }), svc.layer),
+				}),
+			],
+			svc.layer,
+		);
+		expect(succeeded(exits[0])).toBe(true);
+		expect(sentAt(svc.sends, "/nested")).toEqual([0]);
+		expect(sentAt(svc.sends, "/outer")).toEqual([100]);
+	});
+
 	it("works the same through request() and fetcher()", async () => {
 		const limit = originLimit({ concurrency: 1 });
 		const svc = service();
@@ -589,6 +628,28 @@ describe("waiting for a permit", () => {
 		expect(sentAt(svc.sends, "/aborted")).toEqual([]);
 		expect(succeeded(exits[2])).toBe(true);
 		expect(sentAt(svc.sends, "/later")).toEqual([1_000]);
+		expect(trackedOrigins(limit)).toBe(0);
+	});
+
+	it("sends nothing when the signal fires as its permit frees up", async () => {
+		const limit = originLimit({ concurrency: 1 });
+		const svc = service();
+		const controller = new AbortController();
+		const { exits } = await runTogether(
+			[
+				// The holder's permit is released, waking the waiter, and only then
+				// does its own finalizer fire the waiter's signal: the waiter resumes
+				// with the signal already fired.
+				get(`${A}/hold`, { originLimit: limit }).pipe(
+					Effect.ensuring(Effect.sync(() => controller.abort())),
+				),
+				get(`${A}/aborted`, { originLimit: limit, signal: controller.signal }),
+			],
+			svc.layer,
+		);
+		expect(succeeded(exits[0])).toBe(true);
+		expect(failureOf(exits[1])).toMatchObject({ kind: "aborted" });
+		expect(sentAt(svc.sends, "/aborted")).toEqual([]);
 		expect(trackedOrigins(limit)).toBe(0);
 	});
 

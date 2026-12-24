@@ -77,6 +77,14 @@ export interface OriginLimitFields {
  *   `concurrency-limited`, never retried. That refusal fires only `onError` and
  *   `onSettled`, with the attempt that was about to start; a retry it refuses
  *   gives back its `retryBudget` token.
+ * - **Admission comes at the attempt.** A retry takes its permit when its
+ *   attempt starts, after `onAttemptError` (`willRetry: true`) and `onRetry`
+ *   have announced it, so a retry refused, or ended while it waits, was
+ *   announced but never sent; `onSettled`'s `attempts` counts it.
+ * - **`onAttempt` runs under the permit.** A call that hook awaits to the same
+ *   origin through the same limit needs a second permit, and with every permit
+ *   held that way it never gets one: only the deadline, the signal or an
+ *   interruption ends the wait. Give such calls their own limit, or none.
  */
 export type OriginLimit = Brand<OriginLimitFields, "OriginLimit">;
 
