@@ -574,7 +574,8 @@ export class FetcherValidationError extends Error {
  * @property attempt - Attempt number (1-indexed) at which the failure
  *   occurred. Pre-flight and body-encoding failures report `1`.
  * @property traceId - Active trace ID or upstream `traceparent` trace ID when available.
- * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds on `429`/`503` responses.
+ * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds, on a response whose
+ *   status is in `DEFAULT_RETRY_STATUSES`.
  * @property kind - What kind of failure this is (see {@link FetcherErrorKind}).
  * @property reason - Why a `rejected` or `transport` failure happened (see
  *   {@link FetcherErrorReason}); absent for the other kinds.

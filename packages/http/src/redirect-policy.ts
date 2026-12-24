@@ -131,7 +131,10 @@ export const makePrepare = (
 				? withMultipartBoundary(withKey(request))
 				: withMultipartBoundary(withoutInheritedKey(request));
 		}
-		if (url.origin !== exemptOrigin) {
+		// The exemption covers the host lists only: a `blob:` URL takes the origin
+		// of the URL inside it, so it can sit on the exempt origin and still leave
+		// http(s).
+		if (!isHttpProtocol(url.protocol) || url.origin !== exemptOrigin) {
 			const refusal = refuseTarget(url, sent > 1, options);
 			if (refusal !== undefined) return refusal;
 		}
@@ -256,7 +259,8 @@ export const unfollowedRedirect = (
 /**
  * Why a redirect hop to `url` must not be requested, as {@link makePrepare}
  * decides it: a hop to the exempt origin (the trusted origin of an unchecked
- * relative request) skips the host lists, but no hop may leave http(s).
+ * relative request) skips the host lists, but no hop may leave http(s), not
+ * even a `blob:` URL whose inner origin is the exempt one.
  */
 const refuseHop = (
 	url: URL,
@@ -264,7 +268,9 @@ const refuseHop = (
 	options: PreflightOptions,
 ): RedirectRefusal | undefined => {
 	const exemptOrigin = target.checkHosts ? undefined : target.trustedOrigin;
-	return url.origin === exemptOrigin ? undefined : refuseTarget(url, true, options);
+	return isHttpProtocol(url.protocol) && url.origin === exemptOrigin
+		? undefined
+		: refuseTarget(url, true, options);
 };
 
 /**

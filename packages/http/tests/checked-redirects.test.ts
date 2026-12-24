@@ -318,6 +318,43 @@ describe("the redirect rule: hops to other schemes", () => {
 		expect(error.message).toBe(`Redirect to a '${protocol}' URL is not allowed`);
 		expect(requests).toHaveLength(1);
 	});
+
+	// A `blob:` URL's origin is that of the URL inside it, so a hop to
+	// `blob:<base origin>/...` is on the trusted origin of a relative request,
+	// which the host lists exempt. The scheme check must not be exempt with them.
+	describe.each([
+		["without host lists", {}],
+		["with host lists", { allowedHosts: ["cdn.test"] }],
+	] as const)("a blob: hop on a relative request's own origin, %s", (_label, hostLists) => {
+		const runRelative = async (options: FetcherOptions<unknown>) => {
+			const { requests, layer } = scripted(startTo(`blob:${ORIGIN}/0b6f3c1e`));
+			const exit = await Effect.runPromise(
+				Effect.exit(
+					call("/start", { baseUrl: ORIGIN, ...hostLists, ...options }).pipe(Effect.provide(layer)),
+				),
+			);
+			return { exit, requests };
+		};
+
+		it("is refused before it is sent", async () => {
+			const { exit, requests } = await runRelative({ retries: 2 });
+
+			const error = failureOf(exit);
+			expect(error).toMatchObject({ kind: "rejected", reason: "redirect-refused", attempt: 1 });
+			expect(error.message).toBe("Redirect to a 'blob:' URL is not allowed");
+			expect(requests).toHaveLength(1);
+		});
+
+		it("is refused at the limit, without a location", async () => {
+			const { exit, requests } = await runRelative({ maxRedirects: 0 });
+
+			const error = failureOf(exit);
+			expect(error).toMatchObject({ reason: "redirect-refused", status: undefined });
+			expect(error.message).toBe("Redirect to a 'blob:' URL is not allowed");
+			expect(error.location).toBeUndefined();
+			expect(requests).toHaveLength(1);
+		});
+	});
 });
 
 describe("the redirect rule: a redirect left unfollowed at the limit", () => {

@@ -167,8 +167,8 @@ export interface SettledEvent {
 	readonly status?: number;
 	/**
 	 * The failure the call ended with, for `"failure"`. Absent only when the call
-	 * died of a defect rather than a typed failure (in legacy mode, an
-	 * {@link FetcherOptions.onError} that throws), which is never passed on.
+	 * died of a defect rather than a typed failure (a defect in a custom client,
+	 * say), which is never passed on.
 	 */
 	readonly error?: FetcherError | FetcherValidationError;
 }
@@ -177,10 +177,9 @@ export interface SettledEvent {
  * What {@link FetcherOptions.onAttemptError}, {@link FetcherOptions.onRetry},
  * {@link FetcherOptions.onAttempt} and {@link FetcherOptions.onSettled}
  * may return: nothing, a promise, or an Effect that needs no services. The
- * fetcher waits for a promise or an Effect before it goes on, unlike
- * {@link FetcherOptions.onError}, which is never awaited (except under
- * {@link FutureOptions.terminalOnError}). What either resolves
- * to is ignored, and a rejection or failure is handled like a throw.
+ * fetcher waits for a promise or an Effect before it goes on, as it does for
+ * whatever {@link FetcherOptions.onError} returns. What either resolves to
+ * is ignored, and a rejection or failure is handled like a throw.
  *
  * Any other value is refused by the type, so an Effect that still needs a
  * service cannot slip through. A one-expression hook whose expression has a
@@ -512,8 +511,8 @@ export interface FetcherOptions<T = unknown> {
 	 * number, or `Infinity` for none; defaults to `10000`. Elapsing it fails the
 	 * attempt with a {@link FetcherError}. `status` is absent unless headers had
 	 * already arrived with a non-2xx status, which is kept (with its `Retry-After`)
-	 * so a stalled non-429 `4xx` body is not retried and a stalled `429`/`503` body
-	 * still waits as the server asked.
+	 * so a stalled body is retried only when its status is in
+	 * `DEFAULT_RETRY_STATUSES`, and then waits as the server asked.
 	 */
 	timeout?: number;
 	/**
@@ -742,10 +741,9 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * Encoding for a request body on `POST`/`PUT`/`PATCH` (and on
-	 * `DELETE`/`OPTIONS` under {@link FutureOptions.strictBody}). Without that
-	 * flag, a `null` or `undefined` body means no body; with it, only
-	 * `undefined` does.
+	 * Encoding for a request body. Only `undefined` means no body (`null` is
+	 * sent as the JSON document `null`), and a body is sent with any method but
+	 * `GET` and `HEAD`, which refuse one (`body-not-allowed`).
 	 *
 	 * - `"json"` (default) sends `JSON.stringify` of the body as `application/json`.
 	 * - `"text"` sends `JSON.stringify` of objects or `String(...)` of primitives
