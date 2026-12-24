@@ -428,26 +428,46 @@ export const asBodyFree = <E extends FetcherError>(error: E): E => {
  * its message the one `toSafeJSON()` reports, a `FetcherError` in its `cause`
  * or `lastFailure` copied the same way (one reached twice is copied once; a
  * chain that loops back is cut there), and serialising as its `toSafeJSON()`.
- * Every other field is kept, `responseData` and `bodyExcerpt` included; a
- * `cause` that is not a `FetcherError` is kept as it is.
+ * With `redaction`, the call handing the copy on redacts each copy's `url`,
+ * `location` and message as it redacts its own, so a nested call that redacts
+ * less cannot carry a value that call hides. Every other field is kept,
+ * `responseData` and `bodyExcerpt` included; a `cause` that is not a
+ * `FetcherError` is kept as it is.
  *
  * `error` itself is never touched, so a frozen error, or one its owner still
  * holds, stays as it was.
  *
  * @internal
  */
-export const bodyFreeCopy = (error: FetcherError): FetcherFailure =>
-	copyBodyFree(error, { active: new Set(), done: new Map() });
+export const bodyFreeCopy = (error: FetcherError, redaction?: CopyRedaction): FetcherFailure =>
+	copyBodyFree(error, { active: new Set(), done: new Map(), redaction });
+
+/**
+ * How the call handing a {@link bodyFreeCopy} on redacts it: `url` redacts a
+ * URL (`url` and `location`), `text` the URLs a message quotes.
+ *
+ * @internal
+ */
+export interface CopyRedaction {
+	readonly url: (url: string) => string;
+	readonly text: (message: string) => string;
+}
 
 /**
  * What one {@link bodyFreeCopy} has seen so far: `active` holds the errors whose
  * copy is still being built (the path from the outermost error down to this
- * one), `done` the copy of each error already finished.
+ * one), `done` the copy of each error already finished. `redaction` is the one
+ * it was given.
  */
 interface CopyState {
 	readonly active: Set<FetcherError>;
 	readonly done: Map<FetcherError, FetcherFailure>;
+	readonly redaction: CopyRedaction | undefined;
 }
+
+/** `url` as the copy reports it: redacted by `state.redaction`, when there is one. */
+const copiedUrl = (url: string, state: CopyState): string =>
+	state.redaction === undefined ? url : state.redaction.url(url);
 
 /** `value` when it is a `FetcherError`; a revoked `Proxy`, which throws on `instanceof`, is not. */
 const asFetcherError = (value: unknown): FetcherError | undefined =>
@@ -480,11 +500,12 @@ const copyBodyFree = (error: FetcherError, state: CopyState): FetcherFailure => 
 };
 
 const buildBodyFreeCopy = (error: FetcherError, state: CopyState): FetcherFailure => {
+	const url = copiedUrl(error.url, state);
 	if (error instanceof FetcherValidationError) {
 		return asBodyFree(
 			new FetcherValidationError(
 				VALIDATION_FAILED_MESSAGE,
-				error.url,
+				url,
 				error.problems,
 				error.responseData,
 				error.attempt,
@@ -496,10 +517,12 @@ const buildBodyFreeCopy = (error: FetcherError, state: CopyState): FetcherFailur
 	const causeCopy = copyNested(nestedCause, state);
 	// Usually the same object as `cause`: `state.done` hands back that copy.
 	const lastCopy = copyNested(asFetcherError(error.lastFailure), state);
+	const message = safeMessage(error);
+	const { location } = error;
 	return asBodyFree(
 		createFetcherError(
-			safeMessage(error),
-			error.url,
+			state.redaction === undefined ? message : state.redaction.text(message),
+			url,
 			error.status,
 			error.responseData,
 			error.attempt,
@@ -518,7 +541,7 @@ const buildBodyFreeCopy = (error: FetcherError, state: CopyState): FetcherFailur
 				limit: error.limit,
 				received: error.received,
 				source: error.source,
-				location: error.location,
+				location: location === undefined ? undefined : copiedUrl(location, state),
 				headers: error.headers,
 			},
 		),

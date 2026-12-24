@@ -37,6 +37,7 @@ import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
 import {
 	asBodyFree,
 	bodyFreeCopy,
+	type CopyRedaction,
 	createFetcherError,
 	FetcherError,
 	type FetcherErrorReason,
@@ -205,8 +206,16 @@ const attemptOnce = <T>(
 		// none. Inside another call's send step it is the predicate that call's
 		// override replaced, so this call follows its own `tracing` option.
 		const ambientDisabledWhen = yield* HttpClient.TracerDisabledWhen;
-		/** A FetcherError the client raised, as this call hands it on. */
-		const passOn = (error: FetcherError): FetcherFailure => bodyFreeCopy(error);
+		/**
+		 * A FetcherError the client raised, as this call hands it on: its URLs
+		 * redacted as this call redacts its own, whatever the call that built it
+		 * redacted.
+		 */
+		const redaction: CopyRedaction = {
+			url: (url) => redactUrlWithPatterns(url, plan.redactedQueryNames),
+			text: plan.scrub,
+		};
+		const passOn = (error: FetcherError): FetcherFailure => bodyFreeCopy(error, redaction);
 		const callerDisabledWhen = yield* callerTracerDisabledWhen;
 		const override = plan.clientSpan ? undefined : skippingEveryRequest(callerDisabledWhen);
 		const finish =
