@@ -628,9 +628,11 @@ export interface FetcherOptions<T = unknown> {
 	 * key that differs from an `Idempotency-Key` set by hand in {@link headers} or
 	 * {@link originHeaders} (`true` always would). A matching key in {@link headers}
 	 * is sent once, scoped like the option's; a matching one in {@link originHeaders}
-	 * still goes to the origin it names. A key set only in {@link headers}, without
-	 * this option, is sent as it is, to every hop. A same-origin hop keeps
-	 * the key whatever its method (a `GET` after a `303` included).
+	 * still goes to the origin it names. Without this option, a key set in
+	 * {@link headers} is the call's key and is handled the same way (until 4.0 it
+	 * went with every hop); an origin's own key in {@link originHeaders} overrides
+	 * it on that origin. A same-origin hop keeps the key whatever its method (a
+	 * `GET` after a `303` included).
 	 *
 	 * With a key on every request it sent, a failed `POST` or `PATCH` is retried
 	 * by the built-in rule as any other method is (see {@link retryOn}). Servers
@@ -643,9 +645,11 @@ export interface FetcherOptions<T = unknown> {
 	idempotencyKey?: string | true;
 	/**
 	 * Where relative paths resolve: an absolute `http(s)` URL, or a function called
-	 * each time the request runs. Replaces the default (no prefix in a browser or
-	 * web worker; otherwise `VITE_SITE_URL`, `SITE_URL`, then
-	 * `http://localhost:5173`). A base
+	 * each time the request runs. Replaces the default: the page's origin in a
+	 * browser page or web worker (no prefix where that origin is opaque or not
+	 * http(s)); otherwise `VITE_SITE_URL`, `SITE_URL`, then
+	 * `http://localhost:5173`. `""` adds no prefix, leaving a relative path for the
+	 * browser to resolve against the page, or for a custom client. A base
 	 * with a path keeps it: `"https://api.example.com/v1"` + `"/users"` requests
 	 * `/v1/users`. See {@link BaseUrl}. The run reads every option before it
 	 * calls a function here, and uses what it read, so a function that changes
@@ -814,7 +818,7 @@ export interface FetcherOptions<T = unknown> {
 	 * If provided, requests to other hosts fail with FetcherError.
 	 *
 	 * Applies to absolute URLs and to relative paths that resolve off the base
-	 * origin (such as `//other.example` in a browser); a plain relative path on the
+	 * origin (such as `//other.example` with `baseUrl: ""` in a browser); a plain relative path on the
 	 * base origin is not checked. The check is made again on the URL the client
 	 * actually sends, after any rewriting by a custom client. With a host list set,
 	 * a URL that leaves the base origin must be `http(s)`. Outside browsers,

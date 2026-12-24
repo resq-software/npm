@@ -84,9 +84,11 @@ export const redirectModeFor = (originEntries: CompiledOriginHeaders): RedirectM
  * Each hop is built from the request as it was before this hook ran, so a key
  * set here never carries over to a hop by itself. A key the request already
  * carries does: one from `FetchHttpClient.RequestInit` (merged onto the request
- * before it is sent) or from a custom client's preprocessing. With the option
- * set it is the call's only key, so such a key is removed from every request
- * before the option's key and the hop's origin headers are applied.
+ * before it is sent) or from a custom client's preprocessing. The call's key
+ * (the option's, or else the one set in `headers`) is its only key, so such a
+ * key is removed from every request before the call's key and then the hop's
+ * origin headers are applied: an origin's own `Idempotency-Key` in
+ * `originHeaders` overrides the call's on that origin.
  *
  * Where the fetcher follows (`followed`) the hook is made even with nothing
  * else to apply, so a hop is never sent to a scheme other than http(s): Bun's
@@ -142,9 +144,15 @@ export const makePrepare = (
 		const scoped = headersForOrigin(originEntries, url.origin);
 		if (scoped === undefined && idempotencyKey === undefined) return request;
 		const base = withoutInheritedKey(request);
-		const withScoped = scoped === undefined ? base : HttpClientRequest.setHeaders(base, scoped);
 		const keyed = idempotencyKey !== undefined && url.origin === keyOrigin;
-		return withMultipartBoundary(keyed ? withKey(withScoped) : withScoped);
+		// The key first, so an origin's own `Idempotency-Key` in `originHeaders`
+		// overrides a key from `headers` on that origin, as origin headers override
+		// the call's. The option's key matches any hand-set one (pre-flight refused
+		// one that differs), so for it the order changes nothing.
+		const withCallKey = keyed ? withKey(base) : base;
+		return withMultipartBoundary(
+			scoped === undefined ? withCallKey : HttpClientRequest.setHeaders(withCallKey, scoped),
+		);
 	};
 };
 

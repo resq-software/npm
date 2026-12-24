@@ -655,7 +655,7 @@ describe("the retry rule: POST and PATCH", () => {
 		expect(attempts).toHaveLength(1);
 	});
 
-	it("counts a key the client's own request step sets, and not one it removes", async () => {
+	it("counts a key the client's own request step sets, and not one a later step removes", async () => {
 		const added = await run({
 			handler: status(503),
 			method: "POST",
@@ -667,12 +667,28 @@ describe("the retry rule: POST and PATCH", () => {
 		const removed = await run({
 			handler: status(503),
 			method: "POST",
-			options: { headers: { "Idempotency-Key": "order-1" } },
 			wrap: (client) =>
-				HttpClient.mapRequest(client, HttpClientRequest.removeHeader("idempotency-key")),
+				HttpClient.mapRequest(
+					HttpClient.mapRequest(client, HttpClientRequest.setHeader("Idempotency-Key", "client-1")),
+					HttpClientRequest.removeHeader("idempotency-key"),
+				),
 		});
 		expect(removed.sent[0]?.headers["idempotency-key"]).toBeUndefined();
 		expect(removed.attempts).toHaveLength(1);
+	});
+
+	it("keeps the call's own key, from headers or the option, when a client step removes it", async () => {
+		const removing = (client: HttpClient.HttpClient) =>
+			HttpClient.mapRequest(client, HttpClientRequest.removeHeader("idempotency-key"));
+		for (const options of [
+			{ headers: { "Idempotency-Key": "order-1" } },
+			{ idempotencyKey: "order-1" },
+		] satisfies ReadonlyArray<FetcherOptions<unknown>>) {
+			// The key goes on as each request is sent, after the client's own steps.
+			const kept = await run({ handler: status(503), method: "POST", options, wrap: removing });
+			expect(kept.sent[0]?.headers["idempotency-key"]).toBe("order-1");
+			expect(kept.attempts).toHaveLength(3);
+		}
 	});
 
 	it("judges the method the client sends, not the one the call was made with", async () => {

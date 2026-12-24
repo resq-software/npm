@@ -216,10 +216,10 @@ export const executeFetch = <T>(
 				// The caller's headers are set after the body, so for FormData any
 				// `Content-Type` they set must be dropped again: only the runtime knows the
 				// multipart boundary, and it adds it only when no content type is set.
-				// With `idempotencyKey` set, a matching key in `headers` (pre-flight refused a
-				// different one) is removed here and sent by the per-request hook instead, scoped
-				// to the first request's origin: a header kept on the request would follow every
-				// redirect hop, cross-origin ones included.
+				// With a call key (the option's, which pre-flight checked against `headers`, or
+				// else the one set in `headers`), the key in `headers` is removed here and sent
+				// by the per-request hook instead, scoped to the first request's origin: a header
+				// kept on the request would follow every redirect hop, cross-origin ones included.
 				request: withMultipartBoundary(
 					idempotencyKey === undefined
 						? HttpClientRequest.setHeaders(headers)(encoded.request)

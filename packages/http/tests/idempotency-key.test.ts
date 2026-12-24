@@ -41,6 +41,7 @@ import {
 	type FetcherValidationError,
 	fetcher,
 } from "../src/index.js";
+import { headerIdempotencyKey } from "../src/idempotency.js";
 
 //#region Helpers
 
@@ -645,7 +646,7 @@ describe("idempotencyKey: validation", () => {
 		expect(keysOf(requests)).toEqual([KEY, KEY]);
 	});
 
-	it("leaves a headers-only key on every hop when the per-hop checks run without the option", async () => {
+	it("drops a headers-only key on a hop to another origin when origin headers are set too", async () => {
 		const { requests, layer } = recordingClient(crossOriginOnce);
 
 		await runExit(
@@ -656,9 +657,8 @@ describe("idempotencyKey: validation", () => {
 			layer,
 		);
 
-		// Unchanged in 3.x: without the option the key is the caller's own header,
-		// which redirects carry like any other (4.0 scopes it).
-		expect(keysOf(requests)).toEqual([KEY, KEY]);
+		// Since 4.0 a key set in headers is the call's key, scoped as the option's is.
+		expect(keysOf(requests)).toEqual([KEY, undefined]);
 	});
 
 	it("leaves an Idempotency-Key set only in headers as it is", async () => {
@@ -667,6 +667,138 @@ describe("idempotencyKey: validation", () => {
 		await runExit(post({ headers: { "Idempotency-Key": KEY } }), layer);
 
 		expect(keysOf(requests)).toEqual([KEY]);
+	});
+});
+
+//#endregion
+
+//#region A key set in headers
+
+describe("an Idempotency-Key set in headers, without the option", () => {
+	it("goes on the first request, and not on a hop to another origin", async () => {
+		const { requests, layer } = recordingClient(crossOriginOnce);
+
+		const exit = await runExit(post({ headers: { "Idempotency-Key": KEY } }), layer);
+
+		expect(Exit.isSuccess(exit)).toBe(true);
+		expect(requests.map((request) => request.url)).toEqual([TARGET, "https://other.test/orders"]);
+		expect(keysOf(requests)).toEqual([KEY, undefined]);
+	});
+
+	it("matches the header's name in any case", async () => {
+		const { requests, layer } = recordingClient(crossOriginOnce);
+
+		await runExit(post({ headers: { "idempotency-KEY": KEY } }), layer);
+
+		expect(keysOf(requests)).toEqual([KEY, undefined]);
+	});
+
+	it("keeps the key on a same-origin hop that a 303 turns into a GET", async () => {
+		const { requests, layer } = recordingClient((request) =>
+			request.url === TARGET
+				? respond(request, 303, { location: "/orders/7" })
+				: respond(request, 200),
+		);
+
+		await runExit(post({ headers: { "Idempotency-Key": KEY } }), layer);
+
+		expect(requests.map((request) => request.method)).toEqual(["POST", "GET"]);
+		expect(keysOf(requests)).toEqual([KEY, KEY]);
+	});
+
+	it("sends the key again when a later hop returns to the first origin", async () => {
+		const { requests, layer } = recordingClient((request) => {
+			if (request.url === TARGET)
+				return respond(request, 307, { location: "https://other.test/a" });
+			if (request.url === "https://other.test/a")
+				return respond(request, 307, { location: "https://api.test/orders/final" });
+			return respond(request, 201);
+		});
+
+		await runExit(post({ headers: { "Idempotency-Key": KEY } }), layer);
+
+		expect(keysOf(requests)).toEqual([KEY, undefined, KEY]);
+	});
+
+	it("gives way, on the first origin, to that origin's own key in originHeaders", async () => {
+		const { requests, layer } = recordingClient(crossOriginOnce);
+
+		await runExit(
+			post({
+				headers: { "Idempotency-Key": KEY },
+				originHeaders: { "https://api.test": { "Idempotency-Key": "origin-key" } },
+			}),
+			layer,
+		);
+
+		// Origin headers override the call's headers on their origin, as for any header.
+		expect(keysOf(requests)).toEqual(["origin-key", undefined]);
+	});
+
+	it("leaves a key in originHeaders on the origin it names", async () => {
+		const { requests, layer } = recordingClient(crossOriginOnce);
+
+		await runExit(
+			post({
+				headers: { "Idempotency-Key": KEY },
+				originHeaders: { "https://other.test": { "Idempotency-Key": "other-key" } },
+			}),
+			layer,
+		);
+
+		expect(keysOf(requests)).toEqual([KEY, "other-key"]);
+	});
+
+	it("does not let the built-in rule retry a POST whose hop to another origin went without it", async () => {
+		const { requests, layer } = recordingClient((request) =>
+			request.url === TARGET
+				? respond(request, 307, { location: "https://other.test/orders" })
+				: respond(request, 503),
+		);
+
+		const exit = await runExit(post({ retries: 2, headers: { "Idempotency-Key": KEY } }), layer);
+
+		// A 307 sends the POST on to other.test without the key, so sending it again
+		// could apply it twice there: the attempt is not retried.
+		expect(Exit.isFailure(exit)).toBe(true);
+		expect(keysOf(requests)).toEqual([KEY, undefined]);
+	});
+
+	it("still lets it retry a POST whose every request carried the key", async () => {
+		const { requests, layer } = recordingClient((request) =>
+			request.url === TARGET
+				? respond(request, 307, { location: "/orders/v2" })
+				: respond(request, 503),
+		);
+
+		const exit = await runExit(post({ retries: 2, headers: { "Idempotency-Key": KEY } }), layer);
+
+		expect(Exit.isFailure(exit)).toBe(true);
+		expect(keysOf(requests)).toEqual([KEY, KEY, KEY, KEY, KEY, KEY]);
+	});
+});
+
+describe("headerIdempotencyKey", () => {
+	it("reads the last entry named Idempotency-Key, in any case, as the request carries it", () => {
+		expect(headerIdempotencyKey({ "Idempotency-Key": "a", "idempotency-key": "b" })).toBe("b");
+		expect(headerIdempotencyKey({ accept: "application/json" })).toBeUndefined();
+	});
+
+	it("finds no key in headers it cannot read, or when the value sent is not a string", () => {
+		expect(headerIdempotencyKey(undefined)).toBeUndefined();
+		expect(headerIdempotencyKey(null)).toBeUndefined();
+		expect(headerIdempotencyKey("Idempotency-Key: a")).toBeUndefined();
+		expect(headerIdempotencyKey({ "Idempotency-Key": 7 })).toBeUndefined();
+		expect(headerIdempotencyKey({ "Idempotency-Key": "a", "idempotency-key": 7 })).toBeUndefined();
+		const unreadable = new Proxy(
+			{},
+			{
+				ownKeys: () => {
+					throw new Error("unreadable");
+				},
+			},
+		);
+		expect(headerIdempotencyKey(unreadable)).toBeUndefined();
 	});
 });
 

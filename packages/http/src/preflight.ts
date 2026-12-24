@@ -31,7 +31,11 @@ import {
 	type FetcherErrorReason,
 	type FetcherFailure,
 } from "./errors.js";
-import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
+import {
+	findInvalidIdempotencyKey,
+	headerIdempotencyKey,
+	resolveIdempotencyKey,
+} from "./idempotency.js";
 import { runObserver } from "./hooks.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import {
@@ -126,7 +130,10 @@ export type Preflight =
 			readonly _tag: "Ready";
 			readonly target: RequestTarget;
 			readonly originEntries: CompiledOriginHeaders;
-			/** The call's `Idempotency-Key`, made for this run, when the option is set. */
+			/**
+			 * The call's `Idempotency-Key`: the option's, made for this run, or else
+			 * the one set in `headers`; `undefined` when the call has neither.
+			 */
 			readonly idempotencyKey: string | undefined;
 			/** How the schema reports a rejected body, read once from `validation`. */
 			readonly validationErrors: ValidationMode;
@@ -381,7 +388,9 @@ const checkPreflight = (
 	}
 
 	// Made last, once every check has passed, and once per run: running the same
-	// effect again makes a new key for `idempotencyKey: true`.
+	// effect again makes a new key for `idempotencyKey: true`. Without the option,
+	// a key set in `headers` is the call's key, scoped to the first origin as the
+	// option's is (the check above refused an option that differs from it).
 	const idempotency = resolveIdempotencyKey(options.idempotencyKey);
 	if (!idempotency.ok) {
 		return rejectPreflight(idempotency.message, safeUrl, "invalid-option");
@@ -391,7 +400,7 @@ const checkPreflight = (
 		_tag: "Ready",
 		target,
 		originEntries: origins.entries,
-		idempotencyKey: idempotency.key,
+		idempotencyKey: idempotency.key ?? headerIdempotencyKey(options.headers),
 		validationErrors: validation.mode,
 		bodyType: body.bodyType,
 		responseType: reading.responseType,
