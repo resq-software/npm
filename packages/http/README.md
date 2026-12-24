@@ -62,7 +62,12 @@ Core HTTP function. All convenience methods delegate to this.
 
 Returns `Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>` (see [Error Types](#error-types)).
 
-URL resolution: absolute URLs are used as-is; relative paths are joined to `options.baseUrl` or, by default, to `VITE_SITE_URL`, `SITE_URL`, or `http://localhost:5173` (no prefix in a browser or web worker, where the transport resolves relative paths against `location`). `params` are appended to the query string: before any `#fragment`, and joined with `&` when the URL already has a query (`/items?sort=asc` + `{ page: 2 }` → `/items?sort=asc&page=2`).
+URL resolution: absolute URLs are used as-is; relative paths are joined to `options.baseUrl` or, by default, to `VITE_SITE_URL`, `SITE_URL`, or `http://localhost:5173` (the page's origin in a browser page or web worker; see below). `params` are appended to the query string: before any `#fragment`, and joined with `&` when the URL already has a query (`/items?sort=asc` + `{ page: 2 }` → `/items?sort=asc&page=2`).
+
+In a browser page or web worker with no `baseUrl`, a relative path is joined to the page's origin, as it is to the base URL on a server. On a page at `/app/settings`, `api/users` and `/api/users` both request `/api/users`, and `./x` and `../x` both request `/x`. `//cdn.example/x` and `/\cdn.example/x` are paths on the page's origin, so a relative path never reaches another host: pass an absolute URL for that. The origin is read on every run, so a `makeFetcher` client follows the page.
+
+- **`baseUrl: ""` keeps a path relative.** The browser then resolves it against the page, as before 4.0 (`api/users` on `/app/settings` requests `/app/api/users`), or a custom client completes it (`HttpClient.mapRequest` with `prependUrl`, a gateway client). Host lists then check a relative path that resolves to another origin, as they check an absolute URL.
+- **There is no origin to join on an opaque origin** (`location.origin` is `"null"`, on `file:` pages and in sandboxed frames) or on one that is not http(s) (an extension page), so the path stays relative there. Effect's client resolves it against `location.origin` plus the page's path, which on an opaque origin is no URL, so the call fails as a `client-error` rejection before anything is sent: pass an absolute URL or a `baseUrl` on such pages.
 
 Nothing is read when the effect is built. The base URL, the environment and any `baseUrl` function are resolved each time the effect runs, so the effect is safe to build at module load and in runtimes without `process` (edge, workers, browsers).
 
@@ -90,7 +95,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `headers` | `Record<string, string>` | `{}` | Additional request headers |
 | `originHeaders` | `OriginHeaders` | -- | Headers sent only to one exact origin, e.g. `{ "https://app.example.com": { "x-bypass": token } }` (see [Origin-scoped headers](#origin-scoped-headers)) |
 | `idempotencyKey` | `string \| true` | -- | Sends an `Idempotency-Key` header, the same on every retry and kept to the first request's origin; `true` makes a v4 UUID (see [Idempotency keys](#idempotency-keys)) |
-| `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default |
+| `baseUrl` | `string \| (() => string \| undefined)` | -- | Base for relative paths: an absolute `http(s)` URL with no query or fragment (paths are joined after it as text). A function is called on every run; returning `undefined` falls back to the default. `""` adds no prefix, leaving the path for the browser or a custom client to resolve |
 | `maxRedirects` | `number` | `20` | Most redirects followed; outside browser pages the fetcher follows and checks every redirect itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
