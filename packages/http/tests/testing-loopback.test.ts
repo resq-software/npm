@@ -274,7 +274,9 @@ describe("loopback server: how it answers", () => {
 			expect(await response.text()).toBe("body");
 			expect(headResponse.headers.get("content-type")).toBe("text/plain; charset=utf-8");
 			expect(await headResponse.text()).toBe("");
-			expect(valueOf(await run(head(server.url)))).toBeNull();
+			const viaHead = valueOf(await run(head(server.url)));
+			expect(viaHead.data).toBeUndefined();
+			expect(viaHead.headers["content-type"]).toBe("text/plain; charset=utf-8");
 		});
 	});
 

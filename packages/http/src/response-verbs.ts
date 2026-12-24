@@ -27,7 +27,7 @@
 
 import type { Schema } from "effect";
 import type { EncodableBody } from "./request-body.js";
-import { BODY_OPTION, type ResponseEffect, runFetch, withoutData } from "./run-fetch.js";
+import { BODY_OPTION, type ResponseEffect, runFetch, runHead } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -416,9 +416,10 @@ export function optionsResponse<T = unknown>(
 
 /**
  * Issue an HTTP HEAD and resolve to the {@link FetcherResponse} with no data: its
- * `status`, `headers` (`Content-Length`, `ETag`, ...), URLs and attempts. A
- * non-2xx status fails with a {@link FetcherError}, as {@link head} does. A `HEAD`
- * has no body, so it takes no `schema`.
+ * `status`, `headers` (`Content-Length`, `ETag`, ...), URLs and attempts. It is
+ * the same call as {@link head}, kept beside the other `*Response` verbs. A
+ * non-2xx status fails with a {@link FetcherStatusError}. A `HEAD` has no body,
+ * so it takes no `schema`; one passed anyway fails the call as `invalid-option`.
  *
  * @example
  * ```ts
@@ -431,7 +432,7 @@ export function headResponse(
 	options: Omit<FetcherOptions<unknown>, "schema"> = {},
 	params?: QueryParams,
 ): ResponseEffect<void> {
-	return withoutData(runFetch<unknown>(url, "HEAD", options, params, undefined));
+	return runHead(url, options, params);
 }
 
 //#endregion

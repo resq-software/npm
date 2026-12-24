@@ -35,7 +35,7 @@ import type {
 	postResponse,
 	putResponse,
 } from "./response-verbs.js";
-import { BODY_OPTION, dataOf, runFetch, runRequest, withoutData } from "./run-fetch.js";
+import { BODY_OPTION, dataOf, runFetch, runHead, runRequest } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -161,8 +161,11 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			callOptions?: FetcherOptions<T> & BodyOptions,
 			params?: QueryParams,
 		) => dataOf(run(url, "OPTIONS", callOptions, params, BODY_OPTION))) as typeof options,
-		head: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
-			dataOf(run(url, "HEAD", callOptions, params, undefined))) as typeof head,
+		head: ((
+			url: string,
+			callOptions?: Omit<FetcherOptions<unknown>, "schema">,
+			params?: QueryParams,
+		) => runHead(url, callOptions ?? {}, params, client)) as typeof head,
 		getResponse: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
 			run(url, "GET", callOptions, params, undefined)) as typeof getResponse,
 		postResponse: (<T>(
@@ -197,7 +200,7 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			url: string,
 			callOptions?: Omit<FetcherOptions<unknown>, "schema">,
 			params?: QueryParams,
-		) => withoutData(run(url, "HEAD", callOptions, params, undefined))) as typeof headResponse,
+		) => runHead(url, callOptions ?? {}, params, client)) as typeof headResponse,
 		request: (<T>(init: FetcherRequest<T>) =>
 			dataOf(runRequest<T>(init, client, false))) as typeof request,
 		requestResponse: (<T>(init: FetcherRequest<T>) =>

@@ -426,7 +426,9 @@ describe("mockHttpClient: as a plain HttpClient", () => {
 			type: "application/json",
 			body: "",
 		});
-		expect(valueOf(await once(head(`${API}/x`), mock.layer))).toBeNull();
+		const viaHead = valueOf(await once(head(`${API}/x`), mock.layer));
+		expect(viaHead.data).toBeUndefined();
+		expect(viaHead.headers["content-type"]).toBe("application/json");
 	});
 
 	it("keeps the body in the web response toWeb returns", async () => {

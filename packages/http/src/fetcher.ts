@@ -29,7 +29,7 @@ import type { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import type { FetcherFailure } from "./errors.js";
 import type { EncodableBody } from "./request-body.js";
-import { BODY_OPTION, dataOf, runFetch } from "./run-fetch.js";
+import { BODY_OPTION, dataOf, type ResponseEffect, runFetch, runHead } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -628,38 +628,29 @@ export function options<T = unknown>(
 	return dataOf(runFetch(url, "OPTIONS", options, params, BODY_OPTION));
 }
 
-export function head<R extends TypedResponseType, _Mode extends ModeFromOptions>(
-	url: string,
-	options: FetcherOptions<ResponseData<R>> & {
-		readonly responseType: R;
-		readonly schema?: undefined;
-	},
-	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
-
-export function head<T = unknown>(
-	url: string,
-	options?: FetcherOptions<T>,
-	params?: QueryParams,
-): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
-
-export function head<S extends SyncSchema<Schema.Schema.Type<S>>>(
-	url: string,
-	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
-	params?: QueryParams,
-): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
-
 /**
- * Issue an HTTP HEAD (response headers only, no body). Convenience
- * wrapper around {@link fetcher}.
+ * Issue an HTTP HEAD and resolve to the {@link FetcherResponse} with no data:
+ * its `status`, `headers` (`Content-Length`, `ETag`, ...), URLs, attempts and
+ * trace ID. `head()` and `headResponse()` are the same call. A non-2xx status
+ * fails with a {@link FetcherStatusError}.
  *
- * Resolves to `null` on any `2xx`, because a HEAD response has no body; the
- * response headers are not returned. Use it as an existence or reachability
- * check (a non-2xx status fails with a {@link FetcherError} carrying `status`),
- * not to read `Content-Length`, `ETag` or other headers.
+ * A `HEAD` response has no body, so `head()` takes no `schema`; one passed
+ * anyway (without types, or through a cast) fails the call as `invalid-option`
+ * before anything is sent. To resolve a `HEAD` call to `null` instead, as
+ * `head()` did before 4.0, call `fetcher(url, "HEAD")`.
+ *
+ * @example
+ * ```ts
+ * const { status, headers } = yield* head("/files/report.pdf");
+ * const size = Number(headers["content-length"]);
+ * ```
  */
-export function head<T = unknown>(url: string, options?: FetcherOptions<T>, params?: QueryParams) {
-	return fetcher<T>(url, "HEAD", options, params);
+export function head(
+	url: string,
+	options: Omit<FetcherOptions<unknown>, "schema"> = {},
+	params?: QueryParams,
+): ResponseEffect<void> {
+	return runHead(url, options, params);
 }
 
 //#endregion

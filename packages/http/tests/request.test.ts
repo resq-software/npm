@@ -194,7 +194,8 @@ describe("request(): the same run as the verbs", () => {
 			["POST", post(URL_)],
 			["DELETE", del(URL_)],
 			["OPTIONS", options(URL_)],
-			["HEAD", head(URL_)],
+			// `head()` resolves to the response; `fetcher()` gives a HEAD call's data.
+			["HEAD", fetcher(URL_, "HEAD")],
 		];
 		for (const [method, verb] of verbs) {
 			const viaVerb = valueOf((await run(verb)).exit);
@@ -284,7 +285,8 @@ describe("request(): the same run as the verbs", () => {
 		expect(viaResponse.data).toBeUndefined();
 		expect(steady(viaResponse)).toEqual(steady(viaVerb));
 		expect(valueOf((await run(request({ url: URL_, method: "HEAD" }), empty)).exit)).toBeNull();
-		expect(valueOf((await run(head(URL_), empty)).exit)).toBeNull();
+		expect(valueOf((await run(fetcher(URL_, "HEAD"), empty)).exit)).toBeNull();
+		expect(steady(valueOf((await run(head(URL_), empty)).exit))).toEqual(steady(viaVerb));
 
 		const api = makeFetcher({ baseUrl: BASE });
 		const client = valueOf(
