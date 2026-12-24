@@ -146,7 +146,7 @@ describe("3.2.x – the package span never ends with a response body", () => {
 		expect(exitText(span.exit)).not.toContain("SECRETBODY");
 	});
 
-	it("keeps a throwing onError's exception out of the span, and still fails with it", async () => {
+	it("keeps a throwing onError's exception out of the call and the span", async () => {
 		const { ended, layer: tracer } = exitTracer();
 		const { layer } = recordingClient((req) => json(req, { leak: "SECRETBODY" }, 500));
 
@@ -158,14 +158,15 @@ describe("3.2.x – the package span never ends with a response body", () => {
 			}).pipe(Effect.provide(layer), Effect.provide(tracer)),
 		);
 
-		// The caller still receives the original cause.
-		expect(exitText(exit)).toContain("hook: HTTP 500");
+		// The hook's throw is isolated: the caller receives the call's own failure.
+		expect(exitText(exit)).toContain("HTTP 500");
+		expect(exitText(exit)).not.toContain("hook: HTTP 500");
 		const span = packageSpan(ended);
 		expect(Exit.isFailure(span.exit)).toBe(true);
 		expect(exitText(span.exit)).not.toContain("SECRETBODY");
 	});
 
-	it("keeps a throwing retryOn's exception out of the span, and still fails with it", async () => {
+	it("keeps a throwing retryOn's exception out of the call and the span", async () => {
 		const { ended, layer: tracer } = exitTracer();
 		const { layer } = recordingClient((req) => json(req, { leak: "SECRETBODY" }, 503));
 
@@ -178,7 +179,8 @@ describe("3.2.x – the package span never ends with a response body", () => {
 			}).pipe(Effect.provide(layer), Effect.provide(tracer)),
 		);
 
-		expect(exitText(exit)).toContain("retryOn: HTTP 503");
+		expect(exitText(exit)).toContain("HTTP 503");
+		expect(exitText(exit)).not.toContain("retryOn: HTTP 503");
 		const span = packageSpan(ended);
 		expect(Exit.isFailure(span.exit)).toBe(true);
 		expect(exitText(span.exit)).not.toContain("SECRETBODY");
@@ -192,7 +194,13 @@ describe("3.2.x – the package span never ends with a response body", () => {
 			get("https://api.test/x").pipe(Effect.provide(layer), Effect.provide(tracer)),
 		);
 
-		expect(exitText(exit)).toContain("SECRETBODY");
+		// The body stays on the error for the caller, out of every message.
+		if (Exit.isSuccess(exit)) throw new Error("expected the call to fail");
+		const failed = exit.cause.reasons.find((reason) => reason._tag === "Fail");
+		expect(failed?._tag === "Fail" ? failed.error : undefined).toMatchObject({
+			responseData: { leak: "SECRETBODY" },
+		});
+		expect(exitText(exit)).not.toContain("SECRETBODY");
 		const span = packageSpan(ended);
 		expect(exitText(span.exit)).toContain("HTTP 500");
 		expect(exitText(span.exit)).not.toContain("SECRETBODY");
@@ -273,12 +281,12 @@ describe("3.2.x – pre-flight rejections honour the redaction layer", () => {
 });
 
 describe("3.2.x – a 3xx on the error path is not retried by default", () => {
+	// Outside a page the fetcher follows a redirect with a `Location` itself, so a
+	// 3xx reaches the error path without one, or as the hop past `maxRedirects`.
 	it.each([301, 302, 303, 304, 307, 308])(
-		"does not retry a %i the client returned",
+		"does not retry a %i the client returned without a Location",
 		async (status) => {
-			const { requests, layer } = recordingClient((req) =>
-				respond(req, null, { status, headers: { location: "https://api.test/y" } }),
-			);
+			const { requests, layer } = recordingClient((req) => respond(req, null, { status }));
 
 			const error = (await failure(
 				fetcher("https://api.test/x", "GET", { retries: 2, retryDelay: 0 }),
@@ -286,6 +294,25 @@ describe("3.2.x – a 3xx on the error path is not retried by default", () => {
 			)) as FetcherError;
 
 			expect(error.status).toBe(status);
+			expect(error.kind).toBe("status");
+			expect(requests).toHaveLength(1);
+		},
+	);
+
+	it.each([301, 302, 303, 307, 308])(
+		"does not retry a %i left unfollowed at maxRedirects",
+		async (status) => {
+			const { requests, layer } = recordingClient((req) =>
+				respond(req, null, { status, headers: { location: "https://api.test/y" } }),
+			);
+
+			const error = (await failure(
+				fetcher("https://api.test/x", "GET", { retries: 2, retryDelay: 0, maxRedirects: 0 }),
+				layer,
+			)) as FetcherError;
+
+			expect(error.status).toBe(status);
+			expect(error.reason).toBe("redirect-limit");
 			expect(requests).toHaveLength(1);
 		},
 	);

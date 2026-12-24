@@ -57,22 +57,14 @@ export interface RetryPolicy {
 	readonly retryJitter: "none" | "full";
 	/** Most milliseconds of computed backoff; never applied to `Retry-After`. */
 	readonly maxRetryDelay: number;
-	/** `future.strictRetry`: 4.0's rule instead of today's (see {@link defaultVerdict}). */
-	readonly strictRetry: boolean;
 	/**
-	 * What the failed attempt sent, for 4.0's rule (see `KeyWitness`): `true`
+	 * What the failed attempt sent, for the `POST`/`PATCH` rule (see `KeyWitness`): `true`
 	 * when every request it sent with a method that is not idempotent carried a
 	 * usable idempotency key, `false` when one went without, whatever method the
 	 * call was made with, and `undefined` when it prepared no request, in which
 	 * case {@link method} decides.
 	 */
 	readonly keyedSend: boolean | undefined;
-	/**
-	 * `future.terminalOnError`: a throw from {@link retryOn} is isolated like a
-	 * hook's failure (the attempt is not retried and the call fails with its own
-	 * error) instead of ending the call as a defect.
-	 */
-	readonly terminalOnError: boolean;
 }
 
 /**
@@ -196,8 +188,7 @@ export interface RetryHooks {
 		effect: Effect.Effect<A, AttemptFailure>,
 	) => Effect.Effect<A, AttemptFailure | OriginRefusal>;
 	/**
-	 * The call's `onError`, set only under `future.terminalOnError`: run once,
-	 * as a hook, with the failure the run ends with. Its wait counts against the
+	 * The call's `onError`, when it has one: run once, as a hook, with the failure the run ends with. Its wait counts against the
 	 * deadline and ends with the signal, like the hooks between attempts.
 	 */
 	readonly onError?: (error: AttemptFailure) => unknown;
@@ -216,16 +207,14 @@ export interface RetryHooks {
 export const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 
 /**
- * The statuses that 4.0's built-in rule retries: `408`, `429`, `500`, `502`,
- * `503` and `504`. Any other error status will fail on its first attempt unless
+ * The statuses that the built-in rule retries: `408`, `429`, `500`, `502`,
+ * `503` and `504`. Any other error status fails on its first attempt unless
  * {@link FetcherOptions.retryOn} says otherwise; failures with no status and a
  * `2xx` body that could not be read stay retryable.
  *
- * The 3.x rule is wider (it retries every `5xx`, for one), so this list does
- * not describe today's default. Use it in `retryOn` to adopt the 4.0 statuses
- * now, or to extend them without copying the list, as for a CDN that answers
- * `521`. Checking `status < 400` keeps today's verdict for failures that are
- * not error statuses (no status, or an unreadable `2xx` body):
+ * Use it in `retryOn` to extend the list without copying it, as for a CDN that
+ * answers `521`. Checking `status < 400` keeps the built-in verdict for failures
+ * that are not error statuses (no status, or an unreadable `2xx` body):
  *
  * ```ts
  * const statuses: ReadonlyArray<number> = [...DEFAULT_RETRY_STATUSES, 521];
@@ -247,7 +236,7 @@ const STOP: RetryDecision = { _tag: "Stop" };
 
 /**
  * The reasons of a failure of the client itself rather than of the network,
- * final under 4.0's rule.
+ * which the built-in rule holds to be final.
  */
 const CLIENT_FAILURE_REASONS: ReadonlySet<string> = new Set([
 	"client-error",
@@ -260,27 +249,16 @@ const CLIENT_FAILURE_REASONS: ReadonlySet<string> = new Set([
 //#region Internal
 
 /**
- * Whether a `Retry-After` is read on `status`: on `429` and `503` today, and on
- * every status 4.0's rule retries ({@link DEFAULT_RETRY_STATUSES}) under
- * `future.strictRetry`.
- */
-const readsRetryAfter = (status: number, strictRetry: boolean): boolean =>
-	strictRetry ? DEFAULT_RETRY_STATUSES.includes(status) : status === 429 || status === 503;
-
-/**
  * Extracts a server-requested retry delay in milliseconds from a `Retry-After`
- * header (delta-seconds or an HTTP date) on the statuses it is read on: `429`
- * and `503`, or every status in {@link DEFAULT_RETRY_STATUSES} under
- * `future.strictRetry`.
+ * header (delta-seconds or an HTTP date) on every status the built-in rule
+ * retries ({@link DEFAULT_RETRY_STATUSES}).
  *
- * @param strictRetry - Whether the call set `future.strictRetry`.
  * @internal
  */
 export const parseRetryAfterMs = (
 	response: HttpClientResponse.HttpClientResponse,
-	strictRetry: boolean,
 ): Effect.Effect<number | undefined> => {
-	if (!readsRetryAfter(response.status, strictRetry)) {
+	if (!DEFAULT_RETRY_STATUSES.includes(response.status)) {
 		return Effect.succeed(undefined);
 	}
 	const raw = HttpHeaders.get(response.headers, "retry-after");
@@ -296,60 +274,19 @@ export const parseRetryAfterMs = (
 	);
 };
 
-/**
- * Whether a status is worth asking again for: not a `3xx` and not a `4xx` other
- * than `429`.
- *
- * A `3xx` reaches the error path only when it was not followed (a `304`, a
- * redirect without a usable `Location`, or a custom client that does not
- * follow): asking again returns the same answer.
- */
-const isRetryableStatus = (status: number): boolean =>
-	!(status >= 300 && status < 400) && !(status !== 429 && status >= 400 && status < 500);
-
-/**
- * Today's built-in rule, by kind of failure.
- *
- * - `rejected` (refused before a send or at a redirect hop), `deadline`,
- *   `too-large` and `aborted` failures are final: the same request fails the
- *   same way, or the caller asked for it to end.
- * - Schema failures are not retried by default.
- * - Everything else (statuses, timeouts, transport and parse failures) is
- *   retried unless it carries a status that is not worth asking again for: a
- *   `3xx`, or a `4xx` other than `429`. A timeout carries the status of a
- *   non-2xx response whose body stalled, and a transport failure reading a `2xx`
- *   body carries that `2xx`.
- */
-const currentVerdict = (error: AttemptFailure): DefaultVerdict => {
-	switch (error.kind) {
-		case "validation":
-			return "stop";
-		case "rejected":
-		case "deadline":
-		case "too-large":
-		case "aborted":
-			return "final";
-		case "status":
-		case "timeout":
-		case "transport":
-		case "parse":
-			return error.status === undefined || isRetryableStatus(error.status) ? "retry" : "stop";
-		default:
-			return assertNever(error);
-	}
-};
-
-/** Whether 4.0's rule retries a failure that carries `status`. */
-const isStrictRetryStatus = (status: number | undefined): boolean =>
+/** Whether the built-in rule retries a failure that carries `status`. */
+const isRetryStatus = (status: number | undefined): boolean =>
 	status === undefined || DEFAULT_RETRY_STATUSES.includes(status);
 
 /**
- * 4.0's built-in rule, by kind of failure, before the method is considered.
+ * The built-in rule, by kind of failure, before the method is considered.
  *
- * - The same kinds as today's rule are final, and so is a failure of the client
+ * - `rejected` (refused before a send or at a redirect hop), `deadline`,
+ *   `too-large` and `aborted` failures are final: the same request fails the
+ *   same way, or the caller asked for it to end. So is a failure of the client
  *   itself (`client-error`, `circuit-open`, `rate-limited`), which asking again
- *   at once does not change. The fetcher reports these as `rejected` under the
- *   flag; a `transport` one can still arrive from a nested fetcher call.
+ *   at once does not change. The fetcher reports these as `rejected`; a
+ *   `transport` one can still arrive from a nested call of an older fetcher.
  * - Statuses and timeouts are retried when they carry no status or one in
  *   {@link DEFAULT_RETRY_STATUSES}.
  * - Transport failures are retried, a `2xx` body that could not be read
@@ -357,7 +294,7 @@ const isStrictRetryStatus = (status: number | undefined): boolean =>
  * - A `2xx` body that is not JSON and a schema failure are not retried by
  *   default: the same body fails the same way.
  */
-const strictVerdict = (error: AttemptFailure): DefaultVerdict => {
+const kindVerdict = (error: AttemptFailure): DefaultVerdict => {
 	switch (error.kind) {
 		case "validation":
 		case "parse":
@@ -369,11 +306,11 @@ const strictVerdict = (error: AttemptFailure): DefaultVerdict => {
 			return "final";
 		case "status":
 		case "timeout":
-			return isStrictRetryStatus(error.status) ? "retry" : "stop";
+			return isRetryStatus(error.status) ? "retry" : "stop";
 		case "transport": {
 			if (error.reason !== undefined && CLIENT_FAILURE_REASONS.has(error.reason)) return "final";
 			const readingA2xx = error.status !== undefined && error.status >= 200 && error.status < 300;
-			return readingA2xx || isStrictRetryStatus(error.status) ? "retry" : "stop";
+			return readingA2xx || isRetryStatus(error.status) ? "retry" : "stop";
 		}
 		default:
 			return assertNever(error);
@@ -381,32 +318,29 @@ const strictVerdict = (error: AttemptFailure): DefaultVerdict => {
 };
 
 /**
- * The built-in rule: today's, or 4.0's under `future.strictRetry`, which also
- * leaves a failure that would be retried to `retryOn` when the attempt sent a
- * request with a method that is not idempotent (`POST`, `PATCH`) without an
- * idempotency key: not even a connection failure says whether it arrived. The
+ * The built-in rule: {@link kindVerdict}, except that a failure that would be
+ * retried is left to `retryOn` when the attempt sent a request with a method
+ * that is not idempotent (`POST`, `PATCH`) without an idempotency key: not
+ * even a connection failure says whether it arrived. The
  * method judged is the one each request was sent with, which a client may
  * have changed; when the attempt prepared no request, the call's own method
  * stands in for it.
  */
 const defaultVerdict = (error: AttemptFailure, policy: RetryPolicy): DefaultVerdict => {
-	if (!policy.strictRetry) return currentVerdict(error);
-	const verdict = strictVerdict(error);
+	const verdict = kindVerdict(error);
 	const sentSafely = policy.keyedSend ?? isIdempotentMethod(policy.method);
 	return verdict === "retry" && !sentSafely ? "stop" : verdict;
 };
 
 /**
  * Whether a call that ended with `status` earns retry-budget tokens: the
- * built-in rule does not retry that status. Today's rule retries a `429` and
- * every `5xx`; 4.0's, under `future.strictRetry`, the statuses in
- * {@link DEFAULT_RETRY_STATUSES}. Those are what a struggling service answers,
+ * built-in rule does not retry that status. It retries the statuses in
+ * {@link DEFAULT_RETRY_STATUSES}, which are what a struggling service answers,
  * so they earn nothing.
  *
  * @internal
  */
-export const statusEarns = (status: number, strictRetry: boolean): boolean =>
-	strictRetry ? !DEFAULT_RETRY_STATUSES.includes(status) : status !== 429 && status < 500;
+export const statusEarns = (status: number): boolean => !DEFAULT_RETRY_STATUSES.includes(status);
 
 /**
  * Whether a call that failed with `error` earns retry-budget tokens: the
@@ -418,13 +352,13 @@ export const statusEarns = (status: number, strictRetry: boolean): boolean =>
  *
  * @internal
  */
-export const failureEarns = (error: AttemptFailure, strictRetry: boolean): boolean => {
+export const failureEarns = (error: AttemptFailure): boolean => {
 	switch (error.kind) {
 		case "validation":
 			return true;
 		case "status":
 		case "parse":
-			return error.status !== undefined && statusEarns(error.status, strictRetry);
+			return error.status !== undefined && statusEarns(error.status);
 		case "timeout":
 		case "transport":
 		case "rejected":
@@ -663,21 +597,17 @@ export const runWithRetries = <T extends { readonly status: number }>(
 								random.nextDoubleUnsafe(),
 							);
 						} catch (defect) {
-							// Under `future.terminalOnError` a throw from `retryOn` is isolated
-							// like a hook's: recorded by name, the attempt not retried, the call
-							// failing with its own error. Otherwise, and for any other throw (a
-							// caller's `Random`, say), the call still ends as that defect. Either
-							// way `onAttemptError` sees the attempt's failure first.
-							if (defect instanceof RetryOnThrew && policy.terminalOnError) {
+							// A throw from `retryOn` is isolated like a hook's: recorded by name,
+							// the attempt not retried, the call failing with its own error. Any
+							// other throw (a caller's `Random`, say) still ends the call as that
+							// defect. Either way `onAttemptError` sees the attempt's failure first.
+							if (defect instanceof RetryOnThrew) {
 								return recordHookFailure("retryOn").pipe(
 									Effect.andThen(reportFailure(false)),
 									Effect.andThen(Effect.fail(error)),
 								);
 							}
-							return Effect.andThen(
-								reportFailure(false),
-								Effect.die(defect instanceof RetryOnThrew ? defect.thrown : defect),
-							);
+							return Effect.andThen(reportFailure(false), Effect.die(defect));
 						}
 						switch (decision._tag) {
 							case "Stop":
@@ -797,18 +727,16 @@ export const runWithRetries = <T extends { readonly status: number }>(
 						),
 					);
 
-		// The call's earnings, once it has its outcome and (under
-		// `future.terminalOnError`) its `onError` has run: an interruption, even
+		// The call's earnings, once it has its outcome and its `onError` has run:
+		// an interruption, even
 		// one while that hook runs, earns nothing.
 		const { budget } = hooks;
 		if (budget === undefined) return reported;
 		return reported.pipe(
 			Effect.tap((success) =>
-				statusEarns(success.status, policy.strictRetry) ? earnRetryTokens(budget) : Effect.void,
+				statusEarns(success.status) ? earnRetryTokens(budget) : Effect.void,
 			),
-			Effect.tapError((error) =>
-				failureEarns(error, policy.strictRetry) ? earnRetryTokens(budget) : Effect.void,
-			),
+			Effect.tapError((error) => (failureEarns(error) ? earnRetryTokens(budget) : Effect.void)),
 		);
 	});
 

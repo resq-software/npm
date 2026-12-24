@@ -18,9 +18,10 @@
 // Characterisation of the retry decision: for every kind of failure the fetcher
 // produces, how many attempts it makes by default, when `retryOn` accepts
 // everything and when it refuses everything, what `retryOn` is told, and which
-// error (kind, reason, status, message) the call ends with. The table was
-// written against the 3.2.1 code before the decision moved to `kind` and the
-// attempt code moved out of `execute.ts`, and pins that behaviour.
+// error (kind, reason, status, message) the call ends with. The table was first
+// written against the 3.2.1 code and now pins 4.0's rule: only the statuses in
+// `DEFAULT_RETRY_STATUSES` and failures that can recover are retried, a failure
+// of the client itself is a final `rejected`, and no message quotes a body.
 
 import { Effect, Layer, Schema } from "effect";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -177,7 +178,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 			name: "FetcherError",
 			kind: "status",
 			status: 500,
-			message: /^HTTP 500: upstream 500$/,
+			message: /^HTTP 500$/,
 		},
 		retryableByDefault: true,
 	},
@@ -196,7 +197,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 			name: "FetcherError",
 			kind: "status",
 			status: 429,
-			message: /^Rate limit exceeded \(429\)/,
+			message: /^HTTP 429$/,
 		},
 		retryableByDefault: true,
 	},
@@ -217,8 +218,15 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 	{
 		name: "408",
 		handler: status(408),
+		attempts: RETRIED,
+		error: { name: "FetcherError", kind: "status", status: 408, message: /^HTTP 408$/ },
+		retryableByDefault: true,
+	},
+	{
+		name: "501, a 5xx left out of DEFAULT_RETRY_STATUSES",
+		handler: status(501),
 		attempts: NOT_RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 408, message: /^HTTP 408/ },
+		error: { name: "FetcherError", kind: "status", status: 501, message: /^HTTP 501$/ },
 		retryableByDefault: false,
 	},
 	{
@@ -240,14 +248,14 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		name: "a 2xx body that is not JSON",
 		handler: (req) =>
 			respond(req, "<html>", { status: 200, headers: { "content-type": "text/html" } }),
-		attempts: RETRIED,
+		attempts: NOT_RETRIED,
 		error: {
 			name: "FetcherError",
 			kind: "parse",
 			status: 200,
-			message: /^Failed to parse JSON response/,
+			message: /^Response is not valid JSON \(status 200, content-type text\/html\)$/,
 		},
-		retryableByDefault: true,
+		retryableByDefault: false,
 	},
 	{
 		name: "a transport failure",
@@ -265,15 +273,15 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 	{
 		name: "a client failure that is not an HttpClientError",
 		handler: foreignFailure,
-		attempts: RETRIED,
+		attempts: FINAL,
 		error: {
 			name: "FetcherError",
-			kind: "transport",
+			kind: "rejected",
 			reason: "client-error",
 			status: undefined,
 			message: /^limiter said no$/,
 		},
-		retryableByDefault: true,
+		retryableByDefault: "never asked",
 	},
 	{
 		name: "a header timeout",
@@ -603,15 +611,15 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 	{
 		name: "an HttpClientError other than a transport failure",
 		handler: invalidUrlFailure,
-		attempts: RETRIED,
+		attempts: FINAL,
 		error: {
 			name: "FetcherError",
-			kind: "transport",
+			kind: "rejected",
 			reason: "client-error",
 			status: undefined,
 			message: /^InvalidUrl: bad url/,
 		},
-		retryableByDefault: true,
+		retryableByDefault: "never asked",
 	},
 ];
 
@@ -726,7 +734,12 @@ describe("retry decision characterisation", () => {
 			const error = await Effect.runPromise(
 				Effect.flip(
 					Effect.provide(
-						fetcher(TARGET, "GET", { retries: 5, retryDelay: 10_000, deadline: 2_000 }),
+						fetcher(TARGET, "GET", {
+							retries: 5,
+							retryDelay: 10_000,
+							retryJitter: "none",
+							deadline: 2_000,
+						}),
 						Layer.succeed(HttpClient.HttpClient, client),
 					),
 				),
@@ -776,6 +789,7 @@ describe("retry decision characterisation", () => {
 						fetcher(TARGET, "GET", {
 							retries: 5,
 							retryDelay: 10_000,
+							retryJitter: "none",
 							deadline: 2_000,
 							retryOn: () => true,
 						}),
@@ -809,7 +823,7 @@ describe("retry decision characterisation", () => {
 			expect(error instanceof FetcherError ? error.contentType : "not a FetcherError").toBe(
 				undefined,
 			);
-			expect(error.message).toContain("Content-Type: unknown");
+			expect(error.message).toBe("Response is not valid JSON (status 200)");
 		});
 
 		it("a timeout of a stalled body reports the timeout that elapsed", async () => {
@@ -844,7 +858,9 @@ describe("retry decision characterisation", () => {
 			expect(error instanceof FetcherError ? error.contentType : undefined).toBe(
 				"text/html; charset=utf-8",
 			);
-			expect(error.message).toContain("Content-Type: text/html; charset=utf-8,");
+			expect(error.message).toBe(
+				"Response is not valid JSON (status 200, content-type text/html; charset=utf-8)",
+			);
 		});
 
 		it("a parse failure with a blank content type leaves it out", async () => {
@@ -857,8 +873,7 @@ describe("retry decision characterisation", () => {
 			expect(error instanceof FetcherError ? error.contentType : "not a FetcherError").toBe(
 				undefined,
 			);
-			// The message is as before: the blank value, not "unknown".
-			expect(error.message).toContain("Content-Type: , Body:");
+			expect(error.message).toBe("Response is not valid JSON (status 200)");
 		});
 
 		it.each([200, 201, 500])(
@@ -942,27 +957,36 @@ describe("retry decision characterisation", () => {
 		});
 	});
 
-	// The previous rule, as it stood in 3.2.1: a final failure (a refused or
-	// unfollowed redirect, marked as such) was never retried and `retryOn` was not
-	// asked; otherwise a schema failure was not retried, and any other failure was
-	// retried unless its status was a 3xx or a 4xx other than 429.
-	//
-	// Which errors are final is taken from the kind here, by definition: 3.2.1
-	// marked exactly the redirect failures, and the fetcher now reports those as
-	// `rejected`. The scenarios above pin, end to end, that every refused or
-	// unfollowed redirect is `rejected`; this grid pins the status rule for
-	// everything else.
-	describe("the built-in rule, case by case against the 3.2.1 rule", () => {
-		const previousRule = (
-			error: FetcherError | FetcherValidationError,
-			final: boolean,
-		): boolean | "final" => {
-			if (final) return "final";
+	// The rule by kind and status: a `rejected`, `deadline`, `too-large` or
+	// `aborted` failure is final (`retryOn` is not asked); a schema or parse
+	// failure is not retried; a status failure or a timeout is retried when its
+	// status is in DEFAULT_RETRY_STATUSES (or a timeout has none); a transport
+	// failure is retried with no status, a listed one or a 2xx. The scenarios
+	// above pin, end to end, that every refused or unfollowed redirect is
+	// `rejected`; this grid pins every kind against every status.
+	describe("the built-in rule, case by case", () => {
+		/**
+		 * 4.0's rule, written out independently of `decideRetry`: what `retryOn`
+		 * is told for a failure of a `GET`, or "final" when it is never asked.
+		 */
+		const expectedRule = (error: FetcherError | FetcherValidationError): boolean | "final" => {
 			if (error instanceof FetcherValidationError) return false;
 			const { status } = error;
-			if (status === undefined) return true;
-			if (status >= 300 && status < 400) return false;
-			return !(status !== 429 && status >= 400 && status < 500);
+			const listed = status === undefined || [408, 429, 500, 502, 503, 504].includes(status);
+			switch (error.kind) {
+				case "parse":
+					return false;
+				case "rejected":
+				case "deadline":
+				case "too-large":
+				case "aborted":
+					return "final";
+				case "status":
+				case "timeout":
+					return listed;
+				case "transport":
+					return listed || (status !== undefined && status >= 200 && status < 300);
+			}
 		};
 
 		/** What decideRetry makes of `error`: what retryOn is told, or "final". */
@@ -980,9 +1004,7 @@ describe("retry decision characterisation", () => {
 				method: "GET",
 				retryJitter: "none",
 				maxRetryDelay: Number.POSITIVE_INFINITY,
-				strictRetry: false,
 				keyedSend: undefined,
-				terminalOnError: false,
 			};
 			decideRetry(error, 0, policy, 0, undefined);
 			return told ?? "final";
@@ -1024,32 +1046,35 @@ describe("retry decision characterisation", () => {
 			520,
 			599,
 		];
-		// The kinds 3.2.1 could produce inside the retry loop. `rejected` here stands
-		// for the redirect failures it marked final; its pre-flight rejections never
-		// reached the decision.
-		const KINDS: ReadonlyArray<"status" | "timeout" | "transport" | "parse" | "rejected"> = [
+		const KINDS: ReadonlyArray<FetcherErrorKind> = [
 			"status",
 			"timeout",
 			"transport",
 			"parse",
 			"rejected",
+			"deadline",
+			"too-large",
+			"aborted",
 		];
 		const cases = KINDS.flatMap((kind) => STATUSES.map((status) => ({ kind, status })));
 
-		it.each(cases)("$kind with status $status decides as before", ({ kind, status }) => {
+		it.each(cases)("$kind with status $status decides as 4.0's rule says", ({ kind, status }) => {
 			const error = new FetcherError("x", "https://api.test/", status, undefined, 1, { kind });
-			expect(currentRule(error)).toBe(previousRule(error, kind === "rejected"));
+			expect(currentRule(error)).toBe(expectedRule(error));
 		});
 
-		it("a schema failure decides as before", () => {
+		it("a schema failure is not retried", () => {
 			const error = new FetcherValidationError("x", "https://api.test/", "", null, 1);
-			expect(currentRule(error)).toBe(previousRule(error, false));
+			expect(currentRule(error)).toBe(false);
 		});
 
-		it.each(["deadline", "too-large", "aborted"] as const)(
-			"%s, which 3.2.1 never decided on, is final",
-			(kind) => {
-				const error = new FetcherError("x", "https://api.test/", 503, undefined, 1, { kind });
+		it.each(["client-error", "circuit-open", "rate-limited"] as const)(
+			"a transport failure of the client itself (%s), from an older nested call, is final",
+			(reason) => {
+				const error = new FetcherError("x", "https://api.test/", undefined, undefined, 1, {
+					kind: "transport",
+					reason,
+				});
 				expect(currentRule(error)).toBe("final");
 			},
 		);
@@ -1094,6 +1119,7 @@ describe("retry decision characterisation", () => {
 				fetcher(TARGET, "GET", {
 					retries: 1,
 					retryDelay: 10_000,
+					retryJitter: "none",
 					timeout: 1_000,
 					deadline: 1_000,
 					onError,
@@ -1108,7 +1134,7 @@ describe("retry decision characterisation", () => {
 	});
 
 	describe("a FetcherError raised by a custom client", () => {
-		it("passes through unchanged and is classified by its own kind", async () => {
+		it("passes through as a body-free copy, classified by its own kind", async () => {
 			const inner = new FetcherError("inner deadline", "https://inner.test/", 503, undefined, 1, {
 				kind: "deadline",
 			});
@@ -1116,15 +1142,25 @@ describe("retry decision characterisation", () => {
 				{ ...only("500"), handler: raising(inner) },
 				"retryAll",
 			);
-			expect(error).toBe(inner);
+			// A copy: the caller's error is never touched.
+			expect(error).not.toBe(inner);
+			expect(error).toBeInstanceOf(FetcherError);
+			expect(error).toMatchObject({
+				kind: "deadline",
+				status: 503,
+				url: "https://inner.test/",
+				message: "inner deadline",
+			});
 			expect(attempts).toBe(1);
 			expect(contexts).toEqual([]);
 		});
 
-		it("without a kind, is retried by its status as before", async () => {
+		it("without a kind, is retried by its status, its message made body-free", async () => {
 			const inner = new FetcherError("inner", "https://inner.test/", 503);
 			const { error, attempts } = await run({ ...only("500"), handler: raising(inner) }, "default");
-			expect(error).toBe(inner);
+			expect(error).not.toBe(inner);
+			expect(error).toMatchObject({ kind: "status", status: 503, message: "HTTP 503" });
+			expect(inner.message).toBe("inner");
 			expect(attempts).toBe(3);
 		});
 	});

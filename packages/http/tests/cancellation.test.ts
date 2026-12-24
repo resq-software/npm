@@ -255,6 +255,7 @@ describe("cancellation through signal", () => {
 					signal: controller.signal,
 					retries: 3,
 					retryDelay: 10_000,
+					retryJitter: "none",
 					onError,
 					// Decided before the wait starts, so the abort lands inside it.
 					retryOn: (context) => {

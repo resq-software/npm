@@ -100,24 +100,8 @@ export interface AttemptPlan<T> {
 	 * the trace headers from its own span.
 	 */
 	readonly clientSpan: boolean;
-	/**
-	 * `future.strictRetry`: a failure of the client itself is reported as
-	 * `rejected`, and `Retry-After` is read on every status 4.0's rule retries.
-	 */
-	readonly strictRetry: boolean;
-	/** Where, under {@link strictRetry}, the attempt records whether it sent its key. */
+	/** Where the attempt records whether it sent its key, for the `POST`/`PATCH` rule. */
 	readonly keyWitness: KeyWitness;
-	/**
-	 * `future.bodyFreeMessages`: status and parse messages quote no body, and
-	 * every failure of the attempt serialises as its `toSafeJSON()`.
-	 */
-	readonly bodyFreeMessages: boolean;
-	/**
-	 * `future.checkedRedirects`: every hop the fetcher follows is checked, and a
-	 * `redirect-limit` failure carries the redacted `location`.
-	 */
-	readonly checkedRedirects: boolean;
-	readonly onError: ((error: unknown) => void) | undefined;
 	/** The redacted request URL every error reports. */
 	readonly safeUrl: string;
 	/** Redacts the request URL wherever a transport message quotes it. */
@@ -164,9 +148,8 @@ interface ParsedAttempt {
 //#region Internal
 
 /**
- * Runs attempt number `attempt` (1-based) of a call. Under
- * `future.bodyFreeMessages` its failure serialises as its `toSafeJSON()`, before
- * any hook sees it.
+ * Runs attempt number `attempt` (1-based) of a call. Its failure serialises as
+ * its `toSafeJSON()` before any hook sees it.
  *
  * @internal
  */
@@ -174,22 +157,19 @@ export const runAttempt = <T>(
 	plan: AttemptPlan<T>,
 	attempt: number,
 ): Effect.Effect<AttemptSuccess<T>, AttemptFailure> =>
-	plan.bodyFreeMessages
-		? Effect.mapError(attemptOnce(plan, attempt), (error) => asBodyFree(error))
-		: attemptOnce(plan, attempt);
+	// Every failure of the attempt serialises as its `toSafeJSON()`.
+	Effect.mapError(attemptOnce(plan, attempt), (error) => asBodyFree(error));
 
-/** {@link runAttempt}'s attempt, as it fails today. */
+/** {@link runAttempt}'s attempt, before its failures are made body-free. */
 const attemptOnce = <T>(
 	plan: AttemptPlan<T>,
 	attempt: number,
 ): Effect.Effect<AttemptSuccess<T>, AttemptFailure> =>
 	Effect.gen(function* () {
 		const { maxRedirects, safeUrl } = plan;
-		// Under `future.checkedRedirects`, a `RequestInit` that asks fetch not to follow
-		// keeps its meaning (see `honouringRequestInit`).
-		const redirectMode = plan.checkedRedirects
-			? yield* honouringRequestInit(plan.redirectMode)
-			: plan.redirectMode;
+		// A `RequestInit` that asks fetch not to follow keeps its meaning (see
+		// `honouringRequestInit`).
+		const redirectMode = yield* honouringRequestInit(plan.redirectMode);
 		if (attempt > 1) {
 			yield* Effect.annotateCurrentSpan({ "http.request.resend_count": attempt - 1 });
 		}
@@ -219,8 +199,7 @@ const attemptOnce = <T>(
 		// override replaced, so this call follows its own `tracing` option.
 		const ambientDisabledWhen = yield* HttpClient.TracerDisabledWhen;
 		/** A FetcherError the client raised, as this call hands it on. */
-		const passOn = (error: FetcherError): FetcherError =>
-			plan.bodyFreeMessages ? bodyFreeCopy(error) : error;
+		const passOn = (error: FetcherError): FetcherError => bodyFreeCopy(error);
 		const callerDisabledWhen = yield* callerTracerDisabledWhen;
 		const override = plan.clientSpan ? undefined : skippingEveryRequest(callerDisabledWhen);
 		const finish =
@@ -238,10 +217,9 @@ const attemptOnce = <T>(
 			plan.options,
 			plan.idempotencyKey,
 			// Only where the fetcher follows: a page keeps its handling.
-			plan.checkedRedirects && redirectMode === "follow",
+			redirectMode === "follow",
 		);
-		// Only under the flag, so a call without it sends exactly as before.
-		const preparing = plan.strictRetry ? witnessingKeys(prepare, plan.keyWitness) : prepare;
+		const preparing = witnessingKeys(prepare, plan.keyWitness);
 		// Every request the fetcher hands to the client passes this step, after the
 		// client's own `preprocess` (a `mapRequest` rewrite) and before its follower:
 		// where the fetcher follows, every hop does. What it saw tells whether a
@@ -282,11 +260,11 @@ const attemptOnce = <T>(
 				Effect.catch(
 					(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherError> => {
 						// A FetcherError the client raised itself (a custom client that calls the
-						// fetcher, say) passes through unchanged, and the built-in rule classifies
-						// it by its own `kind`: a nested `deadline` or `rejected` failure is final.
-						// Through `asHttpClient` it arrives inside the client's rejection. Under
-						// `future.bodyFreeMessages` it passes on as a body-free copy instead: the
-						// client's own object may quote the body, be frozen, or still be in use.
+						// fetcher, say) passes on as a body-free copy, and the built-in rule
+						// classifies it by its own `kind`: a nested `deadline` or `rejected`
+						// failure is final. Through `asHttpClient` it arrives inside the client's
+						// rejection. A copy, since the client's own object may quote the body, be
+						// frozen, or still be in use.
 						if (error instanceof FetcherError) return Effect.fail(passOn(error));
 						const nested = clientRejectionOf(error)?.nested;
 						if (nested !== undefined) return Effect.fail(passOn(nested));
@@ -302,9 +280,9 @@ const attemptOnce = <T>(
 						// as a client provided with a cast is by its own error's message.
 						const described = clientRejectionOf(error)?.message;
 						const reason = transportReason(error);
-						// Under `future.strictRetry` a failure of the client itself, rather
-						// than of the network, is a final refusal, as in 4.0.
-						const kind = plan.strictRetry && reason !== "network" ? "rejected" : "transport";
+						// A failure of the client itself, rather than of the network, is a
+						// final refusal.
+						const kind = reason !== "network" ? "rejected" : "transport";
 						return Effect.flatMap(currentTraceId, (traceId) =>
 							Effect.fail(
 								new FetcherError(
@@ -321,12 +299,10 @@ const attemptOnce = <T>(
 				),
 				Effect.flatMap((response) =>
 					Effect.gen(function* () {
-						const unfollowed = unfollowedRedirect(
-							response,
-							redirectMode,
-							maxRedirects,
-							plan.checkedRedirects ? { target: plan.target, options: plan.options } : undefined,
-						);
+						const unfollowed = unfollowedRedirect(response, redirectMode, maxRedirects, {
+							target: plan.target,
+							options: plan.options,
+						});
 						if (unfollowed !== undefined) {
 							// Its body is never read: release the connection now.
 							yield* releaseBody(response);
@@ -338,13 +314,13 @@ const attemptOnce = <T>(
 									? undefined
 									: response.status,
 								response.headers,
-								plan.checkedRedirects && unfollowed.location !== undefined
+								unfollowed.location !== undefined
 									? redactUrlWithPatterns(unfollowed.location, plan.redactedQueryNames)
 									: undefined,
 							);
 						}
 						receivedHeaders = response.headers;
-						const retryAfterMs = yield* parseRetryAfterMs(response, plan.strictRetry);
+						const retryAfterMs = yield* parseRetryAfterMs(response);
 						if (response.status < 200 || response.status >= 300) {
 							received = { status: response.status, retryAfterMs };
 						}
@@ -352,7 +328,6 @@ const attemptOnce = <T>(
 							maxBodyChars: plan.maxErrorBodyChars,
 							maxResponseBytes: plan.maxResponseBytes,
 							maxErrorBodyBytes: plan.maxErrorBodyBytes,
-							bodyFreeMessages: plan.bodyFreeMessages,
 							responseType: plan.responseType,
 							redactedQueryNames: plan.redactedQueryNames,
 						});
@@ -377,10 +352,8 @@ const attemptOnce = <T>(
 			attempt,
 			safeUrl,
 			plan.schema,
-			plan.onError,
 			traceId,
 			plan.validationErrors,
-			plan.bodyFreeMessages,
 		);
 		return {
 			data,

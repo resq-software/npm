@@ -429,13 +429,17 @@ describe("responseType: the option", () => {
 		const { layer } = scripted(() =>
 			++replies === 1 ? new Response("busy", { status: 503 }) : new Response("done"),
 		);
-		const options = Object.defineProperty({ retries: 1, retryDelay: 1 }, "responseType", {
-			enumerable: true,
-			get: () => {
-				reads++;
-				return reads === 1 ? "text" : "json";
+		const options = Object.defineProperty(
+			{ retries: 1, retryDelay: 1, retryJitter: "none" },
+			"responseType",
+			{
+				enumerable: true,
+				get: () => {
+					reads++;
+					return reads === 1 ? "text" : "json";
+				},
 			},
-		}) as FetcherOptions;
+		) as FetcherOptions;
 
 		await expect(succeed(get(URL_, options), layer)).resolves.toBe("done");
 		expect(reads).toBe(1);

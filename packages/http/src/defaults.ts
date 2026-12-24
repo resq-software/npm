@@ -19,8 +19,8 @@
  * the client is made, then merged into each call's options before pre-flight.
  * The merge is per option, and a call cannot take away what the defaults
  * protect: the host lists and redaction names apply on top of the call's own
- * (see {@link ClientPolicy}), `future` flags only turn on, observer hooks compose
- * and signals combine. Every other option is the call's when it sets one.
+ * (see {@link ClientPolicy}), observer hooks and `onError` compose and signals
+ * combine. Every other option is the call's when it sets one.
  *
  * @module @resq-systems/http/defaults
  */
@@ -32,8 +32,8 @@ import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observab
 import {
 	CLIENT_POLICY,
 	type ClientPolicy,
+	checkFuture,
 	copyRedactedName,
-	FUTURE_FLAGS,
 	findInvalidHook,
 	findInvalidJitter,
 	findInvalidSignal,
@@ -41,8 +41,6 @@ import {
 	OPTION_NAMES,
 	type OptionName,
 	readNumericOptions,
-	type ResolvedFuture,
-	resolveFuture,
 	resolveTracing,
 	resolveValidationMode,
 } from "./options.js";
@@ -343,8 +341,8 @@ const CHECKS: { readonly [Name in DefaultName]: (value: unknown) => unknown } = 
 	signal: (value) => keepUnless(findInvalidSignal(value), value),
 	retryBudget: (value) => keepUnless(findInvalidRetryBudget(value), value),
 	originLimit: (value) => keepUnless(findInvalidOriginLimit(value), value),
-	// Checked as functions even where a call's are not (outside
-	// `future.terminalOnError`): a default that is not one would fail every call.
+	// Checked when the client is made: a default that is not a function would fail
+	// every call.
 	retryOn: (value) => keepUnless(findInvalidHook("retryOn", value), value),
 	onError: (value) => keepUnless(findInvalidHook("onError", value), value),
 	onAttemptError: (value) => keepUnless(findInvalidHook("onAttemptError", value), value),
@@ -363,12 +361,14 @@ const CHECKS: { readonly [Name in DefaultName]: (value: unknown) => unknown } = 
 	tracing: (value) => {
 		const tracing = resolveTracing({ tracing: value });
 		if (!tracing.ok) throw refusal(tracing.message);
-		return Object.freeze({ clientSpan: tracing.clientSpan });
+		return tracing.traced ? Object.freeze({ clientSpan: tracing.clientSpan }) : false;
 	},
+	// Deprecated, and changes nothing once accepted: every flag it held is what
+	// 4.0 always does. A flag set to `false` is still refused, here as on a call.
 	future: (value) => {
-		const future = resolveFuture({ future: value });
+		const future = checkFuture({ future: value });
 		if (!future.ok) throw refusal(future.message);
-		return Object.freeze({ ...future.future });
+		return undefined;
 	},
 	idempotencyKey: (value) => {
 		if (value === true) return value;
@@ -492,26 +492,6 @@ const mergeOriginHeaders = (
 };
 
 /**
- * Each flag on when either side turns it on. A call's `future` pre-flight would
- * refuse is kept for it to refuse. The flags are copied, so pre-flight and the
- * merge read the same values.
- */
-const mergeFuture = (
-	defaults: ResolvedFuture | undefined,
-	call: unknown,
-): { readonly value: unknown; readonly flags: ResolvedFuture | undefined } => {
-	if (call === undefined) return { value: defaults, flags: defaults };
-	const resolved = resolveFuture({ future: call });
-	if (!resolved.ok) return { value: call, flags: undefined };
-	const flags = Object.freeze(
-		Object.fromEntries(
-			FUTURE_FLAGS.map((flag) => [flag, resolved.future[flag] || defaults?.[flag] === true]),
-		) as Record<keyof ResolvedFuture, boolean>,
-	);
-	return { value: flags, flags };
-};
-
-/**
  * One signal that aborts when either does, with that one's reason. When both
  * have already aborted, the call's reason is used.
  */
@@ -551,11 +531,9 @@ const combineSignals = (
  *
  * - `headers` merge with names compared ignoring case, and `originHeaders` per
  *   origin; the call wins a clash.
- * - `future` flags turn on when either side turns them on.
- * - `onAttempt`, `onAttemptError`, `onRetry` and `onSettled` compose: the default's runs first, then the
- *   call's (see `composeObservers`); the default's own function runs once.
- *   `onError` composes too when the merged `future` has `terminalOnError`, under
- *   which it follows the hook rules; otherwise the call's replaces the default's.
+ * - `onAttempt`, `onAttemptError`, `onRetry`, `onSettled` and `onError` compose:
+ *   the default's runs first, then the call's (see `composeObservers`); the
+ *   default's own function runs once.
  * - `signal`s combine, so either one aborts the call.
  * - The host lists and redaction names are not merged here: the run's options
  *   carry the defaults' under {@link CLIENT_POLICY}, and pre-flight, every
@@ -574,26 +552,15 @@ export const mergeDefaults = <O extends object>(
 ): MergedOptions<O> => {
 	const merged = new Map<DefaultName, unknown>();
 	const releases: Array<() => void> = [];
-	let futureFlags: ResolvedFuture | undefined;
 
 	const valueOf = (name: DefaultName): unknown => {
 		if (!merged.has(name)) merged.set(name, merge(name));
 		return merged.get(name);
 	};
 
-	const runsOnErrorAsHook = (): boolean => {
-		valueOf("future");
-		return futureFlags?.terminalOnError === true;
-	};
-
 	const merge = (name: DefaultName): unknown => {
 		const own: unknown = Reflect.get(call, name);
 		const fallback = client.values.get(name);
-		if (name === "future") {
-			const future = mergeFuture(fallback as ResolvedFuture | undefined, own);
-			futureFlags = future.flags;
-			return future.value;
-		}
 		if (own === undefined) return fallback;
 		switch (name) {
 			case "headers":
@@ -609,7 +576,7 @@ export const mergeDefaults = <O extends object>(
 					? composeObservers(fallback as Observer, own as Observer)
 					: own;
 			case "onError":
-				return typeof own === "function" && own !== fallback && runsOnErrorAsHook()
+				return typeof own === "function" && own !== fallback
 					? composeObservers(fallback as Observer, own as Observer)
 					: own;
 			case "signal": {

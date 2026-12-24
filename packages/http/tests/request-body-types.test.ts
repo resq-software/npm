@@ -447,11 +447,11 @@ describe('bodyType: "raw"', () => {
 		expect(client.sent[0]?.text).toContain("hi");
 	});
 
-	it("sends no body for null, or for a method without one", async () => {
+	it("refuses a null raw body, and a raw body on a method without one, before sending", async () => {
 		const client = capture();
 
-		await run(postUnchecked(null, { bodyType: "raw" }), client.fetch);
-		await run(
+		const nullBody = await run(postUnchecked(null, { bodyType: "raw" }), client.fetch);
+		const getBody = await run(
 			(fetcher as (...args: unknown[]) => ReturnType<typeof post>)(
 				URL,
 				"GET",
@@ -462,10 +462,16 @@ describe('bodyType: "raw"', () => {
 			client.fetch,
 		);
 
-		expect(client.sent.map(({ method, bytes }) => [method, bytes.length])).toEqual([
-			["POST", 0],
-			["GET", 0],
-		]);
+		expect(client.sent).toEqual([]);
+		expect(Exit.isFailure(nullBody)).toBe(true);
+		expect(Exit.isFailure(getBody)).toBe(true);
+		if (Exit.isFailure(getBody)) {
+			const failed = getBody.cause.reasons.find((reason) => reason._tag === "Fail");
+			expect(failed?._tag === "Fail" ? failed.error : undefined).toMatchObject({
+				kind: "rejected",
+				reason: "body-not-allowed",
+			});
+		}
 	});
 
 	it("takes a raw body through fetcher() too", async () => {

@@ -422,7 +422,12 @@ describe("limiting attempts per origin", () => {
 		});
 		const { exits } = await runTogether(
 			[
-				get(`${A}/flaky`, { originLimit: limit, retries: 1, retryDelay: 1_000 }),
+				get(`${A}/flaky`, {
+					originLimit: limit,
+					retries: 1,
+					retryDelay: 1_000,
+					retryJitter: "none",
+				}),
 				startingAt(10, get(`${A}/other`, { originLimit: limit })),
 			],
 			svc.layer,
@@ -439,7 +444,7 @@ describe("limiting attempts per origin", () => {
 		});
 		const { exits } = await runTogether(
 			[
-				get(`${A}/start`, { originLimit: limit, future: { checkedRedirects: true } }),
+				get(`${A}/start`, { originLimit: limit }),
 				startingAt(10, get(`${A}/other`, { originLimit: limit })),
 			],
 			svc.layer,
@@ -457,7 +462,7 @@ describe("limiting attempts per origin", () => {
 		});
 		const { exits } = await runTogether(
 			[
-				get(`${A}/away`, { originLimit: limit, future: { checkedRedirects: true } }),
+				get(`${A}/away`, { originLimit: limit }),
 				startingAt(10, get(`${B}/direct`, { originLimit: limit })),
 				startingAt(20, get(`${A}/after`, { originLimit: limit })),
 			],
@@ -795,6 +800,7 @@ describe("refusing past maxQueue", () => {
 					retryBudget: budget,
 					retries: 3,
 					retryDelay: 100,
+					retryJitter: "none",
 					onAttemptError: (_error, { attempt }) => {
 						attemptErrors.push(attempt);
 					},
@@ -850,6 +856,7 @@ describe("refusing past maxQueue", () => {
 					retryBudget: budget,
 					retries: 3,
 					retryDelay: 100,
+					retryJitter: "none",
 					deadline: 300,
 				}),
 				startingAt(10, get(`${A}/hold`, { originLimit: limit })),
@@ -862,7 +869,7 @@ describe("refusing past maxQueue", () => {
 		expect(budget.tokens).toBe(1);
 	});
 
-	it("fires onError once for a refusal under terminalOnError", async () => {
+	it("fires onError once for a refusal", async () => {
 		const limit = originLimit({ concurrency: 1, maxQueue: 0 });
 		const svc = service();
 		const errors: Array<unknown> = [];
@@ -871,7 +878,6 @@ describe("refusing past maxQueue", () => {
 				get(`${A}/1`, { originLimit: limit }),
 				get(`${A}/2`, {
 					originLimit: limit,
-					future: { terminalOnError: true },
 					onError: (error) => {
 						errors.push(error);
 					},

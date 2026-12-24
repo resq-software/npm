@@ -65,7 +65,7 @@ export type ResponseEffect<T> = Effect.Effect<
 
 /**
  * Marks a call whose body is `options.body` (`del()` and `options()`): read once
- * when the call runs, and sent under 4.0's rules.
+ * when the call runs.
  *
  * @internal
  */
@@ -84,8 +84,7 @@ type Rejected = Extract<Preflight, { readonly _tag: "Rejected" }>;
  * The call every public function with positional arguments makes. The
  * overloads of the verbs decide which body goes with which `bodyType` for a
  * typed caller; this takes any body, and the encoder checks it when the call
- * runs: under today's rules unless `future.strictBody` is on, and under 4.0's
- * for {@link BODY_OPTION}.
+ * runs.
  *
  * @param client - A `makeFetcher` client's defaults, merged into `options`
  *   before pre-flight (see `mergeDefaults`).
@@ -105,7 +104,7 @@ export const runFetch = <T>(
 	Effect.suspend(() =>
 		start(options, client, (once, redactedQueryNames) => {
 			if (body !== BODY_OPTION) {
-				return { _tag: "Call", input, method, params, body: { value: body, strict: false } };
+				return { _tag: "Call", input, method, params, body: { value: body } };
 			}
 			const read = readBodyOption(once, input, redactedQueryNames);
 			return "_tag" in read ? read : { _tag: "Call", input, method, params, body: read };
@@ -115,8 +114,7 @@ export const runFetch = <T>(
 /**
  * The call `request()` and `requestResponse()` make: `init` is the options, and
  * holds the `url`, `method`, `params` and `body` too, read once each when the
- * call runs and checked before the options are. Its body is sent under 4.0's
- * rules. Anything but an options object it can read is refused, with the
+ * call runs and checked before the options are. Anything but an options object it can read is refused, with the
  * client's defaults (its `onError` included) as the run's options.
  *
  * @param headWithoutData - Resolve a `HEAD` call with no data, as
@@ -132,7 +130,7 @@ export const runRequest = <T>(
 	Effect.suspend(() =>
 		isRequestInit(init)
 			? start(init as FetcherOptions<T>, client, readRequestCall, headWithoutData)
-			: start<T>({}, client, (once) => rejectRequestInit(init, once)),
+			: start<T>({}, client, () => rejectRequestInit(init)),
 	);
 
 /**
@@ -175,15 +173,10 @@ const run = <T>(
 			// with every other name.
 			currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
 			(redactedQueryNames) => {
-				// A rejection before execution has no package span: under
-				// `future.terminalOnError` a failure of `onError` there is not recorded
-				// on whatever span the caller is in.
+				// A rejection before execution has no package span: a failure of
+				// `onError` there is not recorded on whatever span the caller is in.
 				const reject = (rejected: Rejected) =>
-					failPreflight(
-						rejected.error,
-						rejectionHook(once, client),
-						rejected.terminalOnError ? { record: false } : undefined,
-					);
+					failPreflight(rejected.error, rejectionHook(once, client), { record: false });
 				const call = findCall(once, redactedQueryNames);
 				if (call._tag === "Rejected") return reject(call);
 				if (!perCall.ok) {
@@ -192,7 +185,7 @@ const run = <T>(
 						typeof call.input === "string"
 							? redactUrlWithPatterns(call.input, redactedQueryNames)
 							: "";
-					return reject(rejectCall(once, perCall.message, url, "invalid-option"));
+					return reject(rejectCall(perCall.message, url, "invalid-option"));
 				}
 				const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
 				if (preflight._tag === "Rejected") return reject(preflight);
