@@ -255,6 +255,7 @@ describe("cancellation through signal", () => {
 					signal: controller.signal,
 					retries: 3,
 					retryDelay: 10_000,
+					retryJitter: "none",
 					onError,
 					// Decided before the wait starts, so the abort lands inside it.
 					retryOn: (context) => {
@@ -396,7 +397,7 @@ describe("cancellation through signal", () => {
 			const span = ended[ended.length - 1];
 			expect(span?.name).toBe("GET");
 			expect(span?.attributes.get("resq.http.aborted")).toBe(true);
-			expect(span?.attributes.get("error.type")).toBe("FetcherError");
+			expect(span?.attributes.get("error.type")).toBe("FetcherAbortedError");
 			if (span === undefined || Exit.isSuccess(span.exit)) throw new Error("no failed span");
 			expect(Cause.pretty(span.exit.cause)).toContain("request failed");
 			expect(Cause.pretty(span.exit.cause)).not.toContain("SECRET-REASON");

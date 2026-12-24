@@ -43,5 +43,6 @@ jobs:
       # Coverage is unchanged: default setup runs the `extended` query suite,
       # which is broader than the default suite this workflow used.
       enable-semgrep: true
+      enable-gitleaks: true
       enable-osv: false
     secrets: inherit # zizmor: ignore[secrets-inherit]

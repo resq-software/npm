@@ -63,13 +63,15 @@ Two layers, deliberately split, because each catches what the other cannot.
 **In CI.** GitHub secret scanning and push protection are enabled repo-wide;
 push protection blocks a known provider credential before it ever lands. On top
 of that, `.github/workflows/security.yml` calls the org's reusable scan —
-CodeQL for `javascript-typescript` and `actions`, plus Semgrep — and
+CodeQL for `javascript-typescript` and `actions`, plus Semgrep and Gitleaks — and
 `.github/workflows/ci.yml` gates merges on its result through the
 `Security scan gate` job.
 
-Gitleaks is deliberately **off**. It needs a `GITLEAKS_LICENSE` even for public
-org repos, and it would duplicate the native scanning already running here. The
-switch lives in the reusable workflow if that trade-off ever changes.
+Gitleaks scans the full git history of every branch, with rules for generic keys
+as well as known provider formats. The reusable workflow runs the MIT-licensed
+command-line tool, so no licence key is needed. Findings that were checked and
+are placeholders are listed one by one in [`.gitleaksignore`](../.gitleaksignore);
+anything new fails the scan.
 
 **Before CI.** When the `resq` CLI is installed, the pre-commit hook delegates
 staged-change checks to `resq`. If the CLI is unavailable, the hook warns and
@@ -86,7 +88,8 @@ does not read that file at all. The credential-shaped strings in it are the
 vendors' published placeholders, which is what makes the exclusion safe to
 grant — but nothing inspects them, and a real credential committed to that path
 would pass the local scan unnoticed. GitHub's secret scanning and push
-protection still cover it, and they are what to rely on there.
+protection still cover it, and so does Gitleaks, and they are what to rely on
+there.
 
 `.secretsignore` therefore holds paths, not fingerprints, and is not
 interchangeable with a `.gitleaksignore`.

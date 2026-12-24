@@ -38,7 +38,7 @@ describe("adaptive email theme", () => {
 
 	it("uses the contract dark roles and approved descriptor", () => {
 		expect(defaultEmailTheme.darkColors).toEqual(emailDesignContract.modes.dark);
-		expect(defaultEmailTheme.org.descriptor).toBe("Autonomous Disaster Response");
+		expect(defaultEmailTheme.org.descriptor).toBe("Disaster Response Coordination");
 	});
 
 	it("sources the organization logo from the email design contract", () => {

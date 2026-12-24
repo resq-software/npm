@@ -641,6 +641,14 @@ jobs:
     secrets:
       PRIVATE_NAME_GUARD_TOKEN: ${{ secrets.PRIVATE_NAME_GUARD_TOKEN }}
 
+  # Template/standards conformance -- LICENSE, README shape and content, and
+  # leftover template tokens. Warn-only until this repo is proven clean; the
+  # org ruleset watches `required` below, so this job only becomes a merge
+  # gate once `strict: true` is passed.
+  repo-standards:
+    name: Repo standards
+    uses: resq-software/.github/.github/workflows/repo-standards.yml@df80d139e942121d69697d02d3c0f59604842054  # main
+
   required:
     name: required
     needs:
@@ -660,6 +668,7 @@ jobs:
       - markdown
       - spelling
       - private-name-guard
+      - repo-standards
     if: always()
     runs-on: ubuntu-latest
     steps:

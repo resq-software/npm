@@ -1,0 +1,9 @@
+# Findings the gitleaks scan in .github/workflows/security.yml skips, one
+# fingerprint (commit:file:rule:line) per line. Add one only after checking that
+# the value is a placeholder.
+#
+# Attack corpus of @resq-systems/security: a made-up access token, an unsigned
+# sample JWT and the jwt.io sample token.
+36eb35f4523c355975ae5a86a1eca665aa29334b:packages/security/tests/fixtures/corpora.ts:generic-api-key:519
+36eb35f4523c355975ae5a86a1eca665aa29334b:packages/security/tests/fixtures/corpora.ts:jwt:1008
+36eb35f4523c355975ae5a86a1eca665aa29334b:packages/security/tests/fixtures/corpora.ts:jwt:539

@@ -17,10 +17,11 @@
 
 /**
  * @fileoverview Bounds and cleans upstream response text before it goes into a
- * fetcher error. A response body is untrusted and can be any size, so error
- * messages and stored body text are capped, and messages get control and
- * bidirectional-override characters replaced so a body cannot forge or reorder
- * log lines. Request URLs a message embeds are redacted.
+ * fetcher error. A response is untrusted and its body can be any size, so the
+ * body text kept on an error (`bodyExcerpt`) is capped, and that excerpt and any header value a message quotes get control
+ * and bidirectional-override characters replaced so a response cannot forge or
+ * reorder log lines. No message quotes the body. Request URLs a message embeds
+ * are redacted.
  *
  * @module @resq-systems/http/error-text
  */
@@ -30,7 +31,7 @@ import { redactUrlWithPatterns } from "./observability.js";
 /** Default cap, in characters, for response text kept on a fetcher error. */
 export const DEFAULT_MAX_ERROR_BODY_CHARS = 2_000;
 
-/** Characters of a body included in the message of an unparseable-2xx error. */
+/** Characters of a `Content-Type` quoted in a parse error's message and `contentType`. */
 export const MESSAGE_SNIPPET_CHARS = 200;
 
 /**
@@ -59,9 +60,13 @@ export const capText = (text: string, max: number): string => {
  *
  * @param text - Untrusted response text.
  * @param max - Most characters to keep.
+ * @param cut - Whether `text` is already the start of a longer body: the result
+ *   then ends in `...` even when it fits within `max` (once, never twice).
  */
-export const messageExcerpt = (text: string, max: number): string =>
-	capText(text.replace(UNSAFE_IN_LOGS, " "), max);
+export const messageExcerpt = (text: string, max: number, cut = false): string => {
+	const cleaned = text.replace(UNSAFE_IN_LOGS, " ");
+	return cut && cleaned.length <= max ? `${cleaned}...` : capText(cleaned, max);
+};
 
 /**
  * Replaces each raw request URL in `message` with its redacted form, in order,

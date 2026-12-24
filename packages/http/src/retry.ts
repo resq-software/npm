@@ -25,9 +25,17 @@
  */
 
 import { assertNever } from "@resq-systems/types";
-import { Clock, Duration, Effect, Option, Result } from "effect";
+import { Clock, Duration, Effect, Option, Random, Result } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
-import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { type FetcherFailure, isFetcherError } from "./errors.js";
+import { recordHookFailure, runObserver } from "./hooks.js";
+import { isIdempotentMethod } from "./idempotency.js";
+import {
+	earnRetryTokens,
+	type RetryBudget,
+	returnRetryToken,
+	takeRetryToken,
+} from "./retry-budget.js";
 import { isBrowser } from "./runtime.js";
 import type { FetcherOptions, HttpMethod, RetryContext } from "./types.js";
 
@@ -45,6 +53,18 @@ export interface RetryPolicy {
 	readonly maxRetryAfter: number;
 	readonly retryOn: ((context: RetryContext) => boolean) | undefined;
 	readonly method: HttpMethod;
+	/** `full` waits a random share of the capped backoff; `none` waits all of it. */
+	readonly retryJitter: "none" | "full";
+	/** Most milliseconds of computed backoff; never applied to `Retry-After`. */
+	readonly maxRetryDelay: number;
+	/**
+	 * What the failed attempt sent, for the `POST`/`PATCH` rule (see `KeyWitness`): `true`
+	 * when every request it sent with a method that is not idempotent carried a
+	 * usable idempotency key, `false` when one went without, whatever method the
+	 * call was made with, and `undefined` when it prepared no request, in which
+	 * case {@link method} decides.
+	 */
+	readonly keyedSend: boolean | undefined;
 }
 
 /**
@@ -75,7 +95,7 @@ type DefaultVerdict = "retry" | "stop" | "final";
  *
  * @internal
  */
-export type AttemptFailure = FetcherError | FetcherValidationError;
+export type AttemptFailure = FetcherFailure;
 
 /**
  * Where a call stands when its deadline passes or its signal fires.
@@ -102,6 +122,78 @@ export interface AbortWatch {
 	readonly failure: (state: RunState) => Effect.Effect<never, AttemptFailure>;
 }
 
+/**
+ * What one run has done so far, kept for `onSettled`, which the run reports
+ * once it has ended, outside the retry loop. The loop writes it; nothing else
+ * does.
+ *
+ * @internal
+ */
+export interface CallProgress {
+	/** The attempts started so far. */
+	attempts: number;
+	/** When the deadline ends, set once the first attempt starts. */
+	deadlineAt: number | undefined;
+}
+
+/**
+ * The budget token a retry took: spent once the retry's attempt starts its
+ * send, given back if the retry ends before that.
+ */
+interface RetryTokenClaim {
+	spent: boolean;
+}
+
+/**
+ * What a call `originLimit` refused fails with inside the retry loop: the
+ * loop unwraps it and fails with `error` as it is, without the attempt hooks or
+ * a retry decision, since nothing was sent.
+ *
+ * @internal
+ */
+export class OriginRefusal {
+	readonly error: AttemptFailure;
+	constructor(error: AttemptFailure) {
+		this.error = error;
+	}
+}
+
+/**
+ * The hooks that observe the retry loop, taken from {@link FetcherOptions}.
+ *
+ * @internal
+ */
+export interface RetryHooks {
+	/**
+	 * The call's `onAttempt`, given the attempt that is about to start: run as a
+	 * hook before each attempt, inside the deadline and the signal race.
+	 */
+	readonly onAttempt?: (attempt: number) => unknown;
+	readonly onAttemptError?: FetcherOptions["onAttemptError"];
+	readonly onRetry?: FetcherOptions["onRetry"];
+	/** Where the loop records its attempts and its deadline for `onSettled`. */
+	readonly progress?: CallProgress;
+	/**
+	 * The call's `retryBudget`, as pre-flight accepted it. Not a hook: asked
+	 * once a retry is decided, before `onAttemptError` (see {@link RetryBudget}).
+	 */
+	readonly budget?: RetryBudget;
+	/**
+	 * Runs one attempt (its `onAttempt` and its send) under the call's
+	 * `originLimit` permit. Not a hook: it fails with an {@link OriginRefusal}
+	 * when the limit refuses the call, which the loop unwraps.
+	 */
+	readonly originPermit?: <A>(
+		attempt: number,
+		effect: Effect.Effect<A, AttemptFailure>,
+	) => Effect.Effect<A, AttemptFailure | OriginRefusal>;
+	/**
+	 * The call's `onError`, when it has one: run once, as a hook, with the failure the run ends with. Its wait counts against the
+	 * deadline and ends with the signal, like the hooks between attempts.
+	 */
+	readonly onError?: (error: AttemptFailure) => unknown;
+}
+
 //#endregion
 
 //#region Constants
@@ -114,7 +206,43 @@ export interface AbortWatch {
  */
 export const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 
+/**
+ * The statuses that the built-in rule retries: `408`, `429`, `500`, `502`,
+ * `503` and `504`. Any other error status fails on its first attempt unless
+ * {@link FetcherOptions.retryOn} says otherwise; failures with no status and a
+ * `2xx` body that could not be read stay retryable.
+ *
+ * Use it in `retryOn` to extend the list without copying it, as for a CDN that
+ * answers `521`. Checking `status < 400` keeps the built-in verdict for failures
+ * that are not error statuses (no status, or an unreadable `2xx` body):
+ *
+ * ```ts
+ * const statuses: ReadonlyArray<number> = [...DEFAULT_RETRY_STATUSES, 521];
+ * retryOn: ({ status, retryableByDefault }) =>
+ *   status === undefined || status < 400
+ *     ? retryableByDefault
+ *     : statuses.includes(status),
+ * ```
+ *
+ * Frozen, so a caller cannot change it for everyone else. Typed as
+ * `ReadonlyArray<number>` rather than a tuple so `includes(status)` accepts
+ * any status.
+ */
+export const DEFAULT_RETRY_STATUSES: ReadonlyArray<number> = Object.freeze([
+	408, 429, 500, 502, 503, 504,
+]);
+
 const STOP: RetryDecision = { _tag: "Stop" };
+
+/**
+ * The reasons of a failure of the client itself rather than of the network,
+ * which the built-in rule holds to be final.
+ */
+const CLIENT_FAILURE_REASONS: ReadonlySet<string> = new Set([
+	"client-error",
+	"circuit-open",
+	"rate-limited",
+]);
 
 //#endregion
 
@@ -122,14 +250,15 @@ const STOP: RetryDecision = { _tag: "Stop" };
 
 /**
  * Extracts a server-requested retry delay in milliseconds from a `Retry-After`
- * header on `429` or `503` responses (supports both delta-seconds and HTTP dates).
+ * header (delta-seconds or an HTTP date) on every status the built-in rule
+ * retries ({@link DEFAULT_RETRY_STATUSES}).
  *
  * @internal
  */
 export const parseRetryAfterMs = (
 	response: HttpClientResponse.HttpClientResponse,
 ): Effect.Effect<number | undefined> => {
-	if (response.status !== 429 && response.status !== 503) {
+	if (!DEFAULT_RETRY_STATUSES.includes(response.status)) {
 		return Effect.succeed(undefined);
 	}
 	const raw = HttpHeaders.get(response.headers, "retry-after");
@@ -145,33 +274,30 @@ export const parseRetryAfterMs = (
 	);
 };
 
-/**
- * Whether a status is worth asking again for: not a `3xx` and not a `4xx` other
- * than `429`.
- *
- * A `3xx` reaches the error path only when it was not followed (a `304`, a
- * redirect without a usable `Location`, or a custom client that does not
- * follow): asking again returns the same answer.
- */
-const isRetryableStatus = (status: number): boolean =>
-	!(status >= 300 && status < 400) && !(status !== 429 && status >= 400 && status < 500);
+/** Whether the built-in rule retries a failure that carries `status`. */
+const isRetryStatus = (status: number | undefined): boolean =>
+	status === undefined || DEFAULT_RETRY_STATUSES.includes(status);
 
 /**
- * The built-in rule, by kind of failure.
+ * The built-in rule, by kind of failure, before the method is considered.
  *
  * - `rejected` (refused before a send or at a redirect hop), `deadline`,
  *   `too-large` and `aborted` failures are final: the same request fails the
- *   same way, or the caller asked for it to end.
- * - Schema failures are not retried by default.
- * - Everything else (statuses, timeouts, transport and parse failures) is
- *   retried unless it carries a status that is not worth asking again for: a
- *   `3xx`, or a `4xx` other than `429`. A timeout carries the status of a
- *   non-2xx response whose body stalled, and a transport failure reading a `2xx`
- *   body carries that `2xx`.
+ *   same way, or the caller asked for it to end. So is a failure of the client
+ *   itself (`client-error`, `circuit-open`, `rate-limited`), which asking again
+ *   at once does not change. The fetcher reports these as `rejected`; a
+ *   `transport` one can still arrive from a nested call of an older fetcher.
+ * - Statuses and timeouts are retried when they carry no status or one in
+ *   {@link DEFAULT_RETRY_STATUSES}.
+ * - Transport failures are retried, a `2xx` body that could not be read
+ *   included; one carrying any other status is held to the list.
+ * - A `2xx` body that is not JSON and a schema failure are not retried by
+ *   default: the same body fails the same way.
  */
-const defaultVerdict = (error: AttemptFailure): DefaultVerdict => {
+const kindVerdict = (error: AttemptFailure): DefaultVerdict => {
 	switch (error.kind) {
 		case "validation":
+		case "parse":
 			return "stop";
 		case "rejected":
 		case "deadline":
@@ -180,51 +306,164 @@ const defaultVerdict = (error: AttemptFailure): DefaultVerdict => {
 			return "final";
 		case "status":
 		case "timeout":
-		case "transport":
-		case "parse":
-			return error.status === undefined || isRetryableStatus(error.status) ? "retry" : "stop";
+			return isRetryStatus(error.status) ? "retry" : "stop";
+		case "transport": {
+			if (error.reason !== undefined && CLIENT_FAILURE_REASONS.has(error.reason)) return "final";
+			const readingA2xx = error.status !== undefined && error.status >= 200 && error.status < 300;
+			return readingA2xx || isRetryStatus(error.status) ? "retry" : "stop";
+		}
 		default:
 			return assertNever(error);
 	}
 };
 
 /**
+ * The built-in rule: {@link kindVerdict}, except that a failure that would be
+ * retried is left to `retryOn` when the attempt sent a request with a method
+ * that is not idempotent (`POST`, `PATCH`) without an idempotency key: not
+ * even a connection failure says whether it arrived. The
+ * method judged is the one each request was sent with, which a client may
+ * have changed; when the attempt prepared no request, the call's own method
+ * stands in for it.
+ */
+const defaultVerdict = (error: AttemptFailure, policy: RetryPolicy): DefaultVerdict => {
+	const verdict = kindVerdict(error);
+	const sentSafely = policy.keyedSend ?? isIdempotentMethod(policy.method);
+	return verdict === "retry" && !sentSafely ? "stop" : verdict;
+};
+
+/**
+ * Whether a call that ended with `status` earns retry-budget tokens: the
+ * built-in rule does not retry that status. It retries the statuses in
+ * {@link DEFAULT_RETRY_STATUSES}, which are what a struggling service answers,
+ * so they earn nothing.
+ *
+ * @internal
+ */
+export const statusEarns = (status: number): boolean => !DEFAULT_RETRY_STATUSES.includes(status);
+
+/**
+ * Whether a call that failed with `error` earns retry-budget tokens: the
+ * service answered, and properly. A status failure earns when
+ * {@link statusEarns} says so; a `2xx` body that was not JSON or did not match
+ * the schema earns too, since the service did answer. Every other failure
+ * (no answer, a timeout, the deadline, the signal, a refusal before any send
+ * or at a redirect hop, a body over the limits) earns nothing.
+ *
+ * @internal
+ */
+export const failureEarns = (error: AttemptFailure): boolean => {
+	switch (error.kind) {
+		case "validation":
+			return true;
+		case "status":
+		case "parse":
+			return error.status !== undefined && statusEarns(error.status);
+		case "timeout":
+		case "transport":
+		case "rejected":
+		case "deadline":
+		case "too-large":
+		case "aborted":
+			return false;
+		default:
+			return assertNever(error);
+	}
+};
+
+/**
+ * The computed backoff before the next retry: `retryDelay` doubled per retry
+ * done, capped at `maxRetryDelay`, then, under full jitter, a random share of
+ * that. Capping first is what keeps late retries spread out: jittering first
+ * would put almost every late wait exactly on the cap.
+ *
+ * @param sample - Draws a number in `[0, 1)`; called only under full jitter.
+ */
+const computedBackoff = (
+	policy: RetryPolicy,
+	retriesDone: number,
+	sample: () => number,
+): number => {
+	// 2ⁿ overflows to Infinity once n passes 1023, and 0 × Infinity is NaN.
+	const doubled = policy.retryDelay === 0 ? 0 : policy.retryDelay * 2 ** retriesDone;
+	const capped = Math.min(policy.maxRetryDelay, doubled);
+	if (policy.retryJitter === "none" || capped === 0) return capped;
+	const share = jitterShare(sample());
+	// An uncapped, overflowed backoff stays Infinity, unless the share is 0.
+	return share === 0 ? 0 : capped * share;
+};
+
+/**
+ * The share of the capped backoff to wait. Effect's `Random` always gives a
+ * number in `[0, 1)`, but a `Random` the caller provides might not: a share
+ * outside `[0, 1]` is clamped into it, so the wait never passes the cap, and a
+ * share that is not a finite number counts as `1` (no jitter), so a `NaN` can
+ * neither skip the wait nor slip past the deadline check.
+ */
+const jitterShare = (sample: number): number =>
+	Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 1;
+
+/**
+ * Carries a throw from {@link FetcherOptions.retryOn} out of {@link decideRetry},
+ * so the run can tell it apart from a throw of its own or of the jitter
+ * sampler. The run unwraps it, so it never reaches a caller.
+ *
+ * @internal
+ */
+export class RetryOnThrew {
+	constructor(readonly thrown: unknown) {}
+}
+
+/**
  * Decides whether to retry after a failure. Exponential backoff doubles from
- * `retryDelay` per retry; a server `Retry-After` raises the wait to at least that
- * long. Following the `got` model, a `Retry-After` above `maxRetryAfter` is not
- * waited out: retrying stops and the real HTTP error is surfaced.
+ * `retryDelay` per retry, capped at `maxRetryDelay` and, under `retryJitter:
+ * "full"`, scaled by a random share; a server `Retry-After` raises the wait to
+ * at least that long and is never capped or jittered. Following the `got`
+ * model, a `Retry-After` above `maxRetryAfter` is not waited out: retrying
+ * stops and the real HTTP error is surfaced.
  *
  * @param error - The failure of the attempt that just ended.
  * @param retriesDone - Retries already performed (0 after the first attempt).
  * @param now - Current clock time in milliseconds.
  * @param deadlineAt - Absolute deadline in clock milliseconds, when one is set.
- * @throws Whatever {@link FetcherOptions.retryOn} throws.
+ * @param sample - Draws the jitter share in `[0, 1)`. Called at most once, and
+ *   only when a wait is computed under full jitter.
+ * @throws A {@link RetryOnThrew} holding whatever {@link FetcherOptions.retryOn}
+ *   throws, so the run can tell it from a throw of its own or of `sample`.
  * @internal
  */
 export const decideRetry = (
-	error: FetcherError | FetcherValidationError,
+	error: FetcherFailure,
 	retriesDone: number,
 	policy: RetryPolicy,
 	now: number,
 	deadlineAt: number | undefined,
+	sample: () => number = () => 1,
 ): RetryDecision => {
 	if (retriesDone >= policy.retries) return STOP;
-	const verdict = defaultVerdict(error);
+	const verdict = defaultVerdict(error, policy);
 	if (verdict === "final") return STOP;
 	const retryableByDefault = verdict === "retry";
-	const retry =
-		policy.retryOn === undefined
-			? retryableByDefault
-			: policy.retryOn({
-					error,
-					status: isFetcherError(error) ? error.status : undefined,
-					method: policy.method,
-					attempt: retriesDone + 1,
-					retryableByDefault,
-					isBrowser: isBrowser(),
-				});
+	const { retryOn } = policy;
+	let retry = retryableByDefault;
+	if (retryOn !== undefined) {
+		const context = {
+			error,
+			status: isFetcherError(error) ? error.status : undefined,
+			method: policy.method,
+			attempt: retriesDone + 1,
+			retryableByDefault,
+			isBrowser: isBrowser(),
+		};
+		try {
+			// Called on the policy, as it always was, so a `retryOn` that reads `this`
+			// sees what it did before.
+			retry = retryOn.call(policy, context);
+		} catch (thrown) {
+			throw new RetryOnThrew(thrown);
+		}
+	}
 	if (!retry) return STOP;
-	const backoffMs = policy.retryDelay * 2 ** retriesDone;
 	const retryAfterMs =
 		policy.respectRetryAfter &&
 		isFetcherError(error) &&
@@ -233,7 +472,7 @@ export const decideRetry = (
 			? error.retryAfterMs
 			: 0;
 	if (retryAfterMs > policy.maxRetryAfter) return STOP;
-	const delayMs = Math.max(backoffMs, retryAfterMs);
+	const delayMs = Math.max(computedBackoff(policy, retriesDone, sample), retryAfterMs);
 	if (deadlineAt !== undefined && now + delayMs >= deadlineAt) {
 		return { _tag: "DeadlineExceeded" };
 	}
@@ -255,6 +494,20 @@ export const decideRetry = (
  * interrupted (the transport request, the body read or the sleep) and the
  * listener is removed whichever way the run ends.
  *
+ * After an attempt fails, the order is fixed: the retry decision
+ * ({@link FetcherOptions.retryOn} and the deadline check included), then
+ * `onAttemptError`, then `onRetry` and the wait when the fetcher retries. The
+ * hooks run through {@link runObserver}, so they cannot change the outcome;
+ * their time counts against the deadline, which (like the signal) still ends
+ * them, and a wait that no longer fits once they finish fails at once with the
+ * deadline error. An attempt cut off by the deadline or the signal did not fail
+ * on its own, so it reaches no hook.
+ *
+ * A retry budget, when the call has one, is asked after the decision and
+ * before `onAttemptError`: an empty budget turns the decision into a stop (see
+ * {@link RetryBudget}). A token taken for a retry that then never sends goes
+ * back, and the run's outcome decides what the call earns.
+ *
  * State (the attempt in progress and the last failure) is created per run, so
  * the returned effect can be run more than once.
  *
@@ -263,15 +516,20 @@ export const decideRetry = (
  * @param deadlineFailure - The failure to end with once the deadline passes.
  * @param abort - The caller's signal and the failure to end with once it fires,
  *   or `undefined` for none.
- * @throws Whatever {@link FetcherOptions.retryOn} throws, as a defect.
+ * @param hooks - The hooks that observe the run (`onAttempt`, `onAttemptError`,
+ *   `onRetry`, the terminal `onError`), where it records its progress, and the
+ *   call's retry budget, if any.
+ * @throws Whatever {@link FetcherOptions.retryOn} throws, as a defect, after
+ *   `onAttemptError` has seen the attempt's failure (with `willRetry: false`).
  * @internal
  */
-export const runWithRetries = <T>(
+export const runWithRetries = <T extends { readonly status: number }>(
 	runAttempt: (attempt: number) => Effect.Effect<T, AttemptFailure>,
 	policy: RetryPolicy,
 	deadlineMs: number | undefined,
 	deadlineFailure: (state: RunState) => Effect.Effect<never, AttemptFailure>,
 	abort?: AbortWatch,
+	hooks: RetryHooks = {},
 ): Effect.Effect<T, AttemptFailure> =>
 	Effect.suspend(() => {
 		let attempt = 0;
@@ -281,24 +539,144 @@ export const runWithRetries = <T>(
 		const attemptWithRetries = (
 			retriesDone: number,
 			deadlineAt: number | undefined,
+			claim?: RetryTokenClaim,
 		): Effect.Effect<T, AttemptFailure> =>
 			Effect.suspend(() => {
 				attempt = retriesDone + 1;
-				return runAttempt(attempt);
+				const starting = attempt;
+				if (hooks.progress !== undefined) hooks.progress.attempts = starting;
+				// The retry this attempt is starts its send: its budget token is spent.
+				const send = Effect.suspend(() => {
+					if (claim !== undefined) claim.spent = true;
+					return runAttempt(starting);
+				});
+				const { onAttempt, originPermit } = hooks;
+				if (onAttempt === undefined && originPermit === undefined) return send;
+				// A hook that fires the signal and returns, or a signal that fires as a
+				// permit frees up, could otherwise reach the send before the race's
+				// abort branch runs, though its listener has already fired. Waiting here
+				// leaves the outcome to that branch, which ends the run as aborted, with
+				// nothing sent.
+				const guardedSend = Effect.suspend(() =>
+					abort?.signal.aborted === true ? Effect.never : send,
+				);
+				const announced =
+					onAttempt === undefined
+						? guardedSend
+						: Effect.andThen(
+								runObserver("onAttempt", () => onAttempt(starting)),
+								guardedSend,
+							);
+				// The permit comes first, then `onAttempt`, then the send; it is held
+				// until the attempt ends, so it is released before the backoff sleep.
+				return originPermit === undefined ? announced : originPermit(starting, announced);
 			}).pipe(
 				Effect.catch((error) => {
+					// A call `originLimit` refused never sent: it fires no attempt hook,
+					// takes no retry decision, and fails with the refusal as it is.
+					if (error instanceof OriginRefusal) return Effect.fail(error.error);
 					lastFailure = error;
-					return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-						const decision = decideRetry(error, retriesDone, policy, now, deadlineAt);
+					return Effect.withFiber((fiber) => {
+						const failedAttempt = retriesDone + 1;
+						const now = fiber.getRef(Clock.Clock).currentTimeMillisUnsafe();
+						const random = fiber.getRef(Random.Random);
+						const reportFailure = (willRetry: boolean): Effect.Effect<void> => {
+							const { onAttemptError } = hooks;
+							if (onAttemptError === undefined) return Effect.void;
+							return runObserver("onAttemptError", () =>
+								onAttemptError(error, {
+									attempt: failedAttempt,
+									retriesLeft: Math.max(0, policy.retries - retriesDone),
+									willRetry,
+								}),
+							);
+						};
+						let decision: RetryDecision;
+						try {
+							decision = decideRetry(error, retriesDone, policy, now, deadlineAt, () =>
+								random.nextDoubleUnsafe(),
+							);
+						} catch (defect) {
+							// A throw from `retryOn` is isolated like a hook's: recorded by name,
+							// the attempt not retried, the call failing with its own error. Any
+							// other throw (a caller's `Random`, say) still ends the call as that
+							// defect. Either way `onAttemptError` sees the attempt's failure first.
+							if (defect instanceof RetryOnThrew) {
+								return recordHookFailure("retryOn").pipe(
+									Effect.andThen(reportFailure(false)),
+									Effect.andThen(Effect.fail(error)),
+								);
+							}
+							return Effect.andThen(reportFailure(false), Effect.die(defect));
+						}
 						switch (decision._tag) {
 							case "Stop":
-								return Effect.fail(error);
+								return Effect.andThen(reportFailure(false), Effect.fail(error));
 							case "DeadlineExceeded":
-								return exceeded;
-							case "Wait":
-								return Effect.sleep(Duration.millis(decision.delayMs)).pipe(
-									Effect.flatMap(() => attemptWithRetries(retriesDone + 1, deadlineAt)),
+								return Effect.andThen(reportFailure(false), exceeded);
+							case "Wait": {
+								const { delayMs } = decision;
+								const { onRetry, budget } = hooks;
+								const announceRetry =
+									onRetry === undefined
+										? Effect.void
+										: runObserver("onRetry", () =>
+												onRetry({
+													attempt: failedAttempt,
+													nextAttempt: failedAttempt + 1,
+													delayMs,
+													error,
+												}),
+											);
+								// The hooks' time counts toward the deadline: once they are done,
+								// a wait that no longer fits fails now, as the decision would have,
+								// instead of sleeping until the deadline cuts it off. The chosen
+								// delay is kept; `retryOn` and the jitter do not run again. `true`
+								// once the wait is over, `false` when it no longer fits.
+								const hooksThenWait: Effect.Effect<boolean> = reportFailure(true).pipe(
+									Effect.andThen(announceRetry),
+									Effect.andThen(Clock.currentTimeMillis),
+									Effect.flatMap((afterHooks) =>
+										deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
+											? Effect.succeed(false)
+											: Effect.as(Effect.sleep(Duration.millis(delayMs)), true),
+									),
 								);
+								if (budget === undefined) {
+									return Effect.flatMap(hooksThenWait, (fits) =>
+										fits ? attemptWithRetries(retriesDone + 1, deadlineAt) : exceeded,
+									);
+								}
+								// The budget is asked after the decision and before `onAttemptError`,
+								// so `willRetry` is exact.
+								const vetoed = Effect.annotateCurrentSpan({
+									"resq.http.retry_budget_exhausted": true,
+								}).pipe(Effect.andThen(reportFailure(false)), Effect.andThen(Effect.fail(error)));
+								// Spent once the retry's attempt starts its send; until then, the
+								// token goes back however the retry ends (the deadline, the signal
+								// or an interruption during the hooks, the wait or the next
+								// attempt's `onAttempt`, or a wait that no longer fits).
+								const claim: RetryTokenClaim = { spent: false };
+								const settle = Effect.suspend(() => {
+									if (claim.spent) return Effect.void;
+									claim.spent = true;
+									return returnRetryToken(budget);
+								});
+								// Taken, and its give-back armed, in one uninterruptible step.
+								return Effect.uninterruptibleMask((restore) =>
+									Effect.flatMap(takeRetryToken(budget), (granted) =>
+										granted
+											? restore(
+													Effect.flatMap(hooksThenWait, (fits) =>
+														fits
+															? attemptWithRetries(retriesDone + 1, deadlineAt, claim)
+															: exceeded,
+													),
+												).pipe(Effect.onExit(() => settle))
+											: restore(vetoed),
+									),
+								);
+							}
 							default:
 								return assertNever(decision);
 						}
@@ -306,9 +684,13 @@ export const runWithRetries = <T>(
 				}),
 			);
 
-		const retried = Effect.flatMap(Clock.currentTimeMillis, (startedAt) =>
-			attemptWithRetries(0, deadlineMs === undefined ? undefined : startedAt + deadlineMs),
-		);
+		// When the deadline ends: set once the first attempt starts.
+		let deadlineAt: number | undefined;
+		const retried = Effect.flatMap(Clock.currentTimeMillis, (startedAt) => {
+			deadlineAt = deadlineMs === undefined ? undefined : startedAt + deadlineMs;
+			if (hooks.progress !== undefined) hooks.progress.deadlineAt = deadlineAt;
+			return attemptWithRetries(0, deadlineAt);
+		});
 
 		const bounded =
 			deadlineMs === undefined
@@ -322,14 +704,67 @@ export const runWithRetries = <T>(
 							}),
 						),
 					);
-		if (abort === undefined) return bounded;
 
-		const aborted = Effect.suspend(() => abort.failure({ attempt, lastFailure }));
-		// Checked before the race starts: a first attempt forked by the race could
-		// send before the listener reports a signal that has already fired.
-		if (abort.signal.aborted) return aborted;
-		return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
+		const ended = ((): Effect.Effect<T, AttemptFailure> => {
+			if (abort === undefined) return bounded;
+			const aborted = Effect.suspend(() => abort.failure({ attempt, lastFailure }));
+			// Checked before the race starts: a first attempt forked by the race could
+			// send before the listener reports a signal that has already fired.
+			if (abort.signal.aborted) return aborted;
+			return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
+		})();
+
+		const { onError } = hooks;
+		const reported =
+			onError === undefined
+				? ended
+				: Effect.catch(ended, (error) =>
+						Effect.andThen(
+							runObserver("onError", () => onError(error), {
+								limitWait: withinCall(deadlineAt, abort?.signal),
+							}),
+							Effect.fail(error),
+						),
+					);
+
+		// The call's earnings, once it has its outcome and its `onError` has run:
+		// an interruption, even
+		// one while that hook runs, earns nothing.
+		const { budget } = hooks;
+		if (budget === undefined) return reported;
+		return reported.pipe(
+			Effect.tap((success) =>
+				statusEarns(success.status) ? earnRetryTokens(budget) : Effect.void,
+			),
+			Effect.tapError((error) => (failureEarns(error) ? earnRetryTokens(budget) : Effect.void)),
+		);
 	});
+
+/**
+ * Bounds the wait for a hook that runs once the call has its outcome (the
+ * terminal `onError`, `onSettled`): within what is left of the deadline and
+ * until the signal fires, so the call never outlives its deadline for the hook.
+ * Once the deadline has passed or the signal has fired, the wait is cut off at
+ * once, after the hook has started. A `deadline` failure decided early (the
+ * next wait would not fit) leaves the hook the time up to the deadline.
+ *
+ * @param deadlineAt - When the deadline ends; `undefined` for none (no
+ *   `deadline`, or a call that ended before its first attempt).
+ * @param signal - The call's signal, if it has one.
+ * @internal
+ */
+export const withinCall =
+	(deadlineAt: number | undefined, signal: AbortSignal | undefined) =>
+	(wait: Effect.Effect<void>): Effect.Effect<void> =>
+		Effect.flatMap(Clock.currentTimeMillis, (now) => {
+			const timed =
+				deadlineAt === undefined
+					? wait
+					: deadlineAt - now <= 0
+						? Effect.raceFirst(wait, Effect.void)
+						: Effect.asVoid(Effect.timeoutOption(wait, Duration.millis(deadlineAt - now)));
+			return signal === undefined ? timed : Effect.raceFirst(timed, whenAborted(signal));
+		});
 
 /**
  * Completes once `signal` fires. The listener is removed when the waiting fiber

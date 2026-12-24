@@ -24,26 +24,37 @@
  * @module @resq-systems/http/execute
  */
 
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/http";
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
-import { FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import {
+	asBodyFree,
+	createFetcherError,
+	type FetcherFailure,
+	FetcherValidationError,
+	isFetcherError,
+} from "./errors.js";
+import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
-import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
+import { BOUNDED_DEFAULTS } from "./options.js";
+import { withOriginPermit } from "./origin-limit.js";
+import { failPreflight, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
-import { encodeRequest } from "./request-body.js";
+import { type CallBody, encodeRequest } from "./request-body.js";
 import {
 	type AbortWatch,
 	type AttemptFailure,
+	type CallProgress,
 	DEFAULT_MAX_RETRY_AFTER_MS,
+	OriginRefusal,
 	type RetryPolicy,
 	type RunState,
 	runWithRetries,
 } from "./retry.js";
-import { currentTraceId, withSanitizedSpan } from "./tracing.js";
-import type { FetcherOptions, HttpMethod, RequestBody } from "./types.js";
+import { currentTraceId, withCallTracing, withSanitizedSpan } from "./tracing.js";
+import type { FetcherOptions, FetcherResponse, HttpMethod } from "./types.js";
 import { isAbsoluteHttpUrl, stripFragment } from "./url.js";
 
 //#region Internal
@@ -64,39 +75,75 @@ const readAbortReason = (signal: AbortSignal): unknown => {
 /**
  * Sends a pre-flighted request: encodes the body, runs the attempts with retry,
  * the deadline and the final `onError`, all inside the sanitised client span.
+ * Resolves to the call's {@link FetcherResponse}, which every verb maps over: the
+ * plain verbs to its `data`.
  *
  * @param redactedQueryNames - Names redacted wherever the call reports its URL
  *   (see `currentQueryRedactionNames`); the same list pre-flight used.
+ * @param progress - Where the retry loop records its attempts and deadline,
+ *   for the run's `onSettled`.
  * @internal
  */
 export const executeFetch = <T>(
 	preflight: Extract<Preflight, { _tag: "Ready" }>,
 	method: HttpMethod,
 	options: FetcherOptions<T>,
-	body: RequestBody | undefined,
+	body: CallBody,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> => {
+	progress?: CallProgress,
+): Effect.Effect<FetcherResponse<T>, FetcherFailure, HttpClient.HttpClient> => {
+	// The numeric options come from pre-flight's snapshot, read once and validated
+	// there, never from `options` again.
 	const {
 		retries = 0,
 		retryDelay = 1_000,
-		onError,
+		// The bounding defaults; a value the caller set, `Infinity` included, is used
+		// as it is.
+		maxRetryDelay = BOUNDED_DEFAULTS.maxRetryDelay,
 		timeout = 10_000,
 		deadline: deadlineOption,
-		respectRetryAfter = true,
 		maxRetryAfter = DEFAULT_MAX_RETRY_AFTER_MS,
 		maxErrorBodyChars = DEFAULT_MAX_ERROR_BODY_CHARS,
+		maxResponseBytes = BOUNDED_DEFAULTS.maxResponseBytes,
+		maxErrorBodyBytes = BOUNDED_DEFAULTS.maxErrorBodyBytes,
 		maxRedirects = DEFAULT_MAX_REDIRECTS,
+	} = preflight.numbers;
+	// Like the numbers, `retryJitter` comes from pre-flight, which validated it.
+	const retryJitter = preflight.retryJitter ?? BOUNDED_DEFAULTS.retryJitter;
+	const {
+		onError,
+		onAttempt,
+		onAttemptError,
+		onRetry,
+		respectRetryAfter = true,
 		retryOn,
 		headers = {},
 		schema,
-		bodyType = "json",
 		signal,
+		// Pre-flight accepted it: a budget made by `retryBudget`, or unset.
+		retryBudget,
+		// Pre-flight accepted it: a limit made by `originLimit`, or unset.
+		originLimit,
 	} = options;
-	const { target, originEntries } = preflight;
+	const {
+		target,
+		originEntries,
+		idempotencyKey,
+		validationErrors,
+		bodyType,
+		responseType,
+		traced,
+		clientSpan,
+	} = preflight;
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
 	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;
-	const redirectMode = redirectModeFor(originEntries, hasHostLists(options));
+	// An error this run builds outside an attempt (deadline, abort, body encoding)
+	// serialises as its `toSafeJSON()`.
+	const finish = <E extends AttemptFailure>(error: E): E => asBodyFree(error);
+	const redirectMode = redirectModeFor(originEntries);
+	// What each attempt sent, for the `POST`/`PATCH` retry rule.
+	const keyWitness: KeyWitness = { keyed: undefined };
 
 	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
 	// relative URL is resolved by the transport, not here.
@@ -138,9 +185,11 @@ export const executeFetch = <T>(
 			);
 
 		return yield* Effect.gen(function* () {
+			// `durationMs` covers the whole call from here, backoff included.
+			const startedAt = yield* Clock.currentTimeMillis;
 			const client = yield* HttpClient.HttpClient;
 
-			const encoded = encodeRequest(method, wireUrl, body, bodyType);
+			const encoded = encodeRequest(method, wireUrl, body.value, bodyType);
 			if (encoded._tag === "Refused") {
 				// Nothing was sent, but the call still made its one attempt: it reports
 				// attempt 1, like any other failure of a first attempt. The error is
@@ -148,13 +197,17 @@ export const executeFetch = <T>(
 				// and never echoes the body.
 				const traceId = yield* currentTraceId;
 				return yield* failPreflight(
-					new FetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
-						traceId,
-						kind: "rejected",
-						reason: encoded.reason,
-						...(encoded.cause === undefined ? {} : { cause: encoded.cause }),
-					}),
+					finish(
+						createFetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
+							traceId,
+							kind: "rejected",
+							reason: encoded.reason,
+							...(encoded.cause === undefined ? {} : { cause: encoded.cause }),
+						}),
+					),
 					onError,
+					// Inside the package span, so a failure of `onError` is recorded there.
+					{ record: true },
 				);
 			}
 
@@ -163,16 +216,33 @@ export const executeFetch = <T>(
 				// The caller's headers are set after the body, so for FormData any
 				// `Content-Type` they set must be dropped again: only the runtime knows the
 				// multipart boundary, and it adds it only when no content type is set.
-				request: withMultipartBoundary(HttpClientRequest.setHeaders(headers)(encoded.request)),
+				// With a call key (the option's, which pre-flight checked against `headers`, or
+				// else the one set in `headers`), the key in `headers` is removed here and sent
+				// by the per-request hook instead, scoped to the first request's origin: a header
+				// kept on the request would follow every redirect hop, cross-origin ones included.
+				request: withMultipartBoundary(
+					idempotencyKey === undefined
+						? HttpClientRequest.setHeaders(headers)(encoded.request)
+						: HttpClientRequest.removeHeader(
+								HttpClientRequest.setHeaders(headers)(encoded.request),
+								IDEMPOTENCY_KEY_HEADER,
+							),
+				),
 				target,
 				originEntries,
+				idempotencyKey,
 				options,
 				redirectMode,
 				maxRedirects,
 				timeout,
 				maxErrorBodyChars,
+				maxResponseBytes,
+				maxErrorBodyBytes,
+				responseType,
 				schema,
-				onError,
+				validationErrors,
+				clientSpan,
+				keyWitness,
 				safeUrl,
 				scrub,
 				redactedQueryNames,
@@ -186,6 +256,12 @@ export const executeFetch = <T>(
 				maxRetryAfter,
 				retryOn,
 				method,
+				retryJitter,
+				maxRetryDelay,
+				// Read when an attempt has failed, from what that attempt sent.
+				get keyedSend() {
+					return keyWitness.keyed;
+				},
 			};
 
 			// The deadline error reports what the server last said (status, body,
@@ -200,23 +276,31 @@ export const executeFetch = <T>(
 						"resq.http.deadline_exceeded": true,
 						"resq.http.deadline_ms": deadline,
 					});
+					// A schema rejection lends the deadline error nothing but `lastFailure`:
+					// its `responseData` is the decoded body, not a response's.
 					const last =
-						lastFailure !== undefined && isFetcherError(lastFailure) ? lastFailure : undefined;
+						lastFailure === undefined || lastFailure instanceof FetcherValidationError
+							? undefined
+							: lastFailure;
 					return yield* Effect.fail(
-						new FetcherError(
-							"Request exceeded deadline",
-							safeUrl,
-							last?.status,
-							last?.responseData,
-							attempt,
-							{
-								traceId,
-								retryAfterMs: last?.retryAfterMs,
-								bodyExcerpt: last?.bodyExcerpt,
-								cause: lastFailure,
-								kind: "deadline",
-								deadlineMs: deadline,
-							},
+						finish(
+							createFetcherError(
+								"Request exceeded deadline",
+								safeUrl,
+								last?.status,
+								last?.responseData,
+								attempt,
+								{
+									traceId,
+									retryAfterMs: last?.retryAfterMs,
+									bodyExcerpt: last?.bodyExcerpt,
+									headers: last?.headers,
+									cause: lastFailure,
+									lastFailure,
+									kind: "deadline",
+									deadlineMs: deadline,
+								},
+							),
 						),
 					);
 				});
@@ -233,30 +317,68 @@ export const executeFetch = <T>(
 									const traceId = yield* currentTraceId;
 									yield* Effect.annotateCurrentSpan({ "resq.http.aborted": true });
 									return yield* Effect.fail(
-										new FetcherError(
-											"Request aborted",
-											safeUrl,
-											undefined,
-											undefined,
-											// Before the first attempt, report 1, like any failure before a send.
-											Math.max(attempt, 1),
-											{ traceId, kind: "aborted", abortReason: readAbortReason(signal) },
+										finish(
+											createFetcherError(
+												"Request aborted",
+												safeUrl,
+												undefined,
+												undefined,
+												// Before the first attempt, report 1, like any failure before a send.
+												Math.max(attempt, 1),
+												{ traceId, kind: "aborted", abortReason: readAbortReason(signal) },
+											),
 										),
 									);
 								}),
 						};
 
-			return yield* runWithRetries(
+			const success = yield* runWithRetries(
 				(attempt) => runAttempt(plan, attempt),
 				retryPolicy,
 				deadline,
 				deadlineFailure,
 				abortWatch,
+				{
+					onAttemptError,
+					onRetry,
+					...(onAttempt === undefined
+						? {}
+						: { onAttempt: (attempt: number) => onAttempt({ attempt, method, url: safeUrl }) }),
+					...(progress === undefined ? {} : { progress }),
+					...(retryBudget === undefined ? {} : { budget: retryBudget }),
+					...(originLimit === undefined
+						? {}
+						: {
+								// Keyed by the first request's origin, the one every attempt
+								// starts from; hops elsewhere hold this permit, not their own.
+								originPermit: <A>(attempt: number, run: Effect.Effect<A, AttemptFailure>) =>
+									withOriginPermit(
+										originLimit,
+										parsedUrl.origin,
+										Effect.flatMap(currentTraceId, (traceId) =>
+											Effect.fail(
+												new OriginRefusal(
+													finish(
+														createFetcherError(
+															`Too many calls for this origin: originLimit allows ${originLimit.concurrency} at a time and ${originLimit.maxQueue} waiting`,
+															safeUrl,
+															undefined,
+															undefined,
+															attempt,
+															{ traceId, kind: "rejected", reason: "concurrency-limited" },
+														),
+													),
+												),
+											),
+										),
+										run,
+									),
+							}),
+					// The run calls `onError` itself, once, as a hook bounded by the
+					// deadline and the signal.
+					...(onError === undefined ? {} : { onError }),
+				},
 			).pipe(
-				Effect.catch((error: AttemptFailure): Effect.Effect<never, AttemptFailure> => {
-					if (onError) onError(error);
-					return Effect.fail(error);
-				}),
 				Effect.tapError((error) =>
 					Effect.annotateCurrentSpan({
 						"error.type":
@@ -266,6 +388,19 @@ export const executeFetch = <T>(
 					}),
 				),
 			);
+			const endedAt = yield* Clock.currentTimeMillis;
+			const response: FetcherResponse<T> = {
+				data: success.data,
+				status: success.status,
+				headers: success.headers,
+				url: safeUrl,
+				finalUrl: redactUrlWithPatterns(success.finalUrl, redactedQueryNames),
+				redirected: success.redirected,
+				durationMs: endedAt - startedAt,
+				attempts: success.attempt,
+				traceId: success.traceId,
+			};
+			return response;
 		}).pipe(
 			withSanitizedSpan(method, {
 				kind: "client",
@@ -275,6 +410,10 @@ export const executeFetch = <T>(
 					...serverAttributes,
 				},
 			}),
+			// Outside the span, so that under `tracing: false` the span itself is a
+			// no-op one, and inside the call's other wrappers, so `onSettled` (which
+			// runs after it) keeps the caller's setting.
+			withCallTracing(traced),
 		);
 	});
 };

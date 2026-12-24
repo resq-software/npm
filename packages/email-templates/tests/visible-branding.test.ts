@@ -36,8 +36,7 @@ interface VisibleBrandViolation {
 	readonly value: string;
 }
 
-const forbiddenStandaloneBrand = /\bResQ\b(?!\s+(?:Systems|Tactical\s+OS)\b)/g;
-const productName = "ResQ Tactical OS";
+const forbiddenStandaloneBrand = /\bResQ\b(?!\s+Systems\b)/g;
 
 type EmailName = EmailPayload["name"];
 type FixtureByName = {
@@ -371,6 +370,7 @@ describe("visible brand scanner controls", () => {
 			"preheader",
 		],
 		["plain text", { ...safe, text: "Your ResQ alert" }, "text"],
+		["retired product name", { ...safe, text: "Open ResQ Tactical OS" }, "text"],
 	] as const)("detects standalone ResQ in %s", (_label, input, source) => {
 		expect(findForbiddenBranding(input)).toEqual([
 			{ source, value: expect.stringContaining("ResQ") },
@@ -379,7 +379,6 @@ describe("visible brand scanner controls", () => {
 
 	it.each([
 		["company name", "ResQ Systems"],
-		["product name", "ResQ Tactical OS"],
 		["lowercase website URL", "https://resq.software"],
 	] as const)("accepts the approved %s", (_label, value) => {
 		expect(
@@ -447,7 +446,6 @@ describe("visible brand scanner controls", () => {
 
 describe("built-in visible identity matrix", () => {
 	const { org } = defaultEmailTheme;
-	const productTemplates = new Set<EmailPayload["name"]>(["incident-alert", "mission-approval"]);
 
 	for (const fixture of fixtures) {
 		it(`renders approved visible identity for ${fixture.payload.name}`, async () => {
@@ -487,18 +485,6 @@ describe("built-in visible identity matrix", () => {
 			expect(normalizedVisibleCopy(header[0]!)).toBe(
 				`${org.brandName} ${org.descriptor.toUpperCase()}`,
 			);
-			expect(normalizedVisibleCopy(header[0]!)).not.toContain(productName);
-
-			const bodyCopy = normalizedVisibleCopy(
-				card[0]!,
-				new Set(["resq-email-header", "resq-email-footer"]),
-			);
-			const productOccurrences = bodyCopy.match(/\bResQ Tactical OS\b/g)?.length ?? 0;
-			if (productTemplates.has(fixture.payload.name)) {
-				expect(productOccurrences).toBeGreaterThanOrEqual(1);
-			} else {
-				expect(productOccurrences).toBe(0);
-			}
 		});
 	}
 });

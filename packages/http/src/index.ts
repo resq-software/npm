@@ -42,27 +42,91 @@
  * ```
  */
 
+export type { FetcherDefaults } from "./defaults.js";
 export type {
+	FetcherErrorHeaders,
 	FetcherErrorKind,
 	FetcherErrorMetadata,
 	FetcherErrorReason,
 	FetcherErrorSafeJSON,
+	FetcherErrorSizeSource,
+	FetcherErrorTag,
+	FetcherFailure,
+	FetcherRequestFailure,
 	FetcherValidationErrorMetadata,
 	FetcherValidationErrorSafeJSON,
+	StatusErrorHeaderName,
 } from "./errors.js";
-export { FetcherError, FetcherValidationError } from "./errors.js";
+export { asHttpClient, provideHttpClient } from "./client.js";
+export {
+	FetcherAbortedError,
+	FetcherDeadlineError,
+	FetcherError,
+	FetcherParseError,
+	FetcherRejectedError,
+	FetcherStatusError,
+	FetcherTimeoutError,
+	FetcherTooLargeError,
+	FetcherTransportError,
+	FetcherValidationError,
+	isFetcherError,
+	STATUS_ERROR_HEADERS,
+} from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+export { type Fetcher, makeFetcher } from "./make-fetcher.js";
+export { request, requestResponse } from "./request.js";
+export {
+	delResponse,
+	getResponse,
+	headResponse,
+	optionsResponse,
+	patchResponse,
+	postResponse,
+	putResponse,
+} from "./response-verbs.js";
+export {
+	type OriginLimit,
+	type OriginLimitFields,
+	type OriginLimitOptions,
+	originLimit,
+} from "./origin-limit.js";
+export { DEFAULT_RETRY_STATUSES } from "./retry.js";
+export {
+	type RetryBudget,
+	type RetryBudgetFields,
+	type RetryBudgetOptions,
+	retryBudget,
+} from "./retry-budget.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
+	AttemptErrorContext,
+	AttemptEvent,
+	BodyOptions,
+	FetcherHookResult,
 	FetcherOptions,
+	FetcherRequest,
+	FetcherResponse,
+	FutureOptions,
 	Headers,
 	HttpMethod,
 	JsonValue,
 	QueryParams,
+	RawBody,
 	RequestBody,
+	ResponseData,
+	ResponseDataByType,
+	ResponseType,
 	RetryContext,
+	RetryEvent,
+	SettledEvent,
+	SettledOutcome,
+	UrlEncodedBody,
+	TracingOptions,
+	TypedResponseType,
+	ValidationOptions,
 } from "./types.js";
 export type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";
+export type { ValidationIssue, ValidationIssueCode } from "./validation-issues.js";
 export type { HttpRedactionOptions } from "./observability.js";
 export {
 	createHttpRedactionLayer,
