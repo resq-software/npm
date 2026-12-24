@@ -30,6 +30,7 @@ import {
 	asHttpClient,
 	FetcherError,
 	type FetcherOptions,
+	FetcherStatusError,
 	FetcherValidationError,
 	fetcher,
 	type RequestBody,
@@ -670,6 +671,56 @@ describe("body-free errors: errors a custom client raises", () => {
 		expect(copied).toBeInstanceOf(FetcherError);
 		expect(copied instanceof FetcherError && copied.message).toBe("HTTP 503");
 		expect(copied instanceof FetcherError && copied.cause).toBeUndefined();
+	});
+
+	it("keeps a failure reached twice without a loop, as one copy", async () => {
+		const last = new FetcherStatusError(`HTTP 503: ${SECRET}`, TARGET, 503, undefined, 2);
+		const wrapper = new FetcherError(`HTTP 502: ${SECRET}`, TARGET, 502, undefined, 2, {
+			kind: "status",
+			cause: last,
+		});
+		const deadline = new FetcherError("Request exceeded deadline", TARGET, 503, undefined, 2, {
+			kind: "deadline",
+			deadlineMs: 500,
+			cause: wrapper,
+			lastFailure: last,
+		});
+
+		const error = await fetcherFailure(raising(deadline), {});
+
+		const copiedWrapper = error.cause;
+		expect(copiedWrapper).toBeInstanceOf(FetcherError);
+		expect(copiedWrapper instanceof FetcherError && copiedWrapper.message).toBe("HTTP 502");
+		const copiedLast = error.lastFailure;
+		expect(copiedLast).toBeInstanceOf(FetcherError);
+		expect(copiedLast?.message).toBe("HTTP 503");
+		expect(copiedLast).not.toBe(last);
+		expect(copiedWrapper instanceof FetcherError && copiedWrapper.cause).toBe(copiedLast);
+		expect(JSON.stringify(error)).not.toContain(SECRET);
+		expect(deadline.lastFailure).toBe(last);
+		expect(wrapper.cause).toBe(last);
+	});
+
+	it("cuts a lastFailure that loops back", async () => {
+		const first = new FetcherStatusError(`HTTP 503: ${SECRET}`, TARGET, 503, undefined, 1);
+		const second = new FetcherError("Request exceeded deadline", TARGET, 503, undefined, 1, {
+			kind: "deadline",
+			cause: first,
+			lastFailure: first,
+		});
+		Object.defineProperty(first, "lastFailure", {
+			value: second,
+			configurable: true,
+			writable: true,
+		});
+
+		const error = await fetcherFailure(raising(second), {});
+
+		const copied = error.lastFailure;
+		expect(copied).toBeInstanceOf(FetcherError);
+		expect(copied?.message).toBe("HTTP 503");
+		expect(error.cause).toBe(copied);
+		expect(copied?.lastFailure).toBeUndefined();
 	});
 });
 

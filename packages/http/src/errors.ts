@@ -426,31 +426,60 @@ export const asBodyFree = <E extends FetcherError>(error: E): E => {
  * client raised, or built by hand, say), as the fetcher would have built it:
  * the subclass for its `kind` (a {@link FetcherValidationError} stays one),
  * its message the one `toSafeJSON()` reports, a `FetcherError` in its `cause`
- * or `lastFailure` copied the same way (a chain that loops back is cut there),
- * and serialising as its `toSafeJSON()`. Every other field is kept,
- * `responseData` and `bodyExcerpt` included; a `cause` that is not a
- * `FetcherError` is kept as it is.
+ * or `lastFailure` copied the same way (one reached twice is copied once; a
+ * chain that loops back is cut there), and serialising as its `toSafeJSON()`.
+ * Every other field is kept, `responseData` and `bodyExcerpt` included; a
+ * `cause` that is not a `FetcherError` is kept as it is.
  *
  * `error` itself is never touched, so a frozen error, or one its owner still
  * holds, stays as it was.
  *
  * @internal
  */
-export const bodyFreeCopy = (error: FetcherError): FetcherFailure => copyBodyFree(error, new Set());
+export const bodyFreeCopy = (error: FetcherError): FetcherFailure =>
+	copyBodyFree(error, { active: new Set(), done: new Map() });
+
+/**
+ * What one {@link bodyFreeCopy} has seen so far: `active` holds the errors whose
+ * copy is still being built (the path from the outermost error down to this
+ * one), `done` the copy of each error already finished.
+ */
+interface CopyState {
+	readonly active: Set<FetcherError>;
+	readonly done: Map<FetcherError, FetcherFailure>;
+}
 
 /** `value` when it is a `FetcherError`; a revoked `Proxy`, which throws on `instanceof`, is not. */
 const asFetcherError = (value: unknown): FetcherError | undefined =>
 	isFetcherError(value) ? value : undefined;
 
-/** `nested` copied by {@link copyBodyFree}; `undefined` when absent or where a chain loops back to it. */
+/**
+ * `nested` copied by {@link copyBodyFree}: the copy already made when the chain
+ * reaches it a second time (a failure that is both `cause` and `lastFailure`,
+ * say, or the `cause` of one and the `lastFailure` of another), so every copy
+ * points at one copy of it; `undefined` when it is absent or when the chain
+ * loops back to an error whose copy is still being built.
+ */
 const copyNested = (
 	nested: FetcherError | undefined,
-	copying: Set<FetcherError>,
-): FetcherFailure | undefined =>
-	nested === undefined || copying.has(nested) ? undefined : copyBodyFree(nested, copying);
+	state: CopyState,
+): FetcherFailure | undefined => {
+	if (nested === undefined || state.active.has(nested)) return undefined;
+	return state.done.get(nested) ?? copyBodyFree(nested, state);
+};
 
-const copyBodyFree = (error: FetcherError, copying: Set<FetcherError>): FetcherFailure => {
-	copying.add(error);
+const copyBodyFree = (error: FetcherError, state: CopyState): FetcherFailure => {
+	state.active.add(error);
+	try {
+		const copy = buildBodyFreeCopy(error, state);
+		state.done.set(error, copy);
+		return copy;
+	} finally {
+		state.active.delete(error);
+	}
+};
+
+const buildBodyFreeCopy = (error: FetcherError, state: CopyState): FetcherFailure => {
 	if (error instanceof FetcherValidationError) {
 		return asBodyFree(
 			new FetcherValidationError(
@@ -464,10 +493,9 @@ const copyBodyFree = (error: FetcherError, copying: Set<FetcherError>): FetcherF
 		);
 	}
 	const nestedCause = asFetcherError(error.cause);
-	const causeCopy = copyNested(nestedCause, copying);
-	// Usually the same object as `cause`: copied once, so both point at one copy.
-	const nestedLast = asFetcherError(error.lastFailure);
-	const lastCopy = nestedLast === nestedCause ? causeCopy : copyNested(nestedLast, copying);
+	const causeCopy = copyNested(nestedCause, state);
+	// Usually the same object as `cause`: `state.done` hands back that copy.
+	const lastCopy = copyNested(asFetcherError(error.lastFailure), state);
 	return asBodyFree(
 		createFetcherError(
 			safeMessage(error),
