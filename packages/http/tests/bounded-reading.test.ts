@@ -372,7 +372,7 @@ describe("maxResponseBytes", () => {
 
 		expect(typeof error.traceId).toBe("string");
 		expect(error.toSafeJSON()).toEqual({
-			_tag: "FetcherError",
+			_tag: "FetcherTooLargeError",
 			kind: "too-large",
 			message: "Response body exceeded maxResponseBytes (limit 1000 bytes)",
 			url: TARGET,
@@ -414,7 +414,8 @@ describe("maxErrorBodyBytes", () => {
 		expect(error.kind).toBe("status");
 		expect(error.status).toBe(500);
 		expect(error.bodyExcerpt).toBe(`${"x".repeat(10)}...`);
-		expect(error.message).toBe(`HTTP 500: ${"x".repeat(10)}...`);
+		// The message names the status; what was read is in `bodyExcerpt` alone.
+		expect(error.message).toBe("HTTP 500");
 		expect(error.responseData).toBeUndefined();
 		expect(error.limit).toBeUndefined();
 		expect(source.pulled()).toBe(1);
@@ -442,7 +443,7 @@ describe("maxErrorBodyBytes", () => {
 
 		expect(error.responseData).toEqual({ error: "bad" });
 		expect(error.bodyExcerpt).toBe(body);
-		expect(error.message).toBe(`HTTP 400: ${body}`);
+		expect(error.message).toBe("HTTP 400");
 	});
 
 	it("still retries the status failure, cancelling every body", async () => {
@@ -466,7 +467,7 @@ describe("maxErrorBodyBytes", () => {
 		expect(sources.map((source) => source.cancelled())).toEqual([1, 1, 1]);
 	});
 
-	it("keeps a 429's Retry-After and its message", async () => {
+	it("keeps a 429's Retry-After and names the status", async () => {
 		const source = endless("r".repeat(256));
 		const { layer } = transport(
 			() => new Response(source.body, { status: 429, headers: { "retry-after": "1" } }),
@@ -475,7 +476,7 @@ describe("maxErrorBodyBytes", () => {
 		const error = await failure(layer, { maxErrorBodyBytes: 4, retries: 0 });
 
 		expect(error.retryAfterMs).toBe(1_000);
-		expect(error.message).toBe(`Rate limit exceeded (429). Please slow down requests to ${TARGET}`);
+		expect(error.message).toBe("HTTP 429");
 		expect(error.bodyExcerpt).toBe("rrrr...");
 	});
 
@@ -502,14 +503,14 @@ describe("maxErrorBodyBytes", () => {
 			maxErrorBodyBytes: 0,
 		});
 		expect(cut.bodyExcerpt).toBe("...");
-		expect(cut.message).toBe("HTTP 500: ...");
+		expect(cut.message).toBe("HTTP 500");
 		expect(cut.responseData).toBeUndefined();
 
 		const empty = await failure(transport(() => new Response("", { status: 500 })).layer, {
 			maxErrorBodyBytes: 0,
 		});
 		expect(empty.bodyExcerpt).toBe("");
-		expect(empty.message).toBe("HTTP 500: ");
+		expect(empty.message).toBe("HTTP 500");
 		expect(empty.responseData).toBeNull();
 	});
 
@@ -536,7 +537,7 @@ describe("maxErrorBodyBytes", () => {
 
 		expect(error.kind).toBe("status");
 		expect(error.bodyExcerpt).toBeUndefined();
-		expect(error.message).toBe("HTTP 500: Request failed");
+		expect(error.message).toBe("HTTP 500");
 		expect(error.responseData).toBeUndefined();
 	});
 
@@ -681,7 +682,7 @@ describe("reading a body", () => {
 
 			expect(error.kind).toBe("status");
 			expect(error.status).toBe(500);
-			expect(error.message).toBe("HTTP 500: Request failed");
+			expect(error.message).toBe("HTTP 500");
 			expect(error.bodyExcerpt).toBeUndefined();
 		},
 	);

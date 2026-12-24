@@ -16,18 +16,21 @@
  */
 
 /**
- * Runs the hooks that only observe a call (`onAttemptError`, `onRetry`) so that
- * nothing they do changes its outcome: a throw, a rejected promise, a failed
- * Effect and a defect are all caught and recorded on the current span by the
- * hook's name alone, since the failure itself can quote a response body. An
- * interruption is never caught: the deadline, the signal and the caller can
- * always end a hook.
+ * Runs the hooks that only observe a call (`onAttempt`, `onAttemptError`,
+ * `onRetry`, `onSettled` and `onError`) so that nothing they do changes its
+ * outcome: a throw, a rejected promise, a failed Effect and a defect are all
+ * caught and recorded on the current span by the hook's name alone, since the
+ * failure itself can quote a response body. An interruption is never caught:
+ * the deadline, the signal and the caller can always end a hook. A throw from
+ * `retryOn` is recorded the same way
+ * ({@link recordHookFailure}).
  *
  * @module
  * @internal
  */
 
-import { Cause, Clock, Effect, Fiber, Option } from "effect";
+import { Cause, Clock, Effect, Exit, Fiber, Option } from "effect";
+import { withCallerTracing } from "./tracing.js";
 
 //#region Types
 
@@ -36,7 +39,37 @@ import { Cause, Clock, Effect, Fiber, Option } from "effect";
  *
  * @internal
  */
-export type ObserverName = "onAttemptError" | "onRetry";
+export type ObserverName = "onAttempt" | "onAttemptError" | "onRetry" | "onSettled" | "onError";
+
+/**
+ * Every name a hook failure is recorded under: the observers, and `retryOn`,
+ * whose throw is isolated too.
+ *
+ * @internal
+ */
+export type HookName = ObserverName | "retryOn";
+
+/**
+ * How {@link runObserver} runs one hook.
+ *
+ * @internal
+ */
+export interface ObserverRun {
+	/**
+	 * Bounds the wait for what the hook returns. When it cuts the wait short,
+	 * the hook's fiber is interrupted in the background, as when the caller
+	 * interrupts the call. The hook has always been started by then, so its
+	 * synchronous part runs whatever the bound. Defaults to waiting until the
+	 * hook ends.
+	 */
+	readonly limitWait?: (wait: Effect.Effect<void>) => Effect.Effect<void>;
+	/**
+	 * Whether a failure is recorded on the current span (default `true`). Off
+	 * where the call has no span of its own, so the mark does not land on a span
+	 * of the caller's.
+	 */
+	readonly record?: boolean;
+}
 
 //#endregion
 
@@ -96,7 +129,7 @@ const isolate = <E, R>(
  * one event per failure keeps the count and the order. A tracer that throws is
  * ignored too, so recording can never change the call either.
  */
-const recordFailure = (name: ObserverName): Effect.Effect<void> =>
+const recordFailure = (name: HookName): Effect.Effect<void> =>
 	isolate(
 		Effect.gen(function* () {
 			yield* Effect.annotateCurrentSpan({ [HOOK_FAILED_ATTRIBUTE]: name });
@@ -107,6 +140,28 @@ const recordFailure = (name: ObserverName): Effect.Effect<void> =>
 		}),
 		Effect.void,
 	);
+
+/**
+ * What waiting for a hook's result means: an Effect is run, a promise awaited,
+ * and anything else is ignored.
+ */
+const waitForResult = (result: unknown): Effect.Effect<unknown, unknown> => {
+	if (Effect.isEffect(result)) return result as Effect.Effect<unknown, unknown>;
+	if (isPromiseLike(result)) return Effect.tryPromise(() => result);
+	return Effect.void;
+};
+
+/** Calls `hook` now, and returns the wait for its result, or its synchronous throw as a failure. */
+const startHook = <Args extends ReadonlyArray<unknown>>(
+	hook: (...args: Args) => unknown,
+	args: Args,
+): Effect.Effect<unknown, unknown> => {
+	try {
+		return waitForResult(hook(...args));
+	} catch (error) {
+		return Effect.fail(error);
+	}
+};
 
 //#endregion
 
@@ -133,27 +188,80 @@ const recordFailure = (name: ObserverName): Effect.Effect<void> =>
  *
  * @param name - The hook's option name, the only thing recorded on a failure.
  * @param invoke - Calls the hook with its arguments.
+ * @param run - How long to wait for it, and whether its failure is recorded.
  * @internal
  */
-export const runObserver = (name: ObserverName, invoke: () => unknown): Effect.Effect<void> => {
+export const runObserver = (
+	name: ObserverName,
+	invoke: () => unknown,
+	run: ObserverRun = {},
+): Effect.Effect<void> => {
+	const { limitWait, record = true } = run;
+	// The hook itself runs with the caller's tracer setting; the failure is
+	// recorded on the call's own span, a no-op one under `tracing: false`.
 	const observed = isolate(
-		Effect.suspend((): Effect.Effect<unknown, unknown> => {
-			const result = invoke();
-			if (Effect.isEffect(result)) return result as Effect.Effect<unknown, unknown>;
-			if (isPromiseLike(result)) return Effect.tryPromise(() => result);
-			return Effect.void;
-		}),
-		recordFailure(name),
+		withCallerTracing(Effect.suspend(() => waitForResult(invoke()))),
+		record ? recordFailure(name) : Effect.void,
 	);
 	return Effect.uninterruptibleMask((restore) =>
-		Effect.flatMap(Effect.forkDetach(observed, { startImmediately: true }), (fiber) =>
-			restore(Fiber.join(fiber)).pipe(
-				Effect.onInterrupt(() =>
-					Effect.asVoid(Effect.forkDetach(Fiber.interrupt(fiber), { startImmediately: true })),
+		Effect.flatMap(Effect.forkDetach(observed, { startImmediately: true }), (fiber) => {
+			const join = Fiber.join(fiber);
+			// Whatever ends the wait before the hook has (the bound, or an interruption
+			// of the call), the call interrupts the hook without waiting for it. This
+			// runs outside `restore`, so it also covers an interrupt that arrived while
+			// the hook's synchronous part ran (one it caused itself, say): `restore`
+			// then ends at once, before the wait has begun.
+			return restore(limitWait === undefined ? join : limitWait(join)).pipe(
+				Effect.ensuring(
+					Effect.suspend(() =>
+						fiber.pollUnsafe() === undefined
+							? Effect.asVoid(Effect.forkDetach(Fiber.interrupt(fiber), { startImmediately: true }))
+							: Effect.void,
+					),
 				),
-			),
-		),
+			);
+		}),
 	);
 };
+
+/**
+ * Records a failure of `name` on the current span, as {@link runObserver} does
+ * for a hook it runs: by name only, never the failure itself, and a tracer that
+ * throws is ignored. For `retryOn`, which runs synchronously inside the retry
+ * decision rather than as an observer.
+ *
+ * @internal
+ */
+export const recordHookFailure = (name: HookName): Effect.Effect<void> => recordFailure(name);
+
+/**
+ * One observer hook made of two, for a `makeFetcher` client whose defaults and
+ * call both set it. Calling it calls `first`, then `second`, at once, so their
+ * synchronous parts run in that order, and `second`'s even when `first` throws.
+ * The Effect it returns waits for both results together, so a slow `first` does
+ * not hold `second` back. It fails when either failed, with every failure, and
+ * {@link runObserver} then records it under the hook's name and drops it, as for
+ * one hook; an interruption of either passes through the same way.
+ *
+ * @internal
+ */
+export const composeObservers =
+	<Args extends ReadonlyArray<unknown>>(
+		first: (...args: Args) => unknown,
+		second: (...args: Args) => unknown,
+	) =>
+	(...args: Args): Effect.Effect<void, unknown> => {
+		const waits = [startHook(first, args), startHook(second, args)];
+		return Effect.flatMap(
+			Effect.all(
+				waits.map((wait) => Effect.exit(wait)),
+				{ concurrency: "unbounded" },
+			),
+			(exits) => {
+				const reasons = exits.flatMap((exit) => (Exit.isFailure(exit) ? exit.cause.reasons : []));
+				return reasons.length === 0 ? Effect.void : Effect.failCause(Cause.fromReasons(reasons));
+			},
+		);
+	};
 
 //#endregion

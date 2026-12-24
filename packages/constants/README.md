@@ -44,7 +44,7 @@ import { brand } from "@resq-systems/constants/brand";
 
 element.style.background = colors.hex.background; // "#0A0E1A"
 const from = brand.email.from; // "ResQ Systems <updates@send.resq.software>"
-const emailDescriptor = brand.emailDescriptor; // "Autonomous Disaster Response"
+const emailDescriptor = brand.emailDescriptor; // "Disaster Response Coordination"
 ```
 
 `brand.emailDescriptor` is the short descriptor beneath the company name in the

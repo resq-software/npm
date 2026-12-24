@@ -45,6 +45,13 @@ export interface BodyLimit {
 	 * - `truncate`: stop and keep the first `maxBytes` bytes.
 	 */
 	readonly overflow: "fail" | "truncate";
+	/**
+	 * Whether the bytes must be a buffer of their own. A body read in one chunk is
+	 * otherwise that chunk, which the stream may share (a teed body's branches
+	 * get the same chunks) or view inside a larger buffer (a Node `Buffer` from
+	 * its pool, whose `slice()` is itself a view).
+	 */
+	readonly owned?: boolean;
 }
 
 /** A body that went over a `fail` limit. */
@@ -117,9 +124,9 @@ const unreadable = (
 		reason: new HttpClientError.DecodeError({ request: response.request, response, cause }),
 	});
 
-const concat = (chunks: ReadonlyArray<Uint8Array>, length: number): Uint8Array => {
+const concat = (chunks: ReadonlyArray<Uint8Array>, length: number, owned: boolean): Uint8Array => {
 	const [only] = chunks;
-	if (chunks.length === 1 && only !== undefined) return only;
+	if (chunks.length === 1 && only !== undefined) return owned ? new Uint8Array(only) : only;
 	const bytes = new Uint8Array(length);
 	let offset = 0;
 	for (const chunk of chunks) {
@@ -199,10 +206,107 @@ export const readBody = (
 			Effect.flatMap(() =>
 				over && limit.overflow === "fail"
 					? Effect.fail(new BodyTooLarge(limit.maxBytes, received, "stream"))
-					: Effect.succeed({ bytes: concat(chunks, kept), truncated: over }),
+					: Effect.succeed({
+							bytes: concat(chunks, kept, limit.owned === true),
+							truncated: over,
+						}),
 			),
 		);
 	});
+
+/**
+ * The UTF-8 decoder `decodeText` falls back to. Shared: a call without
+ * `{ stream: true }` keeps no state between calls, and nothing else uses it.
+ */
+const UTF8 = new TextDecoder();
+
+const isSpace = (char: string | undefined): boolean => char === " " || char === "\t";
+
+/** Where the parameter running through `from` ends: its `;`, or the end of `text`. */
+const parameterEnd = (text: string, from: number): number => {
+	const next = text.indexOf(";", from);
+	return next === -1 ? text.length : next;
+};
+
+/**
+ * A parameter value starting at `start`: a quoted string with its quoted-pair
+ * escapes undone (an unterminated one read to the end, anything after its closing
+ * quote ignored), or a token with its surrounding whitespace trimmed. `end` is
+ * the parameter's `;`, or the end of `text`.
+ */
+const parameterValue = (
+	text: string,
+	start: number,
+): { readonly value: string; readonly end: number } => {
+	let index = start;
+	while (isSpace(text[index])) index++;
+	if (text[index] !== '"') {
+		const end = parameterEnd(text, index);
+		return { value: text.slice(index, end).trim(), end };
+	}
+	let value = "";
+	index++;
+	while (index < text.length && text[index] !== '"') {
+		if (text[index] === "\\" && index + 1 < text.length) index++;
+		value += text[index];
+		index++;
+	}
+	return { value, end: parameterEnd(text, index) };
+};
+
+/**
+ * The `charset` parameter of a `Content-Type`, read much as the WHATWG MIME type
+ * parser reads parameters: split at `;` outside quoted strings, the name
+ * compared ignoring case, a quoted value unescaped, and the first non-empty one
+ * taken. It is more lenient about whitespace around a name and a value.
+ * `undefined` when there is none.
+ */
+const charsetOf = (contentType: string | undefined): string | undefined => {
+	if (contentType === undefined) return undefined;
+	let index = contentType.indexOf(";");
+	while (index !== -1 && index < contentType.length) {
+		let nameEnd = index + 1;
+		while (
+			nameEnd < contentType.length &&
+			contentType[nameEnd] !== "=" &&
+			contentType[nameEnd] !== ";"
+		) {
+			nameEnd++;
+		}
+		if (contentType[nameEnd] !== "=") {
+			index = nameEnd;
+			continue;
+		}
+		const name = contentType
+			.slice(index + 1, nameEnd)
+			.trim()
+			.toLowerCase();
+		const { value, end } = parameterValue(contentType, nameEnd + 1);
+		if (name === "charset" && value !== "") return value;
+		index = end;
+	}
+	return undefined;
+};
+
+/**
+ * A `2xx` body as text for `responseType: "text"`: decoded with the charset its
+ * `Content-Type` names when `TextDecoder` knows the label, and as UTF-8
+ * otherwise (an empty, unknown or `replacement` label included), a leading
+ * byte-order mark dropped and malformed bytes replaced.
+ */
+export const decodeText = (bytes: Uint8Array, contentType: string | undefined): string => {
+	const label = charsetOf(contentType);
+	let decoder: TextDecoder | undefined;
+	if (label !== undefined) {
+		try {
+			decoder = new TextDecoder(label);
+		} catch {
+			// Not a label TextDecoder knows: UTF-8, as for no label.
+			decoder = undefined;
+		}
+	}
+	return (decoder ?? UTF8).decode(bytes);
+};
 
 /**
  * A body as text, decoded as Effect's `text` decodes it: UTF-8, a leading

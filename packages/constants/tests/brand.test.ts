@@ -21,7 +21,7 @@ import { brand } from "../src/brand";
 describe("brand", () => {
 	it("exposes identity, domains, and email addresses", () => {
 		expect(brand.name).toBe("ResQ Systems");
-		expect(brand.emailDescriptor).toBe("Autonomous Disaster Response");
+		expect(brand.emailDescriptor).toBe("Disaster Response Coordination");
 		expect(brand.domains.app).toMatch(/^https:\/\//);
 		expect(brand.domains.marketing).toMatch(/^https:\/\//);
 		expect(brand.domains.docs).toMatch(/^https:\/\//);
@@ -31,8 +31,11 @@ describe("brand", () => {
 	});
 
 	it("exposes product identity, socials, and company details", () => {
-		expect(brand.productName).toContain("ResQ");
-		expect(brand.description.length).toBeGreaterThan(0);
+		expect(brand.productName).toBe("ResQ Systems");
+		expect(brand.tagline).toBe("coordination software for disaster response");
+		expect(brand.description).toBe(
+			"ResQ Systems builds coordination software to help public-safety agencies manage several drones in one disaster response.",
+		);
 		expect(brand.socials.github).toMatch(/^https:\/\/github\.com\//);
 		expect(brand.socials.x).toMatch(/^https:\/\//);
 		expect(brand.socials.xHandle).toMatch(/^@/);

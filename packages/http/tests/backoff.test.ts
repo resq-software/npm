@@ -16,9 +16,9 @@
  */
 
 /**
- * Backoff shaping: `maxRetryDelay` caps the computed backoff and
- * `retryJitter: "full"` waits a random share of it, drawn from Effect's
- * `Random`. A server's `Retry-After` is never shaped.
+ * Backoff shaping: `maxRetryDelay` (30 seconds by default) caps the computed
+ * backoff and `retryJitter: "full"` (the default) waits a random share of it,
+ * drawn from Effect's `Random`. A server's `Retry-After` is never shaped.
  *
  * Waits are measured on a `TestClock`: every request records the clock time it
  * was sent at, and one large `adjust` runs the whole retry chain in order. The
@@ -142,6 +142,7 @@ const policy = (overrides: Partial<RetryPolicy> = {}): RetryPolicy => ({
 	method: "GET",
 	retryJitter: "none",
 	maxRetryDelay: Number.POSITIVE_INFINITY,
+	keyedSend: undefined,
 	...overrides,
 });
 
@@ -150,9 +151,20 @@ const HTTP_503 = new FetcherError("HTTP 503", TARGET, 503);
 //#endregion
 
 describe("the computed backoff", () => {
-	it("doubles retryDelay per retry by default, drawing nothing from Random", async () => {
+	it("waits a random share of the doubled retryDelay by default, one draw per wait", async () => {
 		const random = fixedRandom(0.5);
 		const { exit, waits } = await run({ retries: 3, retryDelay: 100 }, 3, {
+			random: random.service,
+		});
+
+		expect(Exit.isSuccess(exit)).toBe(true);
+		expect(waits).toEqual([50, 100, 200]);
+		expect(random.draws()).toBe(3);
+	});
+
+	it("doubles retryDelay per retry with retryJitter: none, drawing nothing from Random", async () => {
+		const random = fixedRandom(0.5);
+		const { exit, waits } = await run({ retries: 3, retryDelay: 100, retryJitter: "none" }, 3, {
 			random: random.service,
 		});
 
@@ -161,14 +173,26 @@ describe("the computed backoff", () => {
 		expect(random.draws()).toBe(0);
 	});
 
+	it("caps the doubling at 30 seconds by default", async () => {
+		const { waits } = await run({ retries: 3, retryDelay: 20_000, retryJitter: "none" }, 3);
+
+		expect(waits).toEqual([20_000, 30_000, 30_000]);
+	});
+
 	it("is capped at maxRetryDelay", async () => {
-		const { waits } = await run({ retries: 4, retryDelay: 100, maxRetryDelay: 250 }, 4);
+		const { waits } = await run(
+			{ retries: 4, retryDelay: 100, maxRetryDelay: 250, retryJitter: "none" },
+			4,
+		);
 
 		expect(waits).toEqual([100, 200, 250, 250]);
 	});
 
 	it("never waits under a maxRetryDelay of 0", async () => {
-		const { waits } = await run({ retries: 2, retryDelay: 100, maxRetryDelay: 0 }, 2);
+		const { waits } = await run(
+			{ retries: 2, retryDelay: 100, retryJitter: "none", maxRetryDelay: 0 },
+			2,
+		);
 
 		expect(waits).toEqual([0, 0]);
 	});
@@ -254,17 +278,25 @@ describe("Retry-After", () => {
 	});
 
 	it("wins over a backoff the cap brought below it", async () => {
-		const { waits } = await run({ retries: 1, retryDelay: 4_000, maxRetryDelay: 500 }, 1, {
-			failure: rateLimited("1"),
-		});
+		const { waits } = await run(
+			{ retries: 1, retryDelay: 4_000, retryJitter: "none", maxRetryDelay: 500 },
+			1,
+			{
+				failure: rateLimited("1"),
+			},
+		);
 
 		expect(waits).toEqual([1_000]);
 	});
 
 	it("still ends the retries when above maxRetryAfter, whatever the cap", async () => {
-		const { exit, requests } = await run({ retries: 3, retryDelay: 100, maxRetryDelay: 1_000 }, 3, {
-			failure: rateLimited("120"),
-		});
+		const { exit, requests } = await run(
+			{ retries: 3, retryDelay: 100, retryJitter: "none", maxRetryDelay: 1_000 },
+			3,
+			{
+				failure: rateLimited("120"),
+			},
+		);
 
 		expect(requests).toBe(1);
 		expect(failureOf(exit).status).toBe(429);
@@ -275,7 +307,7 @@ describe("the deadline", () => {
 	it("counts the jittered wait, not the full backoff", async () => {
 		const options: FetcherOptions<unknown> = { retries: 1, retryDelay: 10_000, deadline: 5_000 };
 
-		const unshaped = await run(options, 1);
+		const unshaped = await run({ ...options, retryJitter: "none" }, 1);
 		expect(unshaped.requests).toBe(1);
 		expect(failureOf(unshaped.exit).kind).toBe("deadline");
 
@@ -288,7 +320,13 @@ describe("the deadline", () => {
 
 	it("counts the capped wait", async () => {
 		const { exit, waits } = await run(
-			{ retries: 1, retryDelay: 10_000, deadline: 5_000, maxRetryDelay: 2_000 },
+			{
+				retries: 1,
+				retryDelay: 10_000,
+				deadline: 5_000,
+				maxRetryDelay: 2_000,
+				retryJitter: "none",
+			},
 			1,
 		);
 

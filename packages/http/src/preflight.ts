@@ -25,15 +25,39 @@
 
 import { Effect } from "effect";
 import { UrlParams } from "effect/http";
-import { FetcherError, type FetcherErrorReason } from "./errors.js";
-import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
+import {
+	asBodyFree,
+	createFetcherError,
+	type FetcherErrorReason,
+	type FetcherFailure,
+} from "./errors.js";
+import {
+	findInvalidIdempotencyKey,
+	headerIdempotencyKey,
+	resolveIdempotencyKey,
+} from "./idempotency.js";
+import { runObserver } from "./hooks.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
 import {
+	type BodyType,
+	CLIENT_POLICY,
+	type ClientPolicy,
 	findInvalidHook,
 	findInvalidJitter,
-	findInvalidNumericOption,
+	type NumericOptions,
 	findInvalidSignal,
+	type ResponseType,
+	resolveBodyType,
+	resolveResponseType,
+	findUnboundedRetries,
+	readNumericOptions,
+	checkFuture,
+	resolveTracing,
+	resolveValidationMode,
+	type ValidationMode,
 } from "./options.js";
+import { findInvalidOriginLimit } from "./origin-limit.js";
+import { findInvalidRetryBudget } from "./retry-budget.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
 import {
@@ -42,6 +66,7 @@ import {
 	checkHostPolicy,
 	compileOriginHeaders,
 	isAbsoluteHttpUrl,
+	namedScheme,
 	isHttpProtocol,
 	joinBaseUrl,
 	type RequestTarget,
@@ -62,6 +87,8 @@ export type PreflightOptions = Pick<
 	| "retryDelay"
 	| "retryJitter"
 	| "maxRetryDelay"
+	| "retryBudget"
+	| "originLimit"
 	| "timeout"
 	| "deadline"
 	| "maxRetryAfter"
@@ -77,9 +104,21 @@ export type PreflightOptions = Pick<
 	| "signal"
 	| "onAttemptError"
 	| "onRetry"
+	| "onAttempt"
+	| "onSettled"
+	| "onError"
+	| "retryOn"
 	| "headers"
+	| "validation"
+	| "bodyType"
+	| "responseType"
+	| "tracing"
 	| "idempotencyKey"
->;
+	| "future"
+> & {
+	/** A `makeFetcher` client's host lists and redaction names, when the call is one of its. */
+	readonly [CLIENT_POLICY]?: ClientPolicy;
+};
 
 /**
  * Result of {@link runPreflight}: a request ready to send, or why it must not be.
@@ -91,10 +130,37 @@ export type Preflight =
 			readonly _tag: "Ready";
 			readonly target: RequestTarget;
 			readonly originEntries: CompiledOriginHeaders;
-			/** The call's `Idempotency-Key`, made for this run, when the option is set. */
+			/**
+			 * The call's `Idempotency-Key`: the option's, made for this run, or else
+			 * the one set in `headers`; `undefined` when the call has neither.
+			 */
 			readonly idempotencyKey: string | undefined;
+			/** How the schema reports a rejected body, read once from `validation`. */
+			readonly validationErrors: ValidationMode;
+			/** How the body is sent, read once from `bodyType`. */
+			readonly bodyType: BodyType;
+			/** How a `2xx` body is read, read once from `responseType`. */
+			readonly responseType: ResponseType;
+			/** Whether the call is traced at all (`tracing` other than `false`), read once. */
+			readonly traced: boolean;
+			/** Whether Effect's own client span is made, read once from `tracing`. */
+			readonly clientSpan: boolean;
+			/**
+			 * The numeric options (`retries`, `deadline`, `timeout`, ...), each read
+			 * once and validated here; execution uses these, not `options`, so what
+			 * runs is what pre-flight checked.
+			 */
+			readonly numbers: NumericOptions;
+			/**
+			 * `retryJitter`, read once and validated here, like {@link numbers};
+			 * `undefined` when unset.
+			 */
+			readonly retryJitter: FetcherOptions["retryJitter"];
 	  }
-	| { readonly _tag: "Rejected"; readonly error: FetcherError };
+	| {
+			readonly _tag: "Rejected";
+			readonly error: FetcherFailure;
+	  };
 
 //#endregion
 
@@ -109,7 +175,8 @@ const EMPTY = "";
 /**
  * The query-parameter names one call redacts wherever it reports a URL: the
  * fiber's `UrlParams.CurrentRedactedNames` (which `createHttpRedactionLayer`
- * extends), the package defaults and the call's own `redactedQueryParams`.
+ * extends), the package defaults, a `makeFetcher` client's `redactedQueryParams`
+ * and the call's own.
  *
  * Read once per run, before pre-flight, and handed to both pre-flight and
  * execution, so rejections, attempt errors, transport messages and span
@@ -119,10 +186,12 @@ const EMPTY = "";
  */
 export const currentQueryRedactionNames = (
 	perCall: ReadonlyArray<string | RegExp> | undefined,
+	client: ClientPolicy | undefined = undefined,
 ): Effect.Effect<ReadonlyArray<string | RegExp>> =>
 	Effect.map(UrlParams.CurrentRedactedNames, (fiberNames) => [
 		...fiberNames,
 		...DEFAULT_REDACTED_QUERY_PARAMS,
+		...(client?.redactedQueryParams ?? []),
 		...(perCall ?? []),
 	]);
 
@@ -130,8 +199,13 @@ export const currentQueryRedactionNames = (
  * Validates the options, builds and resolves the request URL, and applies the
  * host lists, all before any I/O.
  *
+ * @param options - The run's options, as `readOnce` (options.ts) wraps them: each read
+ *   once, so what pre-flight checks is what the run uses.
  * @param redactedQueryNames - Names to redact in a rejection's URL and message
  *   (see {@link currentQueryRedactionNames}).
+ * @param readAll - Reads every option not read yet; called once every option
+ *   check has passed, before a `baseUrl` function is called, so a function that
+ *   changes the options affects the next run, not this one.
  * @internal
  */
 export const runPreflight = (
@@ -139,20 +213,95 @@ export const runPreflight = (
 	options: PreflightOptions,
 	params: QueryParams | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
+	readAll: () => void,
+): Preflight => {
+	const checked = checkPreflight(input, options, params, redactedQueryNames, readAll);
+	return checked._tag === "Ready" ? checked : asRejection(checked.error);
+};
+
+/**
+ * Rejects a call whose own arguments cannot be used before pre-flight checks
+ * its options: what `request()` takes beside them (`url`, `method`, `params`,
+ * `body`), or `options.body`. The rejection is pre-flight's: `rejected`, the
+ * first attempt, nothing sent, and `onError` runs as a hook.
+ *
+ * @param url - The redacted URL to report, or `""` when there is none.
+ * @internal
+ */
+export const rejectCall = (
+	message: string,
+	url: string,
+	reason: Extract<PreflightReason, "invalid-option" | "invalid-url">,
+): Extract<Preflight, { readonly _tag: "Rejected" }> =>
+	asRejection(rejectPreflight(message, url, reason).error);
+
+/**
+ * A rejection as pre-flight reports it: the error serialises as its
+ * `toSafeJSON()`, before `onError` sees it.
+ */
+const asRejection = (error: FetcherFailure): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
+	_tag: "Rejected",
+	error: asBodyFree(error),
+});
+
+/** {@link runPreflight}'s checks, in the order they report. */
+const checkPreflight = (
+	input: string,
+	options: PreflightOptions,
+	params: QueryParams | undefined,
+	redactedQueryNames: ReadonlyArray<string | RegExp>,
+	readAll: () => void,
 ): Preflight => {
 	const { allowedHosts, blockedHosts } = options;
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
 
+	// The numeric options, then `retryJitter`: each read once, in this order, up
+	// to the first refusal; execution uses these values, not `options`.
+	const numeric = readNumericOptions(options);
+	if (!numeric.ok) {
+		return rejectPreflight(numeric.message, safeInput, "invalid-option");
+	}
+	const { numbers } = numeric;
+	const { retryJitter } = options;
 	const invalidOption =
-		findInvalidNumericOption(options) ??
-		findInvalidJitter(options.retryJitter) ??
+		findInvalidJitter(retryJitter) ??
 		findInvalidSignal(options.signal) ??
+		findInvalidRetryBudget(options.retryBudget) ??
+		findInvalidOriginLimit(options.originLimit) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
 		findInvalidHook("onRetry", options.onRetry) ??
+		findInvalidHook("onAttempt", options.onAttempt) ??
+		findInvalidHook("onSettled", options.onSettled) ??
+		findInvalidHook("onError", options.onError) ??
+		findInvalidHook("retryOn", options.retryOn) ??
 		findInvalidIdempotencyKey(options.idempotencyKey, options.headers, options.originHeaders);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
+	}
+	const validation = resolveValidationMode(options);
+	if (!validation.ok) {
+		return rejectPreflight(validation.message, safeInput, "invalid-option");
+	}
+	const body = resolveBodyType(options);
+	if (!body.ok) {
+		return rejectPreflight(body.message, safeInput, "invalid-option");
+	}
+	const reading = resolveResponseType(options);
+	if (!reading.ok) {
+		return rejectPreflight(reading.message, safeInput, "invalid-option");
+	}
+	const tracing = resolveTracing(options);
+	if (!tracing.ok) {
+		return rejectPreflight(tracing.message, safeInput, "invalid-option");
+	}
+	const future = checkFuture(options);
+	if (!future.ok) {
+		return rejectPreflight(future.message, safeInput, "invalid-option");
+	}
+	const unbounded = findUnboundedRetries(numbers);
+	if (unbounded !== undefined) {
+		return rejectPreflight(unbounded, safeInput, "invalid-option");
 	}
 
 	const origins = compileOriginHeaders(options.originHeaders);
@@ -164,6 +313,9 @@ export const runPreflight = (
 		);
 	}
 
+	// Every option check has passed: read the rest of the options now, before a
+	// `baseUrl` function can change them.
+	readAll();
 	let base: ReturnType<typeof resolveBaseUrl>;
 	try {
 		base = resolveBaseUrl(options.baseUrl);
@@ -172,6 +324,27 @@ export const runPreflight = (
 	}
 	if (!base.ok) {
 		return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput, "invalid-base-url");
+	}
+
+	// An input naming another scheme is refused wherever the call runs, before it could be joined onto the base as a path. So is an
+	// http(s) URL with whitespace or a control character before or inside its
+	// scheme: the URL parser (and so a page's transport) reads it as absolute, but
+	// `isAbsoluteHttpUrl` does not, so it would be joined onto the base as a path.
+	const scheme = namedScheme(input);
+	const foreign = scheme === undefined ? undefined : foreignScheme(scheme);
+	if (foreign !== undefined) {
+		return rejectPreflight(
+			`URL scheme '${foreign}' is not allowed`,
+			safeInput,
+			"scheme-not-allowed",
+		);
+	}
+	if ((scheme === "http" || scheme === "https") && !isAbsoluteHttpUrl(input)) {
+		return rejectPreflight(
+			`Invalid URL ${JSON.stringify(safeInput)}: whitespace or a control character comes before or inside its http(s) scheme`,
+			safeInput,
+			"invalid-url",
+		);
 	}
 
 	const absoluteInput = isAbsoluteHttpUrl(input);
@@ -200,7 +373,12 @@ export const runPreflight = (
 				"scheme-not-allowed",
 			);
 		}
-		const verdict = checkHostPolicy(target.parsed.hostname, allowedHosts, blockedHosts);
+		const verdict = checkHostPolicies(
+			target.parsed.hostname,
+			options[CLIENT_POLICY],
+			allowedHosts,
+			blockedHosts,
+		);
 		if (verdict !== undefined) {
 			const hostname = target.parsed.hostname;
 			return verdict === "blocked"
@@ -210,7 +388,9 @@ export const runPreflight = (
 	}
 
 	// Made last, once every check has passed, and once per run: running the same
-	// effect again makes a new key for `idempotencyKey: true`.
+	// effect again makes a new key for `idempotencyKey: true`. Without the option,
+	// a key set in `headers` is the call's key, scoped to the first origin as the
+	// option's is (the check above refused an option that differs from it).
 	const idempotency = resolveIdempotencyKey(options.idempotencyKey);
 	if (!idempotency.ok) {
 		return rejectPreflight(idempotency.message, safeUrl, "invalid-option");
@@ -220,8 +400,31 @@ export const runPreflight = (
 		_tag: "Ready",
 		target,
 		originEntries: origins.entries,
-		idempotencyKey: idempotency.key,
+		idempotencyKey: idempotency.key ?? headerIdempotencyKey(options.headers),
+		validationErrors: validation.mode,
+		bodyType: body.bodyType,
+		responseType: reading.responseType,
+		traced: tracing.traced,
+		clientSpan: tracing.clientSpan,
+		numbers,
+		// `findInvalidJitter` accepted it above: "none", "full" or unset.
+		retryJitter,
 	};
+};
+
+/** Most characters of a refused scheme a message quotes. */
+const MAX_SHOWN_SCHEME = 32;
+
+/**
+ * A scheme an input names (see `namedScheme`), as a message shows it (`file:`,
+ * or its first {@link MAX_SHOWN_SCHEME} characters and `...`), when it is not
+ * http(s).
+ */
+const foreignScheme = (scheme: string): string | undefined => {
+	if (scheme === "http" || scheme === "https") return undefined;
+	return scheme.length > MAX_SHOWN_SCHEME
+		? `${scheme.slice(0, MAX_SHOWN_SCHEME)}...`
+		: `${scheme}:`;
 };
 
 /**
@@ -229,8 +432,34 @@ export const runPreflight = (
  *
  * @internal
  */
-export const hasHostLists = (options: PreflightOptions): boolean =>
-	(options.allowedHosts?.length ?? 0) > 0 || (options.blockedHosts?.length ?? 0) > 0;
+export const hasHostLists = (options: PreflightOptions): boolean => {
+	const client = options[CLIENT_POLICY];
+	return (
+		(options.allowedHosts?.length ?? 0) > 0 ||
+		(options.blockedHosts?.length ?? 0) > 0 ||
+		(client !== undefined && (client.allowedHosts.length > 0 || client.blockedHosts.length > 0))
+	);
+};
+
+/**
+ * Applies a `makeFetcher` client's host lists, then the call's own. The
+ * client's come first, so a host they refuse is refused whatever the call's
+ * lists hold, even one that is not a list. A host must be on both allow-lists,
+ * when both have entries, and on neither block list.
+ *
+ * @returns `undefined` when the host passes, otherwise why it was rejected.
+ * @internal
+ */
+export const checkHostPolicies = (
+	hostname: string,
+	client: ClientPolicy | undefined,
+	allowedHosts: PreflightOptions["allowedHosts"],
+	blockedHosts: PreflightOptions["blockedHosts"],
+): ReturnType<typeof checkHostPolicy> =>
+	(client === undefined
+		? undefined
+		: checkHostPolicy(hostname, client.allowedHosts, client.blockedHosts)) ??
+	checkHostPolicy(hostname, allowedHosts, blockedHosts);
 
 /**
  * Fails with `error` after notifying `onError` (if any). Used for failures that
@@ -243,16 +472,25 @@ export const hasHostLists = (options: PreflightOptions): boolean =>
  * therefore surfaces from the running effect (as a defect, like the other
  * `onError` call sites) instead of escaping `fetcher()` synchronously.
  *
+ * `onError` runs as a hook: what it returns is waited for, without a bound (no
+ * deadline or signal has started yet), and a failure of it is dropped,
+ * recorded on the current span only when `asHook.record` says the call has a
+ * span of its own. One that is not a function (pre-flight refuses that) is
+ * skipped rather than called.
+ *
  * @internal
  */
 export const failPreflight = (
-	error: FetcherError,
-	onError?: (error: unknown) => void,
-): Effect.Effect<never, FetcherError> =>
-	Effect.suspend(() => {
-		if (onError) onError(error);
-		return Effect.fail(error);
-	});
+	error: FetcherFailure,
+	onError: ((error: unknown) => void) | undefined,
+	asHook: { readonly record: boolean },
+): Effect.Effect<never, FetcherFailure> => {
+	const notify =
+		typeof onError === "function"
+			? runObserver("onError", () => onError(error), { record: asHook.record })
+			: Effect.void;
+	return Effect.andThen(notify, Effect.fail(error));
+};
 
 /**
  * A pre-flight rejection: a `rejected` failure of the call's first attempt,
@@ -263,9 +501,9 @@ const rejectPreflight = (
 	url: string,
 	reason: PreflightReason,
 	cause?: unknown,
-): Preflight => ({
+): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
 	_tag: "Rejected",
-	error: new FetcherError(message, url, undefined, undefined, 1, {
+	error: createFetcherError(message, url, undefined, undefined, 1, {
 		kind: "rejected",
 		reason,
 		...(cause === undefined ? {} : { cause }),

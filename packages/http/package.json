@@ -1,6 +1,6 @@
 {
 	"name": "@resq-systems/http",
-	"version": "3.2.1",
+	"version": "3.8.0",
 	"description": "Effect-based HTTP client with retry, timeout, and schema validation",
 	"license": "Apache-2.0",
 	"type": "module",
@@ -19,6 +19,11 @@
 			"types": "./lib/security.d.mts",
 			"import": "./lib/security.mjs",
 			"default": "./lib/security.mjs"
+		},
+		"./testing": {
+			"types": "./lib/testing/index.d.mts",
+			"import": "./lib/testing/index.mjs",
+			"default": "./lib/testing/index.mjs"
 		}
 	},
 	"main": "lib/index.mjs",
@@ -48,6 +53,7 @@
 		"@total-typescript/ts-reset": "^0.6.1",
 		"@types/node": "^26.6.12",
 		"effect": "4.2.1",
+		"fast-check": "^5.0.1",
 		"tsdown": "^0.23.10",
 		"typescript": "7.1.2",
 		"vitest": "5.1.2"

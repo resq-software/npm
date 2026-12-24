@@ -15,9 +15,7 @@
 -->
 
 ---
-"@resq-systems/http": minor
+"@resq-systems/http": major
 ---
 
-Add `maxRetryDelay` and `retryJitter` to shape the retry backoff
-
-`maxRetryDelay` caps the computed backoff (`retryDelay × 2ⁿ`). `retryJitter: "full"` then waits a random share of the capped value, drawn from Effect's `Random` service, so tests can seed it. A server's `Retry-After` is never capped or jittered, and `maxRetryAfter` keeps its meaning. The deadline check uses the shaped wait. The defaults (`Infinity` and `"none"`) keep today's backoff, except that a `retryDelay` of `0` no longer turns into `NaN` after more than 1023 retries.
+Join relative paths to the page's origin in a browser page or web worker with no `baseUrl`, as they are joined to the base URL on a server; `baseUrl: ""` keeps them page-relative

@@ -1,5 +1,5 @@
 <!--
-  Copyright 2026 ResQ
+  Copyright 2026 ResQ Systems, Inc.
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -15,7 +15,8 @@
 -->
 
 ---
-"@resq-systems/http": minor
+"@resq-systems/constants": patch
+"@resq-systems/email-templates": patch
 ---
 
-Add `kind` to `FetcherError` and `FetcherValidationError` (`status`, `timeout`, `deadline`, `transport`, `parse`, `rejected`, `validation`), with `reason` for rejected and transport failures and `timeoutMs`, `deadlineMs` and `contentType` where they apply; the built-in retry rule now decides by `kind`, with unchanged results for every failure the fetcher produces (a `FetcherError` that a custom client raises is now classified by its own `kind`)
+Update the brand copy. `brand.productName` is now "ResQ Systems", and `brand.description`, `brand.tagline` and `brand.emailDescriptor` have new text. The incident-alert and mission-approval emails, and the email contract's `identity` values and digest, follow the new copy.

@@ -16,13 +16,14 @@
  */
 
 /**
- * @fileoverview Redirect handling for requests that carry origin-scoped headers
- * or host allow/block lists. `fetch` follows redirects on its own and forwards
- * every custom header to the new host, so such requests ask the transport not to
- * follow (`redirect: "manual"`) and let Effect's `HttpClient.followRedirects`
- * walk the hops instead. Every hop, the first included, passes through a
- * `prepare` step just before it is sent, which can refuse it or add the headers
- * scoped to its origin.
+ * @fileoverview Redirect handling. `fetch` follows redirects on its own and
+ * forwards every custom header to the new host, so outside browser pages and
+ * workers every request asks the transport not to follow (`redirect: "manual"`)
+ * and Effect's `HttpClient.followRedirects` walks the hops instead. Every hop,
+ * the first included, passes through a `prepare` step just before it is sent,
+ * which can refuse it or add the headers scoped to its origin. In a page or
+ * worker the browser follows them, unless origin-scoped headers are set, which
+ * refuses them.
  *
  * @module @resq-systems/http/redirect
  */
@@ -91,7 +92,11 @@ export class HeldResponse extends Error {
 	}
 }
 
-const transportCause = (error: unknown): unknown => {
+/**
+ * The `cause` of an HttpClient error's `TransportError`, where the package and
+ * `asHttpClient` keep their markers; `undefined` for any other error.
+ */
+export const transportCause = (error: unknown): unknown => {
 	if (!HttpClientError.isHttpClientError(error)) return undefined;
 	const { reason } = error;
 	return reason._tag === "TransportError" ? reason.cause : undefined;
@@ -157,6 +162,17 @@ export type PrepareRequest = (
 ) => HttpClientRequest.HttpClientRequest | RedirectRefusal;
 
 /**
+ * A last step for every request the client sends, after {@link PrepareRequest}
+ * accepted it: the package's trace headers under `clientSpan: false`. It runs
+ * in the send step, so it sees the references Effect's own client reads.
+ *
+ * @internal
+ */
+export type FinishRequest = (
+	request: HttpClientRequest.HttpClientRequest,
+) => Effect.Effect<HttpClientRequest.HttpClientRequest>;
+
+/**
  * Wraps `client` so that every request it sends passes through `prepare` right
  * before the transport sees it, and, with `holdNonRedirects`, so that a `3xx`
  * that is not a redirect skips the redirect follower (see {@link HeldResponse}).
@@ -165,24 +181,25 @@ export type PrepareRequest = (
  * `HttpClient.followRedirects` runs preprocessing once for the first request but
  * calls the send step for every hop. The hop it hands over is built from the
  * request as it was before `prepare` ran, so headers added for one origin are not
- * copied onto the next hop.
+ * copied onto the next hop. `finish` runs after `prepare` accepted the request,
+ * on every hop too.
  */
 export const preparingEachRequest = (
 	client: HttpClient.HttpClient,
 	prepare: PrepareRequest | undefined,
 	holdNonRedirects: boolean,
+	finish?: FinishRequest,
 ): HttpClient.HttpClient =>
 	HttpClient.makeWith(
 		(request) =>
 			Effect.flatMap(
 				client.postprocess(
-					prepare === undefined
+					prepare === undefined && finish === undefined
 						? request
 						: Effect.flatMap(request, (outgoing) => {
-								const prepared = prepare(outgoing);
-								return prepared instanceof RedirectRefusal
-									? failWith(outgoing, prepared)
-									: Effect.succeed(prepared);
+								const prepared = prepare === undefined ? outgoing : prepare(outgoing);
+								if (prepared instanceof RedirectRefusal) return failWith(outgoing, prepared);
+								return finish === undefined ? Effect.succeed(prepared) : finish(prepared);
 							}),
 				),
 				(response) =>
@@ -198,19 +215,49 @@ export const preparingEachRequest = (
 
 /**
  * Builds the client that sends one request under `mode`: `follow` adds
- * `HttpClient.followRedirects` on top of the prepared client.
+ * `HttpClient.followRedirects` on top of the prepared client. The client is
+ * used as it is when there is neither a `prepare` nor a `finish` step.
  */
 export const clientForMode = (
 	client: HttpClient.HttpClient,
 	mode: RedirectMode,
 	maxRedirects: number,
 	prepare: PrepareRequest | undefined,
+	finish?: FinishRequest,
 ): HttpClient.HttpClient => {
 	if (mode !== "follow") {
-		return prepare === undefined ? client : preparingEachRequest(client, prepare, false);
+		return prepare === undefined && finish === undefined
+			? client
+			: preparingEachRequest(client, prepare, false, finish);
 	}
-	return HttpClient.followRedirects(preparingEachRequest(client, prepare, true), maxRedirects);
+	return HttpClient.followRedirects(
+		preparingEachRequest(client, prepare, true, finish),
+		maxRedirects,
+	);
 };
+
+/**
+ * The mode an attempt outside a page uses: `follow` gives way to
+ * `transport` when the caller's `FetchHttpClient.RequestInit` asks `fetch` not to
+ * follow (`redirect: "error"` or `"manual"`), so that choice keeps its meaning
+ * and no hop is followed by anyone. A `RequestInit` whose `redirect` cannot be
+ * read asks nothing.
+ *
+ * @internal
+ */
+export const honouringRequestInit = (mode: RedirectMode): Effect.Effect<RedirectMode> =>
+	mode !== "follow"
+		? Effect.succeed(mode)
+		: Effect.map(Effect.serviceOption(FetchHttpClient.RequestInit), (provided) => {
+				if (Option.isNone(provided)) return mode;
+				let redirect: unknown;
+				try {
+					redirect = provided.value.redirect;
+				} catch {
+					return mode;
+				}
+				return redirect === "error" || redirect === "manual" ? "transport" : mode;
+			});
 
 /**
  * Sends `request` through `client` under `mode`.
@@ -221,7 +268,9 @@ export const clientForMode = (
  * caller's `RequestInit.headers` are moved onto the request (its own headers
  * still win): the transport would otherwise add them to every hop, `Authorization`
  * included, even after a hop leaves the origin, where the follower strips the
- * request's credentials.
+ * request's credentials. Their names join the redacted header names while the
+ * request is sent: only the transport saw them before, so a span attribute or
+ * error that names request headers must not show their values.
  *
  * Clients that are not fetch-based ignore `RequestInit`; Node's `http` client
  * never followed redirects, so in `follow` mode it now follows them, checked.
@@ -234,16 +283,20 @@ export const executeWithRedirectMode = <E, R>(
 	if (mode === "transport") return client.execute(request);
 	return Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (provided) => {
 		const { headers: initHeaders, ...init } = Option.getOrElse(provided, (): RequestInit => ({}));
-		const outgoing =
-			initHeaders === undefined
-				? request
-				: HttpClientRequest.setHeaders(
-						request,
-						Headers.merge(Headers.fromInput(initHeaders as Headers.Input), request.headers),
-					);
-		return Effect.provideService(client.execute(outgoing), FetchHttpClient.RequestInit, {
-			...init,
-			redirect: "manual",
+		const manual: RequestInit = { ...init, redirect: "manual" };
+		if (initHeaders === undefined) {
+			return Effect.provideService(client.execute(request), FetchHttpClient.RequestInit, manual);
+		}
+		const moved = Headers.fromInput(initHeaders as Headers.Input);
+		const outgoing = HttpClientRequest.setHeaders(request, Headers.merge(moved, request.headers));
+		return Effect.gen(function* () {
+			const names = yield* Headers.CurrentRedactedNames;
+			return yield* client
+				.execute(outgoing)
+				.pipe(
+					Effect.provideService(FetchHttpClient.RequestInit, manual),
+					Effect.provideService(Headers.CurrentRedactedNames, [...names, ...Object.keys(moved)]),
+				);
 		});
 	});
 };

@@ -162,6 +162,60 @@ export function redactUrlWithPatterns(
 	return `${base}#${redactFragment(url.slice(hash + 1), patterns)}`;
 }
 
+/**
+ * Where a `Link` span opened at `start` (its `<` or `"`) ends: the index of its
+ * closing `>` or `"` (a quoted-pair escape skipped), or the end of `value`.
+ */
+const linkSpanEnd = (value: string, start: number): number => {
+	const close = value[start] === "<" ? ">" : '"';
+	let index = start + 1;
+	while (index < value.length && value[index] !== close) {
+		if (close === '"' && value[index] === "\\") index++;
+		index++;
+	}
+	return Math.min(index, value.length);
+};
+
+/**
+ * `text` with each whitespace-separated word redacted by
+ * {@link redactUrlWithPatterns}: a URL holds no whitespace, so a URL in prose
+ * is redacted on its own, not read as part of a query that began earlier.
+ */
+const redactWords = (text: string, patterns: ReadonlyArray<string | RegExp>): string =>
+	text
+		.split(/(\s+)/)
+		.map((part) => redactUrlWithPatterns(part, patterns))
+		.join("");
+
+/**
+ * A `Link` header with every URL in it redacted. The header is cut into
+ * `<...>` targets, quoted values (an `anchor` holds a URL; a quoted-pair escape
+ * does not end one) and the text between them, and every word of every piece is
+ * redacted as a URL, so a URL is redacted wherever a malformed header puts it.
+ * A span with no end runs to the end of the header. Redacting text that is not
+ * a URL leaves it as it is.
+ * @internal
+ */
+export function redactLinkHeader(value: string, patterns: ReadonlyArray<string | RegExp>): string {
+	let redacted = "";
+	let textStart = 0;
+	let index = 0;
+	while (index < value.length) {
+		const char = value[index];
+		if (char !== "<" && char !== '"') {
+			index++;
+			continue;
+		}
+		const end = linkSpanEnd(value, index);
+		redacted += redactWords(value.slice(textStart, index), patterns);
+		redacted += `${char}${redactWords(value.slice(index + 1, end), patterns)}`;
+		if (end < value.length) redacted += value[end];
+		index = end + 1;
+		textStart = index;
+	}
+	return redacted + redactWords(value.slice(textStart), patterns);
+}
+
 //#endregion
 
 //#region Public API
