@@ -47,7 +47,7 @@ import {
 	type RunState,
 	runWithRetries,
 } from "./retry.js";
-import { currentTraceId, withSanitizedSpan } from "./tracing.js";
+import { currentTraceId, withCallTracing, withSanitizedSpan } from "./tracing.js";
 import type { FetcherOptions, FetcherResponse, HttpMethod } from "./types.js";
 import { isAbsoluteHttpUrl, stripFragment } from "./url.js";
 
@@ -130,6 +130,7 @@ export const executeFetch = <T>(
 		validationErrors,
 		bodyType,
 		responseType,
+		traced,
 		clientSpan,
 	} = preflight;
 	const { url, parsed: parsedUrl } = target;
@@ -402,6 +403,10 @@ export const executeFetch = <T>(
 					...serverAttributes,
 				},
 			}),
+			// Outside the span, so that under `tracing: false` the span itself is a
+			// no-op one, and inside the call's other wrappers, so `onSettled` (which
+			// runs after it) keeps the caller's setting.
+			withCallTracing(traced),
 		);
 	});
 };

@@ -361,7 +361,7 @@ const CHECKS: { readonly [Name in DefaultName]: (value: unknown) => unknown } = 
 	tracing: (value) => {
 		const tracing = resolveTracing({ tracing: value });
 		if (!tracing.ok) throw refusal(tracing.message);
-		return Object.freeze({ clientSpan: tracing.clientSpan });
+		return tracing.traced ? Object.freeze({ clientSpan: tracing.clientSpan }) : false;
 	},
 	// Deprecated, and changes nothing once accepted: every flag it held is what
 	// 4.0 always does. A flag set to `false` is still refused, here as on a call.

@@ -17,8 +17,9 @@
  */
 
 /**
- * Compile-time checks for the `tracing` option: it takes `{ clientSpan?: boolean }`
- * on every verb, refuses anything else, and `TracingOptions` is exported.
+ * Compile-time checks for the `tracing` option: it takes a boolean or
+ * `{ clientSpan?: boolean }` on every verb, refuses anything else, and
+ * `TracingOptions` is exported.
  * Checked by `vitest run` (typecheck mode); never executed.
  */
 
@@ -38,17 +39,28 @@ describe("tracing option type", () => {
 		get(URL, { tracing: settings });
 	});
 
-	it("refuses anything but { clientSpan?: boolean }", () => {
+	it("accepts false and true on every verb", () => {
+		get(URL, { tracing: false });
+		get(URL, { tracing: true });
+		post(URL, { id: 1 }, { tracing: false });
+		fetcher(URL, "DELETE", { tracing: false });
+		const traced: boolean = Math.random() > 0.5;
+		get(URL, { tracing: traced });
+	});
+
+	it("refuses anything but a boolean or { clientSpan?: boolean }", () => {
 		// @ts-expect-error: clientSpan is a boolean.
 		get(URL, { tracing: { clientSpan: "false" } });
-		// @ts-expect-error: the option is an object, not a boolean.
-		get(URL, { tracing: false });
+		// @ts-expect-error: a string is refused (and at run time too).
+		get(URL, { tracing: "off" });
+		// @ts-expect-error: null is refused (and at run time too).
+		get(URL, { tracing: null });
 		// @ts-expect-error: an unknown key is refused (and at run time too).
 		get(URL, { tracing: { clientspan: false } });
 	});
 
 	it("exposes TracingOptions as the option's type, read-only", () => {
-		expectTypeOf<FetcherOptions["tracing"]>().toEqualTypeOf<TracingOptions | undefined>();
+		expectTypeOf<FetcherOptions["tracing"]>().toEqualTypeOf<boolean | TracingOptions | undefined>();
 		expectTypeOf<TracingOptions>().toEqualTypeOf<{ readonly clientSpan?: boolean }>();
 	});
 });

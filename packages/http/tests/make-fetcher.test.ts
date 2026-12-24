@@ -218,7 +218,7 @@ describe("makeFetcher: creation", () => {
 		["timeout", { timeout: Number.NaN }],
 		["retryJitter", { retryJitter: "some" }],
 		["validation", { validation: "strict" }],
-		["tracing", { tracing: false }],
+		["tracing", { tracing: "off" }],
 		["future", { future: { notAFlag: true } }],
 		["signal", { signal: {} }],
 		["onRetry", { onRetry: "log" }],
@@ -239,6 +239,10 @@ describe("makeFetcher: creation", () => {
 	])("refuses an invalid %s, naming it", (name, defaults) => {
 		expect(() => makeFetcher(defaults as never)).toThrow(TypeError);
 		expect(() => makeFetcher(defaults as never)).toThrow(new RegExp(`^makeFetcher: .*"${name}"`));
+	});
+
+	it.each([false, true, { clientSpan: false }])("accepts tracing: %j", (tracing) => {
+		expect(() => makeFetcher({ tracing })).not.toThrow();
 	});
 
 	it("never quotes a header value in its message", () => {
