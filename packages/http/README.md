@@ -781,6 +781,28 @@ program.pipe(
 - `httpRedactionLayer` / `createHttpRedactionLayer(options?)`: Effect `Layer` extending `Headers.CurrentRedactedNames` and `UrlParams.CurrentRedactedNames` with common secret patterns. The fetcher reads `UrlParams.CurrentRedactedNames` once per call and adds the defaults and `redactedQueryParams`; that one list redacts the URL everywhere the call reports it: pre-flight rejections, attempt errors, transport messages and both spans.
 - `redactUrl(url, extraPatterns?)` / `redactAllUrlParams(url)` / `redactingEveryUrlParam(effect)`: Helpers to scrub credentials and query parameters from logs, spans, and errors without altering wire requests.
 
+### Test doubles (`@resq-systems/http/testing`)
+
+Helpers for testing code that calls the fetcher, or any Effect `HttpClient`, without the network.
+
+```ts
+import { Effect } from "effect";
+import { get } from "@resq-systems/http";
+import { json, mockHttpClient, text } from "@resq-systems/http/testing";
+
+const mock = mockHttpClient([text("busy", { status: 503 }), json({ id: 1 })]);
+
+const user = await Effect.runPromise(
+  get("https://api.test/users/1", { retries: 1 }).pipe(Effect.provide(mock.layer)),
+);
+// user is { id: 1 }, and mock.requests holds both attempts.
+```
+
+- **Replies**: `json(value, init?)`, `text(string, init?)`, `bytes(Uint8Array | ArrayBuffer, init?)`, `empty(init?)` (a `204` by default), `redirect(location, init?)` (a `302` by default), `networkError({ message?, delayMs? })` and `hang()`, which never answers. `init` takes a `status` (an integer from 200 to 599), `headers` (a record, a list of pairs or a `Headers`; a repeated name such as `set-cookie` keeps every value), a `delayMs` before the headers, and an `ending`: `"complete"`, `"hang"` (the body never ends) or `"reset"` (the connection drops after the body's bytes, which the fetcher reports as `kind: "transport"`, `reason: "body-read"`). Each helper checks what it is given when it is called and throws a `TypeError` or `RangeError` naming itself. A reply is frozen, and its bytes are copied in and out.
+- **Answers**: a test double takes one reply, for every request; a list of replies, used in order (a request past the end is a mistake in the test); or a handler, `(request) => reply`, that may also return a web `Response`, a promise or an `Effect`, and is given the recorded request.
+- **`mockHttpClient(answer, options?)`** returns `{ client, layer, requests, inFlight, peakInFlight, reset() }`. Each request is recorded with its `method`, `url` (without the fragment), `path`, `headers`, `body`, `text`, `formData` and `json()`. Bodies are kept in memory, so with a plain reply or an `Effect` handler the whole call runs on `TestClock`: delays, retry backoff, timeouts and the body read. A handler that returns a promise or a `Response` resumes outside it. A handler that throws, an answer that is not a reply and a request past the end of a list end the call as a defect, so the test fails with the real cause. `maxRequestBodyBytes` (16 MiB by default) caps how much of a request body it reads.
+- **`startLoopbackServer(answer, options?)`** and **`loopbackServer(answer, options?)`** (the same as a scoped `Effect`, closed with its scope) run a real HTTP server on `127.0.0.1`, on a port the system picks, for tests that need a real socket: a real transport, redirects over the wire, a connection dropped mid-body. A server records the same `requests`. It answers a handler failure with a `500` and keeps the error in `errors`, and answers a body over `maxRequestBodyBytes` with a `413`. `close()` drops open connections and can be called more than once. It runs in real time, so `TestClock` does not apply. It imports `node:http` only when a server starts, so the rest of the subpath loads in runtimes without it.
+
 ### Security Utilities
 
 #### `shouldRedirectToHttps(protocol, url, headers, nodeEnv?): string | null`
@@ -827,6 +849,8 @@ The `RequestId` type is exported for annotating values threaded through logs, re
 ```sh
 bun --filter @resq-systems/http test
 ```
+
+To test your own code against the fetcher, see [Test doubles](#test-doubles-resq-systemshttptesting).
 
 ## Troubleshooting
 
