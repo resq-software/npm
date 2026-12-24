@@ -80,11 +80,12 @@ export interface Fetcher {
  *   any redirect hop.
  * - `headers` merge with names compared ignoring case, and `originHeaders` per
  *   origin; the call wins a clash.
- * - `onAttemptError` and `onRetry` compose: the default's runs first, then the
- *   call's, and a failure of one does not stop the other. `onError` composes
- *   too when either side sets `future.terminalOnError`, under which it follows
- *   the hook rules; otherwise the call's replaces the default's.
- * - `future` merges per flag: a call can turn a flag on, not off.
+ * - `onAttempt`, `onAttemptError`, `onRetry`, `onSettled` and `onError`
+ *   compose: the default's runs first, then the call's, and a failure of one
+ *   does not stop the other. A call that passes the default's own function runs
+ *   it once.
+ * - The deprecated `future` is checked on either side as on a call, and changes
+ *   nothing.
  * - `signal`s combine, so either one aborts the call.
  * - `idempotencyKey: true` makes a new key for every call; a key is never shared.
  * - Every other option, `retryOn` included, is replaced by the call's.

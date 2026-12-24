@@ -226,25 +226,24 @@ export function fetcher<T = unknown>(
  * a retried call can outlive a single `timeout` window. As side
  * effects, a run performs network I/O, reads the runtime environment
  * and base-URL globals (or calls `options.baseUrl`), and invokes
- * `options.onError` — possibly more than once, or exactly once per failed
- * call under `future.terminalOnError` (see {@link FetcherOptions.onError}).
+ * `options.onError` once per failed call (see {@link FetcherOptions.onError}).
  *
  * @typeParam T - Response shape inferred from `options.schema` when
  *   provided, otherwise `unknown`.
  *
  * @param input - URL or path. Absolute (`http(s)://…`) is used
- *   verbatim; relative paths are joined to the resolved base URL. Under
- *   `future.strictUrls` an input naming another scheme (`file:`, `data:`, ...)
- *   fails pre-flight as `scheme-not-allowed`.
+ *   verbatim; relative paths are joined to the resolved base URL. An input
+ *   naming another scheme (`file:`, `data:`, ...) fails pre-flight as
+ *   `scheme-not-allowed`.
  * @param method - HTTP verb. Defaults to `"GET"`.
  * @param options - {@link FetcherOptions} (retries, timeout, headers,
  *   schema, abort signal, …).
  * @param params - Optional query parameters. Array values are
  *   serialised as repeated keys.
- * @param body - Optional request body for POST/PUT/PATCH. Encoded
- *   per `options.bodyType` (default `"json"`). Under `future.strictBody` it is
- *   also sent with DELETE and OPTIONS, refused with GET and HEAD, and `null` is
- *   sent rather than dropped (see {@link FutureOptions.strictBody}).
+ * @param body - Optional request body. Encoded per `options.bodyType` (default
+ *   `"json"`). Only `undefined` means "no body": `null` is sent as the JSON
+ *   document `null`. It is sent with any method but GET and HEAD, which refuse
+ *   it as `body-not-allowed`.
  *
  * @returns An `Effect` that yields the parsed (and optionally
  *   schema-validated) response or fails with `FetcherError |
@@ -636,9 +635,8 @@ export function del<S extends SyncSchema<Schema.Schema.Type<S>>>(
  * keyword. Convenience wrapper around {@link fetcher}.
  *
  * A body goes in `options.body`, typed by `options.bodyType` (see
- * {@link BodyOptions}), and is sent under 4.0's rules whatever
- * `future.strictBody` says: only `undefined` means "no body", and `null` is sent
- * as the JSON document `null`.
+ * {@link BodyOptions}). Only `undefined` means "no body", and `null` is sent as
+ * the JSON document `null`.
  *
  * @example
  * ```ts

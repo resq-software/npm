@@ -261,7 +261,7 @@ describe("provideHttpClient: what the client refuses", () => {
 	];
 
 	it.each(cases)(
-		"reports %s as a transport failure with reason %s",
+		"reports %s as a rejected failure with reason %s",
 		async (_name, error, reason) => {
 			const refusing = refusingClient(error);
 
@@ -269,11 +269,11 @@ describe("provideHttpClient: what the client refuses", () => {
 				await run(get(URL_WITH_SECRET, fast).pipe(provideHttpClient(refusing.client))),
 			);
 
-			expect(failure.kind).toBe("transport");
+			expect(failure.kind).toBe("rejected");
 			expect(failure.reason).toBe(reason);
 			expect(failure.status).toBeUndefined();
 			expect(failure.cause).toBeUndefined();
-			expect(failure.toSafeJSON()).toMatchObject({ kind: "transport", reason });
+			expect(failure.toSafeJSON()).toMatchObject({ kind: "rejected", reason });
 			expect(holds(failure, SECRET)).toBe(false);
 			expect(refusing.requests).toEqual([]);
 		},
@@ -295,13 +295,17 @@ describe("provideHttpClient: what the client refuses", () => {
 				await run(get(URL_WITH_SECRET, fast).pipe(provideHttpClient(refusing.client))),
 			);
 
-			expect(failure).toMatchObject({ kind: "transport", reason, status: undefined });
+			expect(failure).toMatchObject({
+				kind: reason === "network" ? "transport" : "rejected",
+				reason,
+				status: undefined,
+			});
 			expect(failure.cause).toBeUndefined();
 			expect(holds(failure, SECRET)).toBe(false);
 		},
 	);
 
-	it("hands on a nested fetcher call's FetcherError unchanged, and final, as without the helper", async () => {
+	it("hands on a nested fetcher call's FetcherError as a body-free copy, and final, as without the helper", async () => {
 		const transport = recordingClient();
 		let nested: unknown;
 		const client = HttpClient.transform(transport.client, (send) =>
@@ -320,8 +324,14 @@ describe("provideHttpClient: what the client refuses", () => {
 			),
 		);
 
-		expect(failure).toBe(nested);
-		expect(failure).toMatchObject({ kind: "rejected", reason: "host-blocked" });
+		// A copy, so the nested call's own error is never touched.
+		expect(failure).not.toBe(nested);
+		expect(failure).toMatchObject({
+			kind: "rejected",
+			reason: "host-blocked",
+			message: (nested as FetcherError).message,
+			url: (nested as FetcherError).url,
+		});
 		expect(transport.requests).toEqual([]);
 	});
 
@@ -366,7 +376,7 @@ describe("provideHttpClient: what the client refuses", () => {
 			await run(get(URL_WITH_SECRET, fast).pipe(provideHttpClient(client))),
 		);
 
-		expect(failure).toMatchObject({ kind: "transport", reason: "client-error" });
+		expect(failure).toMatchObject({ kind: "rejected", reason: "client-error" });
 		expect(failure.message).not.toContain(SECRET);
 		expect(transport.requests).toEqual([]);
 	});
@@ -382,7 +392,7 @@ describe("provideHttpClient: what the client refuses", () => {
 		expect(failureOf(await run(twice(() => new TokenError()))).reason).toBe("client-error");
 	});
 
-	it("keeps today's reasons for a client provided with a cast instead", async () => {
+	it("keeps the same reasons for a client provided with a cast instead", async () => {
 		const cast = refusingClient(circuitOpen).client as unknown as HttpClient.HttpClient;
 		const wrapped = refusingClient((request) => inTransportError(request, rateLimitExceeded()));
 
@@ -395,7 +405,7 @@ describe("provideHttpClient: what the client refuses", () => {
 			),
 		);
 
-		expect(direct).toMatchObject({ kind: "transport", reason: "client-error" });
+		expect(direct).toMatchObject({ kind: "rejected", reason: "client-error" });
 		expect(transport).toMatchObject({ kind: "transport", reason: "network" });
 	});
 });
@@ -462,7 +472,7 @@ describe("provideHttpClient: errors it cannot read", () => {
 
 		expect(isDefect(exit)).toBe(false);
 		const failure = failureOf(exit);
-		expect(failure).toMatchObject({ kind: "transport", reason: "client-error" });
+		expect(failure).toMatchObject({ kind: "rejected", reason: "client-error" });
 		expect(holds(failure, SECRET)).toBe(false);
 	});
 });
@@ -488,7 +498,7 @@ describe("provideHttpClient: Effect's own combinators", () => {
 		const { first, second } = await Effect.runPromise(program);
 
 		expect(failureOf(first)).toMatchObject({ kind: "status", status: 503 });
-		expect(failureOf(second)).toMatchObject({ kind: "transport", reason: "circuit-open" });
+		expect(failureOf(second)).toMatchObject({ kind: "rejected", reason: "circuit-open" });
 		expect(holds(failureOf(second), SECRET)).toBe(false);
 		expect(transport.requests).toHaveLength(1);
 	});
@@ -511,7 +521,7 @@ describe("provideHttpClient: Effect's own combinators", () => {
 		const { first, second } = await Effect.runPromise(program);
 
 		expect(Exit.isSuccess(first)).toBe(true);
-		expect(failureOf(second)).toMatchObject({ kind: "transport", reason: "rate-limited" });
+		expect(failureOf(second)).toMatchObject({ kind: "rejected", reason: "rate-limited" });
 		expect(transport.requests).toHaveLength(1);
 	});
 
@@ -542,7 +552,7 @@ describe("provideHttpClient: Effect's own combinators", () => {
 
 			const failure = failureOf(await Effect.runPromise(program));
 
-			expect(failure).toMatchObject({ kind: "transport", reason: "client-error" });
+			expect(failure).toMatchObject({ kind: "rejected", reason: "client-error" });
 			expect(holds(failure, SECRET)).toBe(false);
 			expect(transport.requests).toEqual([]);
 		},
@@ -604,8 +614,8 @@ describe("provideHttpClient: what it leaves alone", () => {
 			await run(Effect.provideService(get(URL_WITH_SECRET, fast), HttpClient.HttpClient, client)),
 		);
 
-		expect(viaHelper).toMatchObject({ kind: "transport", reason: "client-error" });
-		expect(direct).toMatchObject({ kind: "transport", reason: "client-error" });
+		expect(viaHelper).toMatchObject({ kind: "rejected", reason: "client-error" });
+		expect(direct).toMatchObject({ kind: "rejected", reason: "client-error" });
 	});
 
 	it("leaves a redirect the package refuses to the package", async () => {
@@ -690,7 +700,7 @@ describe("provideHttpClient: what it leaves alone", () => {
 		expect(Exit.isFailure(viaHelper)).toBe(true);
 	});
 
-	it("is retried by default like any transport failure, and a retryOn keeping only network failures stops it", async () => {
+	it("is final by default, where a network failure the client wraps is retried", async () => {
 		const byDefault = refusingClient(circuitOpen);
 		const refused = refusingClient(circuitOpen);
 		const network = refusingClient((request) => inTransportError(request, new Error("reset")));
@@ -701,7 +711,7 @@ describe("provideHttpClient: what it leaves alone", () => {
 			),
 		);
 		await run(
-			get(`${BASE}/orders`, { retries: 2, retryDelay: 0, retryOn: onlyNetworkFailures }).pipe(
+			get(`${BASE}/orders`, { retries: 2, retryDelay: 0, retryOn: () => true }).pipe(
 				provideHttpClient(refused.client),
 			),
 		);
@@ -711,7 +721,8 @@ describe("provideHttpClient: what it leaves alone", () => {
 			),
 		);
 
-		expect(byDefault.calls()).toBe(3);
+		// A refusal is final: not even a retryOn that accepts everything is asked.
+		expect(byDefault.calls()).toBe(1);
 		expect(refused.calls()).toBe(1);
 		expect(network.calls()).toBe(3);
 	});
@@ -883,11 +894,11 @@ describe("provideHttpClient: the client runs as it would directly", () => {
 			),
 		);
 
-		expect(failure).toMatchObject({ kind: "transport", reason: "client-error" });
+		expect(failure).toMatchObject({ kind: "rejected", reason: "client-error" });
 		expect(transport.requests).toEqual([]);
 	});
 
-	it("hands on a FetcherError its request step raised from a nested fetcher call, unchanged and final", async () => {
+	it("hands on a FetcherError its request step raised from a nested fetcher call, as a body-free copy and final", async () => {
 		const transport = recordingClient();
 		let nested: unknown;
 		let steps = 0;
@@ -910,8 +921,14 @@ describe("provideHttpClient: the client runs as it would directly", () => {
 			),
 		);
 
-		expect(failure).toBe(nested);
-		expect(failure).toMatchObject({ kind: "rejected", reason: "host-blocked" });
+		// A copy, so the nested call's own error is never touched.
+		expect(failure).not.toBe(nested);
+		expect(failure).toMatchObject({
+			kind: "rejected",
+			reason: "host-blocked",
+			message: (nested as FetcherError).message,
+			url: (nested as FetcherError).url,
+		});
 		expect(steps).toBe(1);
 		expect(transport.requests).toEqual([]);
 	});
@@ -941,7 +958,7 @@ describe("provideHttpClient: the client runs as it would directly", () => {
 			),
 		);
 
-		expect(failure).toMatchObject({ kind: "transport", reason: "circuit-open" });
+		expect(failure).toMatchObject({ kind: "rejected", reason: "circuit-open" });
 		expect(transport.requests.map((request) => request.url)).toEqual([`${BASE}/orders`]);
 	});
 
@@ -1000,7 +1017,7 @@ describe("provideHttpClient: the client runs as it would directly", () => {
 		const fetched = await run(get(URL_WITH_SECRET, fast).pipe(provideHttpClient(client)));
 		const used = await run(direct.pipe(provideHttpClient(client)));
 
-		expect(failureOf(fetched)).toMatchObject({ kind: "transport", reason: "client-error" });
+		expect(failureOf(fetched)).toMatchObject({ kind: "rejected", reason: "client-error" });
 		expect(failureOf(fetched).message).toContain("token refresh for");
 		expect(failureOf(fetched).message).not.toContain("(GET");
 		expect(holds(failureOf(fetched), SECRET)).toBe(false);
@@ -1050,7 +1067,7 @@ describe("asHttpClient under a combinator applied on top", () => {
 			);
 
 			expect(isDefect(exit)).toBe(false);
-			expect(failureOf(exit)).toMatchObject({ kind: "transport", reason: "client-error" });
+			expect(failureOf(exit)).toMatchObject({ kind: "rejected", reason: "client-error" });
 			expect(holds(failureOf(exit), SECRET)).toBe(false);
 		}
 	});
@@ -1105,7 +1122,7 @@ describe("asHttpClient under a combinator applied on top", () => {
 		if (Exit.isFailure(exit)) throw new Error(Cause.pretty(exit.cause));
 		expect(failureOf(exit.value.first)).toMatchObject({ kind: "status", status: 503 });
 		expect(failureOf(exit.value.second)).toMatchObject({
-			kind: "transport",
+			kind: "rejected",
 			reason: "circuit-open",
 		});
 		expect(transport.requests).toHaveLength(1);
@@ -1154,7 +1171,7 @@ describe("provideHttpClient: what it keeps of a combinator's error", () => {
 				await run(get(`${BASE}/orders`, fast).pipe(provideHttpClient(client))),
 			);
 
-			expect(failure).toMatchObject({ kind: "transport", reason: "client-error" });
+			expect(failure).toMatchObject({ kind: "rejected", reason: "client-error" });
 			expect(failure.message).toContain(words);
 			expect(holds(failure, STORE_SECRET)).toBe(false);
 			expect(JSON.stringify(failure.toSafeJSON())).not.toContain(STORE_SECRET);
@@ -1175,7 +1192,7 @@ describe("provideHttpClient: what it keeps of a combinator's error", () => {
 			const exit = await run(get(`${BASE}/orders`, fast).pipe(provideHttpClient(refusing.client)));
 
 			expect(isDefect(exit)).toBe(false);
-			expect(failureOf(exit)).toMatchObject({ kind: "transport", reason: "client-error" });
+			expect(failureOf(exit)).toMatchObject({ kind: "rejected", reason: "client-error" });
 		}
 	});
 });

@@ -236,7 +236,7 @@ export const clientForMode = (
 };
 
 /**
- * The mode an attempt under `future.checkedRedirects` uses: `follow` gives way to
+ * The mode an attempt outside a page uses: `follow` gives way to
  * `transport` when the caller's `FetchHttpClient.RequestInit` asks `fetch` not to
  * follow (`redirect: "error"` or `"manual"`), so that choice keeps its meaning
  * and no hop is followed by anyone. A `RequestInit` whose `redirect` cannot be

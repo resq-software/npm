@@ -14,12 +14,13 @@
  * limitations under the License.
  */
 
-// `future.strictUrls` applies 4.0's input rule early: an input that names a
-// scheme other than `http` or `https` fails pre-flight as `scheme-not-allowed`
-// on every runtime, rather than being joined onto the base URL as a relative
-// path (`<base>/file:///etc/passwd`) or, in a page, sent as it is. The scheme is
-// read as the URL parser reads it, so `users:search` names the scheme `users`
-// and a relative path with a colon is written `./users:search`.
+// The input rule: an input that names a scheme other than `http` or `https`
+// fails pre-flight as `scheme-not-allowed` on every runtime, where 3.x joined it
+// onto the base URL as a relative path (`<base>/file:///etc/passwd`) or, in a
+// page, sent it as it was. The scheme is read as the URL parser reads it, so
+// `users:search` names the scheme `users` and a relative path with a colon is
+// written `./users:search`. An http(s) URL with whitespace or a control
+// character before or inside its scheme is refused as `invalid-url`.
 
 import { Effect, Exit, Layer } from "effect";
 import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -29,7 +30,6 @@ import { FetcherError, type FetcherOptions, fetcher } from "../src/index.js";
 //#region Helpers
 
 const ORIGIN = "https://api.test";
-const ON = { strictUrls: true } as const;
 
 /** A client that records each request and answers it with `{ ok: true }`. */
 const recording = () => {
@@ -104,14 +104,7 @@ const expectRefused = (result: Awaited<ReturnType<typeof run>>, scheme: string):
 
 //#region On a server
 
-describe("future.strictUrls: an input with another scheme, on a server with a base URL", () => {
-	it("is joined onto the base as a path without the flag", async () => {
-		const { exit, requests } = await run("file:///etc/passwd", { baseUrl: ORIGIN });
-
-		expect(Exit.isSuccess(exit)).toBe(true);
-		expect(requests.map((request) => request.url)).toEqual([`${ORIGIN}/file:///etc/passwd`]);
-	});
-
+describe("URL input rule: an input with another scheme, on a server with a base URL", () => {
 	it.each([
 		["file:///etc/passwd", "file:"],
 		["data:text/plain,hello", "data:"],
@@ -125,7 +118,7 @@ describe("future.strictUrls: an input with another scheme, on a server with a ba
 		["C:\\Windows\\win.ini", "c:"],
 		["svn+ssh://host.test/repo", "svn+ssh:"],
 	])("refuses %s before anything is sent", async (input, scheme) => {
-		expectRefused(await run(input, { baseUrl: ORIGIN, future: ON }), scheme);
+		expectRefused(await run(input, { baseUrl: ORIGIN }), scheme);
 	});
 
 	it.each([
@@ -136,27 +129,24 @@ describe("future.strictUrls: an input with another scheme, on a server with a ba
 		["da\nta:text/plain,hello", "data:"],
 		["j\rav\tascript:void(0)", "javascript:"],
 	])("reads the scheme as the URL parser does: %j", async (input, scheme) => {
-		expectRefused(await run(input, { baseUrl: ORIGIN, future: ON }), scheme);
+		expectRefused(await run(input, { baseUrl: ORIGIN }), scheme);
 	});
 
 	it("names a scheme of 32 characters in full", async () => {
 		const scheme = "b".repeat(32);
 
-		expectRefused(await run(`${scheme}:rest`, { baseUrl: ORIGIN, future: ON }), `${scheme}:`);
+		expectRefused(await run(`${scheme}:rest`, { baseUrl: ORIGIN }), `${scheme}:`);
 	});
 
 	it("names a long scheme by its first 32 characters", async () => {
 		const scheme = "a".repeat(100);
 
-		expectRefused(
-			await run(`${scheme}:rest`, { baseUrl: ORIGIN, future: ON }),
-			`${"a".repeat(32)}...`,
-		);
+		expectRefused(await run(`${scheme}:rest`, { baseUrl: ORIGIN }), `${"a".repeat(32)}...`);
 	});
 
 	it("reports the input redacted", async () => {
 		const error = expectRefused(
-			await run("javascript:go?token=PRIVATE-QUERY-TEXT&page=2", { baseUrl: ORIGIN, future: ON }),
+			await run("javascript:go?token=PRIVATE-QUERY-TEXT&page=2", { baseUrl: ORIGIN }),
 			"javascript:",
 		);
 
@@ -169,9 +159,9 @@ describe("future.strictUrls: an input with another scheme, on a server with a ba
 
 		const result = await run("file:///etc/passwd", {
 			baseUrl: ORIGIN,
-			future: ON,
 			retries: 3,
 			retryDelay: 1,
+			retryJitter: "none",
 			retryOn,
 		});
 
@@ -180,7 +170,7 @@ describe("future.strictUrls: an input with another scheme, on a server with a ba
 	});
 });
 
-describe("future.strictUrls: inputs that name no other scheme", () => {
+describe("URL input rule: inputs that name no other scheme", () => {
 	it.each([
 		["https://api.test/x", "https://api.test/x"],
 		["HTTP://api.test/x", "http://api.test/x"],
@@ -193,14 +183,14 @@ describe("future.strictUrls: inputs that name no other scheme", () => {
 		["?q=a:b", `${ORIGIN}/?q=a:b`],
 		["users", `${ORIGIN}/users`],
 	])("sends %s", async (input, url) => {
-		const { exit, requests } = await run(input, { baseUrl: ORIGIN, future: ON });
+		const { exit, requests } = await run(input, { baseUrl: ORIGIN });
 
 		expect(Exit.isSuccess(exit)).toBe(true);
 		expect(requests.map((request) => new URL(request.url).href)).toEqual([new URL(url).href]);
 	});
 });
 
-describe("future.strictUrls: an http(s) URL behind whitespace or a control character", () => {
+describe("URL input rule: an http(s) URL behind whitespace or a control character", () => {
 	const hidden = (input: string) =>
 		`Invalid URL ${JSON.stringify(input)}: whitespace or a control character comes before or inside its http(s) scheme`;
 
@@ -212,7 +202,7 @@ describe("future.strictUrls: an http(s) URL behind whitespace or a control chara
 		"ht\ttps://other.test/x",
 		"https\n://other.test/x",
 	])("is refused as an invalid URL: %j", async (input) => {
-		const result = await run(input, { baseUrl: ORIGIN, future: ON, retries: 2 });
+		const result = await run(input, { baseUrl: ORIGIN, retries: 2 });
 
 		const error = failureOf(result.exit);
 		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-url", attempt: 1 });
@@ -224,7 +214,7 @@ describe("future.strictUrls: an http(s) URL behind whitespace or a control chara
 	it("redacts the input it quotes", async () => {
 		const input = " https://other.test/x?token=PRIVATE-TOKEN-TEXT";
 
-		const error = failureOf((await run(input, { baseUrl: ORIGIN, future: ON })).exit);
+		const error = failureOf((await run(input, { baseUrl: ORIGIN })).exit);
 
 		expect(error.reason).toBe("invalid-url");
 		expect(error.message).not.toContain("PRIVATE-TOKEN-TEXT");
@@ -232,33 +222,29 @@ describe("future.strictUrls: an http(s) URL behind whitespace or a control chara
 	});
 
 	it("is refused in a browser page, where the transport would read it as absolute", async () => {
-		const result = await inPage(() => run(" https://other.test/x", { future: ON }));
+		const result = await inPage(() => run(" https://other.test/x", {}));
 
 		expect(failureOf(result.exit)).toMatchObject({ kind: "rejected", reason: "invalid-url" });
 		expect(result.requests).toHaveLength(0);
 	});
 
-	it("is joined onto the base as a path without the flag, as before", async () => {
-		const { exit, requests } = await run(" https://other.test/x", { baseUrl: ORIGIN });
-
-		expect(Exit.isSuccess(exit)).toBe(true);
-		expect(requests.map((request) => new URL(request.url).origin)).toEqual([ORIGIN]);
-	});
-
 	it("leaves an http(s) URL with nothing before its scheme alone", async () => {
-		const { exit, requests } = await run("https:other.test/x", { baseUrl: ORIGIN, future: ON });
+		const { exit, requests } = await run("https:other.test/x", { baseUrl: ORIGIN });
 
 		expect(Exit.isSuccess(exit)).toBe(true);
 		expect(requests.map((request) => new URL(request.url).href)).toEqual(["https://other.test/x"]);
 	});
 });
 
-describe("future.strictUrls: on a server without a base URL", () => {
-	it.each([
-		["without the flag", {}],
-		["under the flag", { future: ON }],
-	] as const)("refuses another scheme %s, as before", async (_name, options) => {
-		expectRefused(await run("file:///etc/passwd", { baseUrl: "", ...options }), "file:");
+describe("URL input rule: on a server without a base URL", () => {
+	it("refuses another scheme, as 3.x did", async () => {
+		expectRefused(await run("file:///etc/passwd", { baseUrl: "" }), "file:");
+	});
+
+	it("checks the options before the input", async () => {
+		const { exit } = await run("file:///etc/passwd", { baseUrl: ORIGIN, retries: -1 });
+
+		expect(failureOf(exit)).toMatchObject({ reason: "invalid-option" });
 	});
 });
 
@@ -266,74 +252,17 @@ describe("future.strictUrls: on a server without a base URL", () => {
 
 //#region In a page
 
-describe("future.strictUrls: in a browser page", () => {
-	it.each([
-		["data:text/plain,hello", "data:"],
-		["blob:https://app.test/0f6c", "blob:"],
-	])("sends %s as it is without the flag", async (input) => {
-		const { exit, requests } = await inPage(() => run(input, {}));
-
-		expect(Exit.isSuccess(exit)).toBe(true);
-		expect(requests.map((request) => request.url)).toEqual([input]);
-	});
-
+describe("URL input rule: in a browser page", () => {
 	it.each([
 		["data:text/plain,hello", "data:"],
 		["blob:https://app.test/0f6c", "blob:"],
 		["javascript:void(0)", "javascript:"],
-	])("refuses %s under the flag", async (input, scheme) => {
-		expectRefused(await inPage(() => run(input, { future: ON })), scheme);
+	])("refuses %s, which 3.x sent as it was", async (input, scheme) => {
+		expectRefused(await inPage(() => run(input, {})), scheme);
 	});
 
 	it("still sends a relative path", async () => {
-		const { exit, requests } = await inPage(() => run("/users:search", { future: ON }));
-
-		expect(Exit.isSuccess(exit)).toBe(true);
-		expect(requests).toHaveLength(1);
-	});
-});
-
-//#endregion
-
-//#region Option validation
-
-describe("future.strictUrls: option validation", () => {
-	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }';
-
-	it.each([
-		["yes", "string"],
-		[1, "number"],
-		[null, "null"],
-		[[], "array"],
-		[{}, "object"],
-	])("refuses strictUrls: %j as %s", async (value, kind) => {
-		const { exit, requests } = await run("file:///etc/passwd", {
-			baseUrl: ORIGIN,
-			future: { strictUrls: value } as unknown as FetcherOptions<unknown>["future"],
-		});
-
-		const error = failureOf(exit);
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
-		expect(error.message).toBe(`${expected}, got { strictUrls: ${kind} }`);
-		expect(requests).toHaveLength(0);
-	});
-
-	it("checks the options before the input", async () => {
-		const { exit } = await run("file:///etc/passwd", {
-			baseUrl: ORIGIN,
-			future: ON,
-			retries: -1,
-		});
-
-		expect(failureOf(exit)).toMatchObject({ reason: "invalid-option" });
-	});
-
-	it.each([false, undefined])("keeps today's handling with strictUrls: %s", async (value) => {
-		const { exit, requests } = await run("file:///etc/passwd", {
-			baseUrl: ORIGIN,
-			future: { strictUrls: value },
-		});
+		const { exit, requests } = await inPage(() => run("/users:search", {}));
 
 		expect(Exit.isSuccess(exit)).toBe(true);
 		expect(requests).toHaveLength(1);

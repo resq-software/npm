@@ -286,17 +286,14 @@ describe("FetcherResponse: redirects the fetcher follows", () => {
 		expect(response.finalUrl).toBe(`${ORIGIN}/same`);
 	});
 
-	it("reports redirected under future.checkedRedirects", async () => {
+	it("reports redirected when the fetcher follows a redirect itself", async () => {
 		const { layer } = scripted((request) =>
 			pathOf(request) === "/start"
 				? new Response(null, { status: 301, headers: { location: "/moved" } })
 				: json({ ok: true }),
 		);
 
-		const response = await succeed(
-			getResponse(`${ORIGIN}/start`, { future: { checkedRedirects: true } }),
-			layer,
-		);
+		const response = await succeed(getResponse(`${ORIGIN}/start`), layer);
 
 		expect(response).toMatchObject({ redirected: true, finalUrl: `${ORIGIN}/moved` });
 	});
@@ -429,7 +426,7 @@ describe("FetcherResponse: attempts, duration and trace ID", () => {
 		);
 
 		const response = await succeed(
-			getResponse(`${ORIGIN}/items`, { retries: 3, retryDelay: 1 }),
+			getResponse(`${ORIGIN}/items`, { retries: 3, retryDelay: 1, retryJitter: "none" }),
 			layer,
 		);
 
@@ -443,7 +440,7 @@ describe("FetcherResponse: attempts, duration and trace ID", () => {
 		);
 
 		const response = await succeed(
-			getResponse(`${ORIGIN}/items`, { retries: 1, retryDelay: 40 }),
+			getResponse(`${ORIGIN}/items`, { retries: 1, retryDelay: 40, retryJitter: "none" }),
 			layer,
 		);
 

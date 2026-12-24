@@ -16,12 +16,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// `future: { strictRetry: true }` applies 4.0's retry rule (§3 and §4 of the v4
-// plan) in 3.x: only failures that can recover are retried by default, `POST`
+// The retry rule: only failures that can recover are retried by default, `POST`
 // and `PATCH` only with an idempotency key, `Retry-After` is read on every status
 // the rule retries, and a client's own refusal is final, as `kind: "rejected"`
-// with the reason it had. Without the flag nothing changes, which
-// `retry-characterisation.test.ts` pins.
+// with the reason it had. `retry-characterisation.test.ts` pins the same rule
+// failure by failure.
 
 import { Clock, Duration, Effect, Fiber, Layer, Schema } from "effect";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -52,7 +51,6 @@ type Handler = (
 
 const ORIGIN = "https://api.test";
 const TARGET = `${ORIGIN}/orders`;
-const STRICT = { strictRetry: true } as const;
 
 const respond = (
 	request: HttpClientRequest.HttpClientRequest,
@@ -224,8 +222,8 @@ const callFor = (method: Method, options: FetcherOptions<unknown>) => {
 };
 
 /**
- * Runs a call that is expected to fail on a `TestClock`, under `strictRetry`
- * unless `options.future` says otherwise, with two retries and no backoff.
+ * Runs a call that is expected to fail on a `TestClock`, with two retries and no
+ * backoff unless `options` says otherwise.
  */
 const run = async ({
 	handler,
@@ -259,7 +257,6 @@ const run = async ({
 		retries: 2,
 		retryDelay: 0,
 		timeout: 1_000,
-		future: STRICT,
 		...options,
 		...(retryOn === undefined ? {} : { retryOn }),
 	};
@@ -445,7 +442,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 
 //#endregion
 
-describe("future.strictRetry: which failures are retried", () => {
+describe("the retry rule: which failures are retried", () => {
 	describe.each(SCENARIOS)("$name", (scenario) => {
 		it.each(MODES)("makes the expected attempts (%s)", async (mode) => {
 			const outcome = await run({ ...scenario, mode });
@@ -483,30 +480,13 @@ describe("future.strictRetry: which failures are retried", () => {
 		expect(error instanceof FetcherError ? error.url : undefined).toBe(TARGET);
 	});
 
-	it("leaves a refusal retried, as transport, without the flag", async () => {
-		const { error, attempts } = await run({
-			handler: status(200),
-			wrap: refusing(circuitOpen),
-			options: { future: {} },
-		});
-		expect(attempts).toHaveLength(3);
-		expect(error).toMatchObject({ kind: "transport", reason: "circuit-open" });
-	});
-
-	it("leaves a 501, a parse failure and a cast client's error retried without the flag", async () => {
-		for (const handler of [status(501), notJson, foreignFailure]) {
-			const { attempts } = await run({ handler, options: { future: { strictRetry: false } } });
-			expect(attempts).toHaveLength(3);
-		}
-	});
-
 	it("ends the call once a real circuit breaker opens, without asking again", async () => {
 		const sent: HttpClientRequest.HttpClientRequest[] = [];
 		const transport = HttpClient.make((request) => {
 			sent.push(request);
 			return status(503)(request);
 		});
-		const program = (future: FetcherOptions["future"]) =>
+		const program = () =>
 			Effect.gen(function* () {
 				const breaker = yield* CircuitBreaker.make({
 					tripPolicy: CircuitBreaker.consecutive(1),
@@ -514,24 +494,19 @@ describe("future.strictRetry: which failures are retried", () => {
 				});
 				const client = asHttpClient(transport.pipe(HttpClient.withCircuitBreaker({ breaker })));
 				return yield* Effect.flip(
-					get(TARGET, { retries: 2, retryDelay: 0, future }).pipe(
+					get(TARGET, { retries: 2, retryDelay: 0 }).pipe(
 						Effect.provideService(HttpClient.HttpClient, client),
 					),
 				);
 			}).pipe(Effect.scoped, Effect.provide(CircuitBreaker.layerStoreMemory()));
 
-		const strict = await Effect.runPromise(program(STRICT));
-		expect(strict).toMatchObject({ kind: "rejected", reason: "circuit-open", attempt: 2 });
-		expect(sent).toHaveLength(1);
-
-		sent.length = 0;
-		const lenient = await Effect.runPromise(program(undefined));
-		expect(lenient).toMatchObject({ kind: "transport", reason: "circuit-open", attempt: 3 });
+		const error = await Effect.runPromise(program());
+		expect(error).toMatchObject({ kind: "rejected", reason: "circuit-open", attempt: 2 });
 		expect(sent).toHaveLength(1);
 	});
 });
 
-describe("future.strictRetry: POST and PATCH", () => {
+describe("the retry rule: POST and PATCH", () => {
 	it.each(["POST", "PATCH"] as const)(
 		"does not retry %s without an idempotency key, but lets retryOn",
 		async (method) => {
@@ -551,7 +526,7 @@ describe("future.strictRetry: POST and PATCH", () => {
 		expect(attempts).toHaveLength(1);
 	});
 
-	it.each(["PUT", "DELETE"] as const)("retries %s as before", async (method) => {
+	it.each(["PUT", "DELETE"] as const)("retries %s", async (method) => {
 		const { attempts } = await run({ handler: status(503), method });
 		expect(attempts).toHaveLength(3);
 	});
@@ -888,8 +863,8 @@ describe("future.strictRetry: POST and PATCH", () => {
 		});
 	});
 
-	it("reads originHeaders no more often under the flag than without it", async () => {
-		const reads = async (future: FetcherOptions<unknown>["future"]) => {
+	it("reads originHeaders once per call, however many attempts it makes", async () => {
+		const reads = async () => {
 			let count = 0;
 			const originHeaders = {
 				get [ORIGIN]() {
@@ -897,23 +872,15 @@ describe("future.strictRetry: POST and PATCH", () => {
 					return { "x-tenant": "t1" };
 				},
 			};
-			await run({ handler: status(503), options: { originHeaders, future } });
+			const { attempts } = await run({ handler: status(503), options: { originHeaders } });
+			expect(attempts).toHaveLength(3);
 			return count;
 		};
-		expect(await reads(STRICT)).toBe(await reads({}));
-	});
-
-	it("retries a POST without a key when the flag is off", async () => {
-		const { attempts } = await run({
-			handler: status(503),
-			method: "POST",
-			options: { future: {} },
-		});
-		expect(attempts).toHaveLength(3);
+		expect(await reads()).toBe(1);
 	});
 });
 
-describe("future.strictRetry: Retry-After", () => {
+describe("the retry rule: Retry-After", () => {
 	const gaps = (times: ReadonlyArray<number>) =>
 		times.slice(1).map((time, index) => time - (times[index] ?? 0));
 
@@ -924,23 +891,6 @@ describe("future.strictRetry: Retry-After", () => {
 		});
 		expect(gaps(attempts)).toEqual([5_000]);
 		expect(error instanceof FetcherError ? error.retryAfterMs : undefined).toBe(5_000);
-	});
-
-	it("reads it on 429 and 503 only without the flag", async () => {
-		for (const [code, expected] of [
-			[500, 0],
-			[502, 0],
-			[503, 5_000],
-		] as const) {
-			const { attempts, error } = await run({
-				handler: status(code, { "retry-after": "5" }),
-				options: { retries: 1, future: {} },
-			});
-			expect(gaps(attempts)).toEqual([expected]);
-			expect(error instanceof FetcherError ? error.retryAfterMs : undefined).toBe(
-				expected === 0 ? undefined : expected,
-			);
-		}
 	});
 
 	it("does not read it on a status the rule does not retry, even when retryOn does", async () => {
@@ -971,119 +921,7 @@ describe("future.strictRetry: Retry-After", () => {
 	});
 });
 
-describe("future: the option", () => {
-	it.each([
-		["an empty object", {}],
-		["strictRetry: false", { strictRetry: false }],
-		["strictRetry: undefined", { strictRetry: undefined }],
-	] as const)("keeps today's rule with %s", async (_label, future) => {
-		const { attempts } = await run({ handler: status(501), options: { future } });
-		expect(attempts).toHaveLength(3);
-	});
-
-	class Inherited {
-		get strictRetries(): boolean {
-			return true;
-		}
-	}
-
-	const revoked = Proxy.revocable({}, {});
-	revoked.revoke();
-
-	/** Each refused value, and how the message names what it got. */
-	const invalid: ReadonlyArray<readonly [string, unknown, string]> = [
-		["true", true, "boolean"],
-		["a string", "strict", "string"],
-		["null", null, "null"],
-		["an array", [], "array"],
-		["a number", 1, "number"],
-		["strictRetry as a string", { strictRetry: "yes" }, "{ strictRetry: string }"],
-		["strictRetry as a number", { strictRetry: 1 }, "{ strictRetry: number }"],
-		["strictRetry as null", { strictRetry: null }, "{ strictRetry: null }"],
-		["an unknown key", { strictRetries: true }, 'an object with the unknown key "strictRetries"'],
-		[
-			"an unknown key in another case",
-			{ strictretry: true },
-			'an object with the unknown key "strictretry"',
-		],
-		["an inherited unknown key", new Inherited(), 'an object with the unknown key "strictRetries"'],
-		[
-			"a non-enumerable unknown key",
-			Object.defineProperty({}, "strictRetrys", { value: true }),
-			'an object with the unknown key "strictRetrys"',
-		],
-		["a revoked Proxy", revoked.proxy, "an object whose keys cannot be read"],
-		[
-			"a strictRetry getter that throws",
-			Object.defineProperty({}, "strictRetry", {
-				get: () => {
-					throw new Error("boom");
-				},
-				enumerable: true,
-			}),
-			"an object whose strictRetry cannot be read",
-		],
-	];
-
-	it.each(invalid)("refuses %s before sending", async (_label, future, got) => {
-		const { error, attempts, sent } = await run({
-			handler: status(200),
-			options: { future: future as FetcherOptions["future"] },
-		});
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option", attempt: 1 });
-		expect(error.message).toBe(
-			`Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }, got ${got}`,
-		);
-		expect(attempts).toHaveLength(0);
-		expect(sent).toHaveLength(0);
-	});
-
-	it("refuses an options object whose future getter throws", async () => {
-		// Passed as it is, not spread into run's defaults, which would call the getter.
-		const options = Object.defineProperty({ retries: 2 }, "future", {
-			get: () => {
-				throw new Error("boom");
-			},
-			enumerable: true,
-		}) as FetcherOptions<unknown>;
-		const sent: HttpClientRequest.HttpClientRequest[] = [];
-		const client = HttpClient.make((request) => {
-			sent.push(request);
-			return status(200)(request);
-		});
-		const error = await Effect.runPromise(
-			Effect.flip(get(TARGET, options).pipe(Effect.provideService(HttpClient.HttpClient, client))),
-		);
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
-		expect(error.message).toBe(
-			'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }, got a value that cannot be read',
-		);
-		expect(sent).toHaveLength(0);
-	});
-
-	it("does not echo a string it refuses", async () => {
-		const { error } = await run({
-			handler: status(200),
-			options: { future: { strictRetry: "secret-token" } as unknown as FetcherOptions["future"] },
-		});
-		expect(error.message).not.toContain("secret-token");
-	});
-
-	it("reads strictRetry once per call", async () => {
-		let reads = 0;
-		const future = {
-			get strictRetry() {
-				reads++;
-				return reads === 1;
-			},
-		};
-		const { attempts } = await run({ handler: status(501), options: { future } });
-		expect(reads).toBe(1);
-		expect(attempts).toHaveLength(1);
-	});
-});
-
-describe("decideRetry under strictRetry", () => {
+describe("decideRetry", () => {
 	const strictPolicy = (overrides: Partial<RetryPolicy> = {}): RetryPolicy => ({
 		retries: 1,
 		retryDelay: 0,
@@ -1093,9 +931,7 @@ describe("decideRetry under strictRetry", () => {
 		method: "GET",
 		retryJitter: "none",
 		maxRetryDelay: Number.POSITIVE_INFINITY,
-		strictRetry: true,
 		keyedSend: undefined,
-		terminalOnError: false,
 		...overrides,
 	});
 
@@ -1176,10 +1012,6 @@ describe("decideRetry under strictRetry", () => {
 		// The other verdicts stand.
 		expect(told(failure("status", 501), { method: "GET", keyedSend: false })).toBe(false);
 		expect(told(failure("rejected"), { method: "GET", keyedSend: false })).toBe("final");
-		// Flag off: today's rule.
-		expect(
-			told(failure("status", 503), { method: "GET", keyedSend: false, strictRetry: false }),
-		).toBe(true);
 	});
 
 	it("compares the method in any case, and holds a method it does not know to the key", () => {
@@ -1198,13 +1030,6 @@ describe("decideRetry under strictRetry", () => {
 	it("holds a transport failure of the client itself to be final, a nested one included", () => {
 		for (const reason of ["client-error", "circuit-open", "rate-limited"] as const) {
 			expect(told(failure("transport", undefined, reason))).toBe("final");
-			expect(told(failure("transport", undefined, reason), { strictRetry: false })).toBe(true);
 		}
-	});
-
-	it("keeps today's rule without the flag, POST included", () => {
-		expect(told(failure("status", 501), { strictRetry: false })).toBe(true);
-		expect(told(failure("parse", 200), { strictRetry: false })).toBe(true);
-		expect(told(failure("status", 503), { strictRetry: false, method: "POST" })).toBe(true);
 	});
 });

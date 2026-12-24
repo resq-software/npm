@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// `future.strictBody` applies 4.0's request-body rules early. A body is sent as
-// written or the call is refused before anything is sent: only `undefined` means
+// The request-body rules: a body is sent as written or the call is refused
+// before anything is sent: only `undefined` means
 // "no body" (`null` is the JSON document `null`), a `GET` or `HEAD` body fails
 // with `body-not-allowed`, an `OPTIONS` or `DELETE` body is sent, and an object
 // body that is not a plain object, an array or a `FormData` fails with
@@ -41,7 +41,6 @@ import {
 const URL = "https://api.test/resource";
 /** Text that stands in for private body content, so tests can show it is not quoted. */
 const MARKER = "PRIVATE-BODY-TEXT";
-const ON = { strictBody: true } as const;
 const JSON_TYPE = "application/json";
 
 interface Sent {
@@ -176,25 +175,21 @@ const NOT_PLAIN: ReadonlyArray<readonly [string, () => object]> = [
 
 //#region null
 
-describe("future.strictBody: null", () => {
+describe("body rules: null", () => {
 	it.each(["POST", "PUT", "PATCH"] as const)(
 		"sends a null %s body as the JSON document null",
 		async (method) => {
-			const on = await send(method, null, { future: ON });
-			const off = await send(method, null, {});
+			const { exit, sent } = await send(method, null, {});
 
-			expectSucceeded(on.exit);
-			expect(on.sent).toEqual([
+			expectSucceeded(exit);
+			expect(sent).toEqual([
 				expect.objectContaining({ method, contentType: JSON_TYPE, text: "null" }),
 			]);
-			expectSucceeded(off.exit);
-			expect(off.sent).toEqual([expect.objectContaining({ method, text: "" })]);
-			expect(off.sent[0]?.contentType).toBeNull();
 		},
 	);
 
 	it('sends a null body with bodyType "text" as the text null', async () => {
-		const { exit, sent } = await send("POST", null, { bodyType: "text", future: ON });
+		const { exit, sent } = await send("POST", null, { bodyType: "text" });
 
 		expectSucceeded(exit);
 		expect(sent[0]).toMatchObject({ text: "null" });
@@ -204,7 +199,7 @@ describe("future.strictBody: null", () => {
 	it.each(["form", "raw", "urlencoded"] as const)(
 		'refuses a null body with bodyType "%s", which does not send it',
 		async (bodyType) => {
-			const { exit, sent } = await send("POST", null, { bodyType, future: ON });
+			const { exit, sent } = await send("POST", null, { bodyType });
 
 			expect(failureOf(exit)).toMatchObject({
 				kind: "rejected",
@@ -216,7 +211,7 @@ describe("future.strictBody: null", () => {
 	);
 
 	it("still means no body when the body is undefined", async () => {
-		const { exit, sent } = await send("POST", undefined, { future: ON });
+		const { exit, sent } = await send("POST", undefined, {});
 
 		expectSucceeded(exit);
 		expect(sent[0]).toMatchObject({ text: "", contentType: null });
@@ -227,14 +222,14 @@ describe("future.strictBody: null", () => {
 
 //#region GET and HEAD
 
-describe("future.strictBody: GET and HEAD", () => {
+describe("body rules: GET and HEAD", () => {
 	it.each(["GET", "HEAD"] as const)("refuses a %s body before anything is sent", async (method) => {
 		const errors: unknown[] = [];
 
 		const { exit, sent } = await send(
 			method,
 			{ note: MARKER },
-			{ retries: 2, retryDelay: 0, future: ON, onError: (error) => errors.push(error) },
+			{ retries: 2, retryDelay: 0, onError: (error) => errors.push(error) },
 		);
 
 		const error = failureOf(exit);
@@ -256,7 +251,7 @@ describe("future.strictBody: GET and HEAD", () => {
 	] as const)(
 		"refuses %s as a GET body too: only undefined means no body",
 		async (_label, body) => {
-			const { exit, sent } = await send("GET", body, { future: ON });
+			const { exit, sent } = await send("GET", body, {});
 
 			expect(failureOf(exit)).toMatchObject({ reason: "body-not-allowed" });
 			expect(sent).toEqual([]);
@@ -266,21 +261,13 @@ describe("future.strictBody: GET and HEAD", () => {
 	it.each(["GET", "HEAD"] as const)("refuses a %s body whatever its bodyType", async (method) => {
 		const { exit } = await send(method, new URLSearchParams({ a: "1" }), {
 			bodyType: "urlencoded",
-			future: ON,
 		});
 
 		expect(failureOf(exit)).toMatchObject({ reason: "body-not-allowed" });
 	});
 
-	it.each(["GET", "HEAD"] as const)("sends a %s without a body as before", async (method) => {
-		const { exit, sent } = await send(method, undefined, { future: ON });
-
-		expectSucceeded(exit);
-		expect(sent).toEqual([expect.objectContaining({ method, text: "" })]);
-	});
-
-	it.each(["GET", "HEAD"] as const)("drops a %s body without the flag", async (method) => {
-		const { exit, sent } = await send(method, { note: MARKER }, {});
+	it.each(["GET", "HEAD"] as const)("sends a %s without a body", async (method) => {
+		const { exit, sent } = await send(method, undefined, {});
 
 		expectSucceeded(exit);
 		expect(sent).toEqual([expect.objectContaining({ method, text: "" })]);
@@ -291,17 +278,14 @@ describe("future.strictBody: GET and HEAD", () => {
 
 //#region DELETE and OPTIONS
 
-describe("future.strictBody: DELETE and OPTIONS", () => {
+describe("body rules: DELETE and OPTIONS", () => {
 	it.each(["DELETE", "OPTIONS"] as const)("sends a %s body", async (method) => {
-		const on = await send(method, { id: 7 }, { future: ON });
-		const off = await send(method, { id: 7 }, {});
+		const { exit, sent } = await send(method, { id: 7 }, {});
 
-		expectSucceeded(on.exit);
-		expect(on.sent).toEqual([
+		expectSucceeded(exit);
+		expect(sent).toEqual([
 			expect.objectContaining({ method, contentType: JSON_TYPE, text: '{"id":7}' }),
 		]);
-		expectSucceeded(off.exit);
-		expect(off.sent).toEqual([expect.objectContaining({ method, text: "" })]);
 	});
 
 	it.each([
@@ -311,7 +295,7 @@ describe("future.strictBody: DELETE and OPTIONS", () => {
 	] as const)(
 		'sends a DELETE body with bodyType "%s"',
 		async (bodyType, body, text, contentType) => {
-			const { exit, sent } = await send("DELETE", body, { bodyType, future: ON });
+			const { exit, sent } = await send("DELETE", body, { bodyType });
 
 			expectSucceeded(exit);
 			expect(sent[0]?.text).toBe(text);
@@ -323,7 +307,7 @@ describe("future.strictBody: DELETE and OPTIONS", () => {
 		const form = new FormData();
 		form.append("id", "7");
 
-		const { exit, sent } = await send("DELETE", form, { future: ON });
+		const { exit, sent } = await send("DELETE", form, {});
 
 		expectSucceeded(exit);
 		expect(sent[0]?.contentType).toMatch(/^multipart\/form-data; boundary=/);
@@ -331,14 +315,14 @@ describe("future.strictBody: DELETE and OPTIONS", () => {
 	});
 
 	it("sends a null DELETE body as the JSON document null", async () => {
-		const { exit, sent } = await send("DELETE", null, { future: ON });
+		const { exit, sent } = await send("DELETE", null, {});
 
 		expectSucceeded(exit);
 		expect(sent[0]).toMatchObject({ text: "null", contentType: JSON_TYPE });
 	});
 
 	it("refuses a DELETE body its bodyType does not send", async () => {
-		const { exit, sent } = await send("DELETE", { a: "1" }, { bodyType: "form", future: ON });
+		const { exit, sent } = await send("DELETE", { a: "1" }, { bodyType: "form" });
 
 		expect(failureOf(exit)).toMatchObject({ reason: "body-type-mismatch" });
 		expect(sent).toEqual([]);
@@ -349,12 +333,11 @@ describe("future.strictBody: DELETE and OPTIONS", () => {
 
 //#region Object bodies
 
-describe("future.strictBody: object bodies", () => {
+describe("body rules: object bodies", () => {
 	it.each(NOT_PLAIN)("refuses %s as a JSON body", async (_label, body) => {
 		const errors: unknown[] = [];
 
 		const { exit, sent } = await send("POST", body(), {
-			future: ON,
 			onError: (error) => errors.push(error),
 		});
 
@@ -369,7 +352,7 @@ describe("future.strictBody: object bodies", () => {
 	});
 
 	it.each(NOT_PLAIN)('refuses %s as a bodyType "text" body', async (_label, body) => {
-		const { exit, sent } = await send("PUT", body(), { bodyType: "text", future: ON });
+		const { exit, sent } = await send("PUT", body(), { bodyType: "text" });
 
 		const error = failureOf(exit);
 		expect(error).toMatchObject({ reason: "body-type-mismatch" });
@@ -377,18 +360,6 @@ describe("future.strictBody: object bodies", () => {
 			"bodyType 'text' requires a plain object, an array, a string, a number, a boolean, null or a FormData body",
 		);
 		expect(sent).toEqual([]);
-	});
-
-	it.each([
-		["a Blob", () => new Blob([MARKER]), "{}"],
-		["a Date", () => new Date(0), '"1970-01-01T00:00:00.000Z"'],
-		["a Map", () => new Map([["note", MARKER]]), "{}"],
-		["a class instance", () => new Order(), `{"id":7,"note":"${MARKER}"}`],
-	] as const)("encodes %s as JSON without the flag", async (_label, body, text) => {
-		const { exit, sent } = await send("POST", body(), {});
-
-		expectSucceeded(exit);
-		expect(sent[0]?.text).toBe(text);
 	});
 
 	it.each([
@@ -407,7 +378,7 @@ describe("future.strictBody: object bodies", () => {
 		["an array from another realm", () => runInNewContext("[1, 2]") as object, "[1,2]"],
 		["a Proxy of a plain object", () => new Proxy({ id: 7 }, {}), '{"id":7}'],
 	] as const)("sends %s as JSON", async (_label, body, text) => {
-		const { exit, sent } = await send("POST", body(), { future: ON });
+		const { exit, sent } = await send("POST", body(), {});
 
 		expectSucceeded(exit);
 		expect(sent[0]).toMatchObject({ text, contentType: JSON_TYPE });
@@ -418,7 +389,7 @@ describe("future.strictBody: object bodies", () => {
 		["a number", 7, "7"],
 		["a boolean", false, "false"],
 	] as const)("sends %s as JSON", async (_label, body, text) => {
-		const { exit, sent } = await send("PATCH", body, { future: ON });
+		const { exit, sent } = await send("PATCH", body, {});
 
 		expectSucceeded(exit);
 		expect(sent[0]).toMatchObject({ text, contentType: JSON_TYPE });
@@ -429,7 +400,7 @@ describe("future.strictBody: object bodies", () => {
 		["raw", () => new TextEncoder().encode("bytes"), "bytes"],
 		["urlencoded", () => new URLSearchParams({ a: "1" }), "a=1"],
 	] as const)('sends a body bodyType "%s" says how to send', async (bodyType, body, text) => {
-		const { exit, sent } = await send("POST", body(), { bodyType, future: ON });
+		const { exit, sent } = await send("POST", body(), { bodyType });
 
 		expectSucceeded(exit);
 		expect(sent[0]?.text).toBe(text);
@@ -441,7 +412,7 @@ describe("future.strictBody: object bodies", () => {
 		const form = new FormData();
 		form.append("id", "7");
 
-		const { exit, sent } = await send("POST", form, { bodyType, future: ON });
+		const { exit, sent } = await send("POST", form, { bodyType });
 
 		expectSucceeded(exit);
 		expect(sent[0]?.contentType).toMatch(/^multipart\/form-data; boundary=/);
@@ -461,7 +432,6 @@ describe("future.strictBody: object bodies", () => {
 
 			const { exit, sent } = await send("POST", proxy, {
 				bodyType,
-				future: ON,
 				onError: (error) => errors.push(error),
 			});
 
@@ -479,7 +449,7 @@ describe("future.strictBody: object bodies", () => {
 		["a symbol", "json", () => Symbol(MARKER)],
 		["a symbol", "text", () => Symbol(MARKER)],
 	] as const)('refuses %s with bodyType "%s"', async (_label, bodyType, body) => {
-		const { exit, sent } = await send("POST", body(), { bodyType, future: ON });
+		const { exit, sent } = await send("POST", body(), { bodyType });
 
 		const error = failureOf(exit);
 		expect(error).toMatchObject({ kind: "rejected", reason: "body-type-mismatch", attempt: 1 });
@@ -490,18 +460,10 @@ describe("future.strictBody: object bodies", () => {
 		expect(sent).toEqual([]);
 	});
 
-	it('sends a function body\'s source with bodyType "text" without the flag', async () => {
-		const { exit, sent } = await send("POST", () => MARKER, { bodyType: "text" });
-
-		expectSucceeded(exit);
-		// Its source text, not its result.
-		expect(sent[0]?.text).toMatch(/=>\s*MARKER/);
-	});
-
 	it("refuses a FormData look-alike that instanceof does not recognise (a polyfill, another realm's)", async () => {
 		const formLike = runInNewContext("new (class FormData { append() {} })()") as object;
 
-		const { exit, sent } = await send("POST", formLike, { future: ON });
+		const { exit, sent } = await send("POST", formLike, {});
 
 		expect(failureOf(exit)).toMatchObject({ reason: "body-type-mismatch" });
 		expect(sent).toEqual([]);
@@ -525,7 +487,7 @@ describe("future.strictBody: object bodies", () => {
 				},
 			});
 
-			const { exit, sent } = await send("POST", body, { bodyType, future: ON });
+			const { exit, sent } = await send("POST", body, { bodyType });
 
 			const error = failureOf(exit);
 			expect(error).toMatchObject({ kind: "rejected", reason: "body-encoding", attempt: 1 });
@@ -547,13 +509,7 @@ describe("future.strictBody: object bodies", () => {
 			},
 		);
 
-		const encoded = encodeRequest(
-			"POST",
-			"https://api.test/x",
-			body as EncodableBody,
-			"json",
-			true,
-		);
+		const encoded = encodeRequest("POST", "https://api.test/x", body as EncodableBody, "json");
 
 		expect(encoded._tag).toBe("Encoded");
 		// One read decides it; the encoder uses that decision rather than reading again.
@@ -574,13 +530,7 @@ describe("future.strictBody: object bodies", () => {
 			},
 		);
 
-		const encoded = encodeRequest(
-			"POST",
-			"https://api.test/x",
-			body as EncodableBody,
-			"json",
-			true,
-		);
+		const encoded = encodeRequest("POST", "https://api.test/x", body as EncodableBody, "json");
 
 		expect(encoded._tag).toBe("Encoded");
 		expect(reads).toBe(1);
@@ -600,7 +550,6 @@ describe("future.strictBody: object bodies", () => {
 			"https://api.test/x",
 			body as unknown as EncodableBody,
 			"json",
-			true,
 		);
 
 		// One decision: the check said FormData, so the body goes as one and is never
@@ -617,7 +566,7 @@ describe("future.strictBody: object bodies", () => {
 		Object.setPrototypeOf(form, intermediate);
 
 		expect(form instanceof FormData).toBe(true);
-		const encoded = encodeRequest("POST", "https://api.test/x", form, "json", true);
+		const encoded = encodeRequest("POST", "https://api.test/x", form, "json");
 
 		expect(encoded._tag === "Encoded" ? encoded.request.body._tag : encoded._tag).toBe("FormData");
 	});
@@ -627,20 +576,20 @@ describe("future.strictBody: object bodies", () => {
 		const form = new Form();
 		form.set("note", "kept");
 
-		const encoded = encodeRequest("POST", "https://api.test/x", form, "json", true);
+		const encoded = encodeRequest("POST", "https://api.test/x", form, "json");
 
 		expect(encoded._tag).toBe("Encoded");
 		expect(encoded._tag === "Encoded" ? encoded.request.body._tag : undefined).toBe("FormData");
 	});
 
 	it.each([
-		["an object", "json", () => ({ id: 7 }), '{"id":7}'],
-		["an object", "text", () => ({ id: 7 }), '{"id":7}'],
-		["an array", "json", () => [1, 2], "[1,2]"],
-		["an array", "text", () => [1, 2], "[1,2]"],
+		["an object", "json", () => ({ id: 7 })],
+		["an object", "text", () => ({ id: 7 })],
+		["an array", "json", () => [1, 2]],
+		["an array", "text", () => [1, 2]],
 	] as const)(
 		'refuses %s whose prototype cannot be read with bodyType "%s", rather than sending it unchecked',
-		async (_label, bodyType, target, sentWithoutFlag) => {
+		async (_label, bodyType, target) => {
 			const trapError = new Error("no prototype for you");
 			const body = new Proxy(target(), {
 				getPrototypeOf: () => {
@@ -648,27 +597,20 @@ describe("future.strictBody: object bodies", () => {
 				},
 			});
 
-			const on = await send("POST", body, { bodyType, future: ON });
-			const off = await send("POST", body, { bodyType });
+			const { exit, sent } = await send("POST", body, { bodyType });
 
-			const error = failureOf(on.exit);
+			const error = failureOf(exit);
 			expect(error).toMatchObject({ kind: "rejected", reason: "body-encoding", attempt: 1 });
 			expect(error.message).toBe(
 				`Failed to serialize request body as ${bodyType === "json" ? "JSON" : "text"}`,
 			);
 			expect(error.cause).toBe(trapError);
-			expect(on.sent).toEqual([]);
-			expectSucceeded(off.exit);
-			expect(off.sent[0]?.text).toBe(sentWithoutFlag);
+			expect(sent).toEqual([]);
 		},
 	);
 
 	it("checks only the body itself, not the values inside it", async () => {
-		const { exit, sent } = await send(
-			"POST",
-			{ file: new Blob(["x"]), when: new Date(0) },
-			{ future: ON },
-		);
+		const { exit, sent } = await send("POST", { file: new Blob(["x"]), when: new Date(0) }, {});
 
 		expectSucceeded(exit);
 		expect(sent[0]?.text).toBe('{"file":{},"when":"1970-01-01T00:00:00.000Z"}');
@@ -682,10 +624,10 @@ describe("future.strictBody: object bodies", () => {
 const redirect = (status: number) => () =>
 	new Response(null, { status, headers: { location: "https://api.test/moved" } });
 
-/** A host list makes the fetcher follow redirects itself, so each hop reaches `fetch`. */
-const FOLLOWING: FetcherOptions<unknown> = { allowedHosts: ["api.test"], future: ON };
+/** A host list, so each hop the fetcher follows is checked as well as sent. */
+const FOLLOWING: FetcherOptions<unknown> = { allowedHosts: ["api.test"] };
 
-describe("future.strictBody: redirects", () => {
+describe("body rules: redirects", () => {
 	it.each([301, 302, 307, 308])("sends a DELETE body again at a %i hop", async (status) => {
 		const { exit, sent } = await send("DELETE", { id: 7 }, FOLLOWING, [redirect(status)]);
 
@@ -712,7 +654,7 @@ describe("future.strictBody: redirects", () => {
 
 //#endregion
 
-describe("future.strictBody: a DELETE body over a real connection", () => {
+describe("body rules: a DELETE body over a real connection", () => {
 	let server: Server;
 	let base = "";
 	const received: Array<{ method: string | undefined; url: string | undefined; body: string }> = [];
@@ -756,7 +698,7 @@ describe("future.strictBody: a DELETE body over a real connection", () => {
 							FetcherError | FetcherValidationError,
 							HttpClient.HttpClient
 						>
-					)(`${base}/start`, "DELETE", { future: ON }, undefined, { id: 7 }),
+					)(`${base}/start`, "DELETE", {}, undefined, { id: 7 }),
 					FetchHttpClient.layer,
 				),
 			),
@@ -772,22 +714,18 @@ describe("future.strictBody: a DELETE body over a real connection", () => {
 
 //#endregion
 
-//#region With other flags and options
+//#region With other options
 
-describe("future.strictBody: with other flags", () => {
-	it("refuses a GET body body-free under bodyFreeMessages", async () => {
-		const { exit } = await send(
-			"GET",
-			{ note: MARKER },
-			{ future: { ...ON, bodyFreeMessages: true } },
-		);
+describe("body rules: with other options", () => {
+	it("refuses a GET body body-free", async () => {
+		const { exit } = await send("GET", { note: MARKER }, {});
 
 		const error = failureOf(exit);
 		expect(error.reason).toBe("body-not-allowed");
 		expect(JSON.stringify(error)).toBe(JSON.stringify(error.toSafeJSON()));
 	});
 
-	it("hands the refusal to onError once under terminalOnError", async () => {
+	it("hands the refusal to onError once", async () => {
 		const errors: unknown[] = [];
 
 		const { exit } = await send(
@@ -795,7 +733,6 @@ describe("future.strictBody: with other flags", () => {
 			{ note: MARKER },
 			{
 				retries: 2,
-				future: { ...ON, terminalOnError: true },
 				onError: (error) => errors.push(error),
 			},
 		);
@@ -816,7 +753,6 @@ describe("future.strictBody: with other flags", () => {
 					asked += 1;
 					return true;
 				},
-				future: ON,
 			},
 		);
 
@@ -828,51 +764,11 @@ describe("future.strictBody: with other flags", () => {
 
 //#endregion
 
-//#region Option validation
-
-describe("future.strictBody: option validation", () => {
-	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }';
-
-	it.each([
-		["yes", "string"],
-		[1, "number"],
-		[null, "null"],
-		[[], "array"],
-		[{}, "object"],
-	] as const)("refuses strictBody: %o as %s", async (value, got) => {
-		const { exit, sent } = await send(
-			"POST",
-			{ id: 7 },
-			{
-				future: { strictBody: value } as unknown as FetcherOptions<unknown>["future"],
-			},
-		);
-
-		const error = failureOf(exit);
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
-		expect(error.message).toBe(`${expected}, got { strictBody: ${got} }`);
-		expect(sent).toEqual([]);
-	});
-
-	it("accepts false and undefined, which keep today's rules", async () => {
-		const off = await send("GET", { id: 7 }, { future: { strictBody: false } });
-		const unset = await send("GET", { id: 7 }, { future: { strictBody: undefined } });
-
-		expectSucceeded(off.exit);
-		expect(off.sent[0]?.text).toBe("");
-		expectSucceeded(unset.exit);
-		expect(unset.sent[0]?.text).toBe("");
-	});
-});
-
-//#endregion
-
 //#region A realm whose Object.prototype.constructor was changed
 
-describe("future.strictBody: a realm whose Object.prototype.constructor was changed", () => {
+describe("body rules: a realm whose Object.prototype.constructor was changed", () => {
 	const encode = (body: object) =>
-		encodeRequest("POST", "https://api.test/x", body as EncodableBody, "json", true);
+		encodeRequest("POST", "https://api.test/x", body as EncodableBody, "json");
 
 	/** Runs `body` with this realm's `Object.prototype.constructor` set by `change`, then restores it. */
 	const withConstructor = <A>(change: () => void, body: () => A): A => {

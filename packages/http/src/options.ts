@@ -404,17 +404,9 @@ export const resolveTracing = (options: {
 };
 
 /**
- * `FetcherOptions.future` as the call reads it: every flag, on or off. Typed
- * from {@link FutureOptions}, so a flag added there must be read here.
- *
- * @internal
- */
-export type ResolvedFuture = { readonly [Flag in keyof Required<FutureOptions>]: boolean };
-
-/**
- * The defaults `future.boundedDefaults` gives the options it bounds, each used
- * only when the option is left unset: 10 MiB for a `2xx` body, 64 KiB for an
- * error body, full jitter, and a 30-second cap on the computed backoff.
+ * The defaults of the options that bound a call, each used only when the option
+ * is left unset: 10 MiB for a `2xx` body, 64 KiB for an error body, full
+ * jitter, and a 30-second cap on the computed backoff.
  *
  * @internal
  */
@@ -426,8 +418,8 @@ export const BOUNDED_DEFAULTS = Object.freeze({
 } as const);
 
 /**
- * Under `future.boundedDefaults`, refuses `retries: Infinity` without a finite
- * `deadline` (`deadline: Infinity` is no deadline), which could retry forever.
+ * Refuses `retries: Infinity` without a finite `deadline` (`deadline: Infinity`
+ * is no deadline), which could retry forever.
  *
  * @returns The `invalid-option` message, or `undefined` when the call is
  *   bounded.
@@ -439,28 +431,16 @@ export const findUnboundedRetries = (options: {
 }): string | undefined =>
 	options.retries === Number.POSITIVE_INFINITY &&
 	!(typeof options.deadline === "number" && Number.isFinite(options.deadline))
-		? 'Invalid option "retries": Infinity needs a finite "deadline" under future.boundedDefaults'
+		? 'Invalid option "retries": Infinity needs a finite "deadline"'
 		: undefined;
 
-/** Every flag off: the option left out, or an empty object. */
-const FUTURE_OFF: ResolvedFuture = Object.freeze({
-	strictRetry: false,
-	terminalOnError: false,
-	bodyFreeMessages: false,
-	strictBody: false,
-	boundedDefaults: false,
-	checkedRedirects: false,
-	strictUrls: false,
-});
-
 /**
- * The keys `FetcherOptions.future` accepts, in the order its message lists them.
- * A flag missing here is refused as unknown; one missing from
- * {@link resolveFuture}'s result is a type error.
+ * The keys the deprecated `FetcherOptions.future` accepts, in the order its
+ * message lists them. Each was a 3.x opt-in to what 4.0 always does.
  *
  * @internal
  */
-export const FUTURE_FLAGS: ReadonlyArray<keyof ResolvedFuture> = Object.freeze([
+export const FUTURE_FLAGS: ReadonlyArray<keyof FutureOptions> = Object.freeze([
 	"strictRetry",
 	"terminalOnError",
 	"bodyFreeMessages",
@@ -480,24 +460,24 @@ export const showKind = (value: unknown): string =>
 
 /**
  * Reads one flag of `future` once, inside a guard: a getter that throws is an
- * invalid option, not a defect; anything but a boolean or `undefined` is
- * refused.
+ * invalid option, not a defect. `true` and `undefined` are accepted, since 4.0
+ * always applies the flag; `false` asks for behaviour that no longer exists and
+ * is refused, as is anything else.
  */
-const readFlag = (
-	future: object,
-	flag: keyof ResolvedFuture,
-	expected: string,
-):
-	| { readonly ok: true; readonly on: boolean }
-	| { readonly ok: false; readonly message: string } => {
+const readFlag = (future: object, flag: keyof FutureOptions, expected: string): FutureCheck => {
 	let value: unknown;
 	try {
 		value = Reflect.get(future, flag);
 	} catch {
 		return { ok: false, message: `${expected}, got an object whose ${flag} cannot be read` };
 	}
-	if (value === undefined) return { ok: true, on: false };
-	if (typeof value === "boolean") return { ok: true, on: value };
+	if (value === undefined || value === true) return FUTURE_ACCEPTED;
+	if (value === false) {
+		return {
+			ok: false,
+			message: `Invalid option "future": future.${flag} cannot be turned off; 4.0 always applies it, so remove the option`,
+		};
+	}
 	return { ok: false, message: `${expected}, got { ${flag}: ${showKind(value)} }` };
 };
 
@@ -587,26 +567,29 @@ export const readRedactedQueryParams = (options: {
 	return { ok: true, names: Object.freeze(names) };
 };
 
+/** {@link checkFuture}'s result. */
+export type FutureCheck = { readonly ok: true } | { readonly ok: false; readonly message: string };
+
+const FUTURE_ACCEPTED: FutureCheck = Object.freeze({ ok: true });
+
 /**
- * Checks the `future` option and reads each flag once, inside a guard, as
- * {@link resolveTracing} does for `tracing`: a getter that throws (on the option
- * or on a flag) or a revoked `Proxy` is an invalid option rather than a defect,
- * and a later read that answers differently cannot switch a flag mid-call.
+ * Checks the deprecated `future` option. Every flag it held is what 4.0 always
+ * does, so an absent option, an empty object and flags set to `true` change
+ * nothing. A flag set to `false` is refused: the 3.x behaviour it asks for is
+ * gone, and ignoring it would change what the call does without a word.
  *
- * An unknown key, own or inherited, is refused rather than ignored: a misspelt
- * `strictRetries: true` would otherwise leave today's behaviour in place (see
- * {@link findUnknownKey}). A refused value is named by its type, never quoted.
+ * Each flag is read once, inside a guard, as {@link resolveTracing} does for
+ * `tracing`: a getter that throws (on the option or on a flag) or a revoked
+ * `Proxy` is an invalid option rather than a defect. An unknown key, own or
+ * inherited, is refused rather than ignored (see {@link findUnknownKey}). A
+ * refused value is named by its type, never quoted.
  *
- * @param options - The call's options; a missing `future` turns every flag off.
- * @returns Every flag, on or off, or a message naming the option, what it
+ * @param options - The call's options.
+ * @returns Whether the option is acceptable, or a message naming it, what it
  *   accepts and what it got.
  */
-export const resolveFuture = (options: {
-	readonly future?: unknown;
-}):
-	| { readonly ok: true; readonly future: ResolvedFuture }
-	| { readonly ok: false; readonly message: string } => {
-	const accepted = FUTURE_FLAGS.map((flag) => `${flag}?: boolean`).join("; ");
+export const checkFuture = (options: { readonly future?: unknown }): FutureCheck => {
+	const accepted = FUTURE_FLAGS.map((flag) => `${flag}?: true`).join("; ");
 	const expected = `Invalid option "future": expected { ${accepted} }`;
 	let value: unknown;
 	try {
@@ -614,7 +597,7 @@ export const resolveFuture = (options: {
 	} catch {
 		return { ok: false, message: `${expected}, got a value that cannot be read` };
 	}
-	if (value === undefined) return { ok: true, future: FUTURE_OFF };
+	if (value === undefined) return FUTURE_ACCEPTED;
 	if (typeof value !== "object" || value === null || isArraySafely(value)) {
 		return { ok: false, message: `${expected}, got ${showKind(value)}` };
 	}
@@ -628,32 +611,11 @@ export const resolveFuture = (options: {
 			message: `${expected}, got an object with the unknown key ${showValue(unknown.key)}`,
 		};
 	}
-	const strictRetry = readFlag(value, "strictRetry", expected);
-	if (!strictRetry.ok) return strictRetry;
-	const terminalOnError = readFlag(value, "terminalOnError", expected);
-	if (!terminalOnError.ok) return terminalOnError;
-	const bodyFreeMessages = readFlag(value, "bodyFreeMessages", expected);
-	if (!bodyFreeMessages.ok) return bodyFreeMessages;
-	const strictBody = readFlag(value, "strictBody", expected);
-	if (!strictBody.ok) return strictBody;
-	const boundedDefaults = readFlag(value, "boundedDefaults", expected);
-	if (!boundedDefaults.ok) return boundedDefaults;
-	const checkedRedirects = readFlag(value, "checkedRedirects", expected);
-	if (!checkedRedirects.ok) return checkedRedirects;
-	const strictUrls = readFlag(value, "strictUrls", expected);
-	if (!strictUrls.ok) return strictUrls;
-	return {
-		ok: true,
-		future: Object.freeze({
-			strictRetry: strictRetry.on,
-			terminalOnError: terminalOnError.on,
-			bodyFreeMessages: bodyFreeMessages.on,
-			strictBody: strictBody.on,
-			boundedDefaults: boundedDefaults.on,
-			checkedRedirects: checkedRedirects.on,
-			strictUrls: strictUrls.on,
-		}),
-	};
+	for (const flag of FUTURE_FLAGS) {
+		const checked = readFlag(value, flag, expected);
+		if (!checked.ok) return checked;
+	}
+	return FUTURE_ACCEPTED;
 };
 
 /** How a request body is sent: `FetcherOptions.bodyType` with its default applied. */

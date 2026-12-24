@@ -16,9 +16,9 @@
 
 // The `makeFetcher` merge rules carry the security policy, so they are checked
 // for any defaults and any call, not only the cases the unit tests pick: no host
-// the defaults refuse is reached, no redaction name or `future` flag in the
-// defaults is lost, and a call's headers win a clash without dropping a
-// default's other headers.
+// the defaults refuse is reached, no redaction name in the defaults is lost, a
+// call's headers win a clash without dropping a default's other headers, and the
+// deprecated `future` option refuses a flag turned off on either side.
 
 import { Effect, Exit, Layer } from "effect";
 import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -26,7 +26,7 @@ import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { compileDefaults, mergeDefaults } from "../src/defaults.js";
 import { FetcherError, type FutureOptions, type HostPattern, makeFetcher } from "../src/index.js";
-import { FUTURE_FLAGS, readOnce, resolveFuture } from "../src/options.js";
+import { checkFuture, FUTURE_FLAGS, readOnce } from "../src/options.js";
 
 //#region Helpers
 
@@ -200,30 +200,39 @@ describe("makeFetcher redaction, for any defaults and call", () => {
 
 //#region future
 
-const futureOptions = fc.record(
+/** A `future` as a JavaScript caller can write it: any flag on, off or absent. */
+type AnyFuture = { readonly [Flag in keyof FutureOptions]?: boolean };
+
+const futureOptions: fc.Arbitrary<AnyFuture> = fc.record(
 	Object.fromEntries(FUTURE_FLAGS.map((flag) => [flag, fc.boolean()])) as {
 		readonly [Flag in keyof Required<FutureOptions>]: fc.Arbitrary<boolean>;
 	},
 	{ requiredKeys: [] },
 );
 
+/** Whether `future` turns a flag off, which 4.0 refuses. */
+const turnsOff = (future: AnyFuture | undefined): boolean =>
+	future !== undefined && FUTURE_FLAGS.some((flag) => future[flag] === false);
+
 describe("makeFetcher future, for any defaults and call", () => {
-	it("turns a flag on when either side does, and never off", () => {
+	it("accepts flags turned on, which change nothing, and refuses one turned off on either side", () => {
 		fc.assert(
 			fc.property(
 				fc.option(futureOptions, { nil: undefined }),
 				fc.option(futureOptions, { nil: undefined }),
 				(fromDefaults, fromCall) => {
+					if (turnsOff(fromDefaults)) {
+						expect(() => compileDefaults({ future: fromDefaults })).toThrow(
+							/cannot be turned off; 4\.0 always applies it/,
+						);
+						return;
+					}
 					const client = compileDefaults({ future: fromDefaults });
 					const { options } = mergeDefaults(readOnce({ future: fromCall }).options, client);
-					const merged = resolveFuture(options);
-					if (!merged.ok) throw new Error(merged.message);
+					const checked = checkFuture(options);
 
-					for (const flag of FUTURE_FLAGS) {
-						expect(merged.future[flag]).toBe(
-							fromDefaults?.[flag] === true || fromCall?.[flag] === true,
-						);
-					}
+					expect(checked.ok).toBe(!turnsOff(fromCall));
+					if (!checked.ok) expect(checked.message).toMatch(/cannot be turned off/);
 				},
 			),
 			{ numRuns: RUNS },
