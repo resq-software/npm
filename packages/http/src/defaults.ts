@@ -46,6 +46,7 @@ import {
 	resolveTracing,
 	resolveValidationMode,
 } from "./options.js";
+import { findInvalidRetryBudget } from "./retry-budget.js";
 import type { FetcherOptions } from "./types.js";
 import { compileOriginHeaders, resolveBaseUrl } from "./url.js";
 
@@ -339,6 +340,7 @@ const CHECKS: { readonly [Name in DefaultName]: (value: unknown) => unknown } = 
 	maxRedirects: checkedTogether,
 	retryJitter: (value) => keepUnless(findInvalidJitter(value), value),
 	signal: (value) => keepUnless(findInvalidSignal(value), value),
+	retryBudget: (value) => keepUnless(findInvalidRetryBudget(value), value),
 	// Checked as functions even where a call's are not (outside
 	// `future.terminalOnError`): a default that is not one would fail every call.
 	retryOn: (value) => keepUnless(findInvalidHook("retryOn", value), value),

@@ -69,6 +69,12 @@ export {
 	putResponse,
 } from "./response-verbs.js";
 export { DEFAULT_RETRY_STATUSES } from "./retry.js";
+export {
+	type RetryBudget,
+	type RetryBudgetFields,
+	type RetryBudgetOptions,
+	retryBudget,
+} from "./retry-budget.js";
 export { createApiResponseSchema, createPaginatedSchema } from "./schemas.js";
 export type {
 	AttemptErrorContext,

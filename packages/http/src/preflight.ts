@@ -48,6 +48,7 @@ import {
 	resolveValidationMode,
 	type ValidationMode,
 } from "./options.js";
+import { findInvalidRetryBudget } from "./retry-budget.js";
 import { hasPageContext } from "./runtime.js";
 import type { FetcherOptions, QueryParams } from "./types.js";
 import {
@@ -77,6 +78,7 @@ export type PreflightOptions = Pick<
 	| "retryDelay"
 	| "retryJitter"
 	| "maxRetryDelay"
+	| "retryBudget"
 	| "timeout"
 	| "deadline"
 	| "maxRetryAfter"
@@ -279,6 +281,7 @@ const checkPreflight = (
 	const invalidOption =
 		findInvalidJitter(retryJitter) ??
 		findInvalidSignal(options.signal) ??
+		findInvalidRetryBudget(options.retryBudget) ??
 		findInvalidHook("onAttemptError", options.onAttemptError) ??
 		findInvalidHook("onRetry", options.onRetry) ??
 		findInvalidHook("onAttempt", options.onAttempt) ??

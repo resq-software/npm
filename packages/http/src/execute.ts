@@ -117,6 +117,8 @@ export const executeFetch = <T>(
 		headers = {},
 		schema,
 		signal,
+		// Pre-flight accepted it: a budget made by `retryBudget`, or unset.
+		retryBudget,
 	} = options;
 	const {
 		target,
@@ -354,6 +356,7 @@ export const executeFetch = <T>(
 						? {}
 						: { onAttempt: (attempt: number) => onAttempt({ attempt, method, url: safeUrl }) }),
 					...(progress === undefined ? {} : { progress }),
+					...(retryBudget === undefined ? {} : { budget: retryBudget }),
 					// Under `future.terminalOnError` the run calls `onError` itself, as a
 					// hook bounded by the deadline and the signal.
 					...(future.terminalOnError && onError !== undefined ? { onError } : {}),

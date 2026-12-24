@@ -76,6 +76,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `retryDelay` | `number` | `1000` | Base delay between retries (exponential backoff); must be finite |
 | `maxRetryDelay` | `number` | `Infinity` (`30000` under `future.boundedDefaults`) | Most milliseconds the computed backoff may reach; never applied to `Retry-After` |
 | `retryJitter` | `"none" \| "full"` | `"none"` (`"full"` under `future.boundedDefaults`) | `"full"` waits a random share of the capped backoff, drawn from Effect's `Random` |
+| `retryBudget` | `RetryBudget` | -- | A token bucket from `retryBudget()`, shared by every call given it: each retry takes a token, and a retry with none left is vetoed (see [Retry budget](#retry-budget)) |
 | `retryOn` | `(context: RetryContext) => boolean` | -- | Replaces the built-in retry rule; receives its verdict as `retryableByDefault` (see [Retry Behavior](#retry-behavior)) |
 | `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers, body and redirects; `Infinity` for none |
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
@@ -175,6 +176,7 @@ Each retry starts the redirect chain again from the original URL. The hop limit 
 - **`DEFAULT_RETRY_STATUSES`** lists the statuses 4.0's built-in rule will retry: `408`, `429`, `500`, `502`, `503` and `504` (it is frozen). Today's rule is wider (every `5xx`, for one), so use it in `retryOn` to adopt the 4.0 statuses now, or to extend them without copying, as for a CDN that answers `521`: `const statuses = [...DEFAULT_RETRY_STATUSES, 521];` then `retryOn: ({ status, retryableByDefault }) => status === undefined || status < 400 ? retryableByDefault : statuses.includes(status)`. Checking `status < 400` keeps today's verdict for failures that are not error statuses: a network error or timeout with no status, and a `2xx` body that could not be read (status `200`), which 4.0 also retries.
 - A timeout that fires while a `429`/`503` body is still arriving keeps the response's `status` and `Retry-After`, so the next wait still honours it.
 - An aborted call (`signal`) is final: it is never retried and never reaches `retryOn`.
+- **A retry budget limits retries across calls.** `retryBudget` can veto a retry the rules above allow, never add one (see [Retry budget](#retry-budget)).
 - A `2xx` body over `maxResponseBytes` (`too-large`) is final too. A non-2xx body cut at `maxErrorBodyBytes` is still the status failure, retried by the rules above.
 - Set `deadline` to bound total wall-clock time across all attempts and retry waits. When the next wait (backoff or `Retry-After`) would end at or after the deadline, the fetcher fails right away rather than sleeping until it. The resulting `FetcherError` has the message `Request exceeded deadline`, carries the **last real failure's** `status`, `responseData`, `bodyExcerpt` and `retryAfterMs`, and exposes that failure as `error.cause`. A first attempt that hangs is cut off at the deadline (`status` is then absent).
 
@@ -201,6 +203,24 @@ const program = get("https://api.example.com/items", {
 - **When they do not fire.** A call rejected before its first attempt (a pre-flight rejection or a body that cannot be encoded) reaches neither hook. Nor does an attempt that the `deadline` or the `signal` cuts off, since it did not fail on its own. `onError` still reports those calls. An attempt that the host lists refuse at the send step (a custom client that retargets the request to a blocked host, or a refused redirect) has begun, so it does reach `onAttemptError`, with a `rejected` error, though nothing was sent. If `retryOn` throws, `onAttemptError` sees the attempt's failure (`willRetry: false`) and the call then ends with that exception as a defect, as before, unless `future.terminalOnError` is set, which isolates the throw like a hook's.
 - **They observe only.** They cannot change the request, the retries or the outcome. Each may return nothing, a promise or an Effect that needs no services (`FetcherHookResult`), and the call waits for it before going on, unlike `onError`, which is never awaited (except under `future.terminalOnError`, where it follows these rules too). Any other return value is a type error, so a one-expression hook whose expression has a value (`() => counter++`) needs braces: `() => { counter++; }`. Their time counts against `deadline`, not `timeout`: once they finish, a wait that no longer fits fails at once with the `deadline` error. The deadline and the signal still end them, and the call does not wait for a hook it ends: the hook is interrupted in the background, where an Effect marked uninterruptible runs on until it finishes. If a hook throws, rejects or fails, the call carries on as if it had returned. The package span records the hook's name under `resq.http.hook_failed` (the last one to fail) and in one `resq.http.hook_failed` event per failure (attribute `resq.http.hook`), never the failure itself. An interruption inside a hook still ends the call.
 - The errors they receive have redacted URLs, but their messages and `responseData` can still quote the response body, as `onError`'s can (see [Logging errors](#logging-errors)), unless `future.bodyFreeMessages` is set: their messages and serialised form then hold none.
+
+### Retry budget
+
+Retries carry one call through a blip, but when a service is struggling, every client retrying at once multiplies its load. A retry budget caps the retries of every call that shares it: a token bucket that each retry draws from and that calls the service answered properly refill.
+
+```typescript
+import { makeFetcher, retryBudget } from "@resq-systems/http";
+
+const budget = retryBudget({ ratio: 0.1, initial: 10, max: 100 }); // the defaults
+const api = makeFetcher({ retries: 3, retryBudget: budget });
+```
+
+- **A retry takes one token.** The budget is asked after the retry decision (`retryOn`, `maxRetryAfter` and the deadline check), before `onAttemptError`. With less than one token left, the retry is vetoed: `onAttemptError` sees `willRetry: false`, `onRetry` does not run, the call fails with that attempt's own error, and the span gets `resq.http.retry_budget_exhausted: true`. A budget only removes retries: `retries` still bounds every call, and `retryOn` cannot override a veto.
+- **A call earns `ratio` tokens**, up to `max`, when it succeeds or fails with an answer the service gave properly: a status the built-in rule does not retry (a `404`, say), or a `2xx` body that was not JSON or did not match the schema. A call that ends with a `429` or a `5xx` (under `future.strictRetry`, a status in `DEFAULT_RETRY_STATUSES`), with no answer, refused (at a redirect hop, say), at the deadline, by the signal or by an interruption earns nothing. The earning is settled once the call has its outcome (and, under `future.terminalOnError`, once its `onError` has run), before `onSettled`, so a call interrupted while that hook runs earns nothing. With the defaults, that allows one retry per ten such calls, on top of the 10 tokens a budget starts with. Fractions are kept exactly, and a count within a billionth of a whole token pays for a retry, so ten earnings of `0.1` make one.
+- **A token comes back when its retry never sends**: when the deadline or the signal ends the call, or the caller interrupts it, during the hooks or the wait before the retry or during the retry's own `onAttempt`, or when the hooks took so long that the wait no longer fits in the deadline. Once the retry's attempt starts its send, its token is spent.
+- In a test, 40 concurrent calls with `retries: 3` against a service that always answers `503` sent 160 requests without a budget, 45 with `retryBudget({ initial: 5, max: 10 })` and 50 with the defaults.
+- `budget.tokens` reads the tokens left, for metrics. A budget's state lives in this process, in an Effect `Ref`; separate processes do not share it.
+- `retryBudget()` throws a `TypeError` naming the field for a field it does not know, a value that cannot be read or is not a finite, non-negative number, or an `initial` above `max`. As an option, anything but a budget `retryBudget()` made fails pre-flight as `rejected` with reason `invalid-option`, a copy such as `{ ...budget }` included, and `makeFetcher` refuses it as a default.
 
 ### Call hooks
 
@@ -559,7 +579,7 @@ Each option merges in its own way, and a call cannot take away a default's prote
 | `future` | Per flag: either side turns a flag on, and a call cannot turn one off |
 | `signal` | Either one aborts the call, with its own reason |
 | `idempotencyKey` | A default can only be `true`, which makes a new key for every call. A call can still pass its own key |
-| Everything else, `retryOn` included | The call's value replaces the default's; leaving it unset or `undefined` keeps the default |
+| Everything else, `retryOn` and `retryBudget` included | The call's value replaces the default's; leaving it unset or `undefined` keeps the default |
 
 `schema`, `responseType` and `bodyType` type one call's result or body, and `url`, `method`, `params` and `body` are one call's request, so they are set on the call: `makeFetcher` refuses them as defaults, at compile time and at run time. It also refuses every other mistake in the defaults when the client is made: an unknown or misspelt option, a value of the wrong type, a header name that is not a token, a header value with a line break, an `Idempotency-Key` header (every call would share it), or a header name set twice in different cases. It throws a `TypeError` that names the option and never quotes a header value. The defaults are copied when the client is made, so changing the object afterwards changes nothing.
 
