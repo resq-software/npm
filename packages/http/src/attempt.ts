@@ -39,9 +39,10 @@ import {
 	bodyFreeCopy,
 	type CopyRedaction,
 	createFetcherError,
-	FetcherError,
+	type FetcherError,
 	type FetcherErrorReason,
 	type FetcherFailure,
+	isFetcherError,
 } from "./errors.js";
 import type { KeyWitness } from "./idempotency.js";
 import { redactUrlWithPatterns } from "./observability.js";
@@ -275,42 +276,25 @@ const attemptOnce = <T>(
 					: Effect.provideService(send, HttpClient.TracerDisabledWhen, disabledWhen),
 				Effect.catch(
 					(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherFailure> => {
-						// A FetcherError the client raised itself (a custom client that calls the
-						// fetcher, say) passes on as a body-free copy, and the built-in rule
-						// classifies it by its own `kind`: a nested `deadline` or `rejected`
-						// failure is final. Through `asHttpClient` it arrives inside the client's
-						// rejection. A copy, since the client's own object may quote the body, be
-						// frozen, or still be in use.
-						if (error instanceof FetcherError) return Effect.fail(passOn(error));
-						const nested = clientRejectionOf(error)?.nested;
-						if (nested !== undefined) return Effect.fail(passOn(nested));
-						// A 3xx that is not a redirect, carried past the follower.
-						const held = heldResponseOf(error);
-						if (held !== undefined) return Effect.succeed(held);
-						const refusal = redirectRefusalOf(error);
-						if (refusal !== undefined) {
-							return rejectAttempt(refusal.message, refusal.reason, undefined, undefined);
+						const failure = readClientFailure(error, passOn, plan.scrub);
+						switch (failure._tag) {
+							case "passOn":
+								return Effect.fail(failure.error);
+							case "held":
+								return Effect.succeed(failure.response);
+							case "refused":
+								return rejectAttempt(failure.message, failure.reason, undefined, undefined);
+							case "failed":
+								return Effect.flatMap(currentTraceId, (traceId) =>
+									Effect.fail(
+										createFetcherError(failure.message, safeUrl, undefined, undefined, attempt, {
+											traceId,
+											kind: failure.kind,
+											reason: failure.reason,
+										}),
+									),
+								);
 						}
-
-						// A client provided through `asHttpClient` is described by its marker,
-						// as a client provided with a cast is by its own error's message.
-						const described = clientRejectionOf(error)?.message;
-						const reason = transportReason(error);
-						// A failure of the client itself, rather than of the network, is a
-						// final refusal.
-						const kind = reason !== "network" ? "rejected" : "transport";
-						return Effect.flatMap(currentTraceId, (traceId) =>
-							Effect.fail(
-								createFetcherError(
-									plan.scrub(described ?? (error instanceof Error ? error.message : String(error))),
-									safeUrl,
-									undefined,
-									undefined,
-									attempt,
-									{ traceId, kind, reason },
-								),
-							),
-						);
 					},
 				),
 				Effect.flatMap((response) =>
@@ -428,6 +412,75 @@ const responseOrigin = (
 	if (web?.redirected === true) return { finalUrl, redirected: true };
 	const handed = seen.last === undefined ? undefined : sentUrl(seen.last);
 	return { finalUrl, redirected: handed !== undefined && sentUrl(response.request) !== handed };
+};
+
+/** How an attempt ends once its client failed, as {@link readClientFailure} reads it. */
+type ClientFailure =
+	| { readonly _tag: "passOn"; readonly error: FetcherFailure }
+	| { readonly _tag: "held"; readonly response: HttpClientResponse.HttpClientResponse }
+	| { readonly _tag: "refused"; readonly message: string; readonly reason: FetcherErrorReason }
+	| {
+			readonly _tag: "failed";
+			readonly message: string;
+			readonly kind: "rejected" | "transport";
+			readonly reason: Extract<FetcherErrorReason, "network" | ClientRejectionReason>;
+	  };
+
+/** The message of a client failure whose value could not be read. */
+const UNREADABLE_CLIENT_FAILURE = "The client failed with a value that could not be read";
+
+/**
+ * What the value a client failed with means for the attempt. Every read of it
+ * happens here, at once, so a value that throws when read (a `Proxy` whose
+ * traps throw, a getter that throws, a `FetcherError` whose fields do) ends the
+ * attempt as a final `client-error` rejection with a fixed message, rather than
+ * as a defect.
+ *
+ * @param passOn - Copies a `FetcherError` the client raised, as the call hands it on.
+ * @param scrub - Redacts the request URL in a message that quotes it.
+ */
+const readClientFailure = (
+	error: unknown,
+	passOn: (error: FetcherError) => FetcherFailure,
+	scrub: (message: string) => string,
+): ClientFailure => {
+	try {
+		// A FetcherError the client raised itself (a custom client that calls the
+		// fetcher, say) passes on as a body-free copy, and the built-in rule
+		// classifies it by its own `kind`: a nested `deadline` or `rejected`
+		// failure is final. Through `asHttpClient` it arrives inside the client's
+		// rejection. A copy, since the client's own object may quote the body, be
+		// frozen, or still be in use.
+		if (isFetcherError(error)) return { _tag: "passOn", error: passOn(error) };
+		const rejection = clientRejectionOf(error);
+		if (rejection?.nested !== undefined) return { _tag: "passOn", error: passOn(rejection.nested) };
+		// A 3xx that is not a redirect, carried past the follower.
+		const held = heldResponseOf(error);
+		if (held !== undefined) return { _tag: "held", response: held };
+		const refusal = redirectRefusalOf(error);
+		if (refusal !== undefined) {
+			return { _tag: "refused", message: refusal.message, reason: refusal.reason };
+		}
+		const reason = transportReason(error);
+		// A client provided through `asHttpClient` is described by its marker,
+		// as a client provided with a cast is by its own error's message.
+		const message = rejection?.message ?? (error instanceof Error ? error.message : String(error));
+		return {
+			_tag: "failed",
+			message: scrub(message),
+			// A failure of the client itself, rather than of the network, is a
+			// final refusal.
+			kind: reason !== "network" ? "rejected" : "transport",
+			reason,
+		};
+	} catch {
+		return {
+			_tag: "failed",
+			message: UNREADABLE_CLIENT_FAILURE,
+			kind: "rejected",
+			reason: "client-error",
+		};
+	}
 };
 
 /**

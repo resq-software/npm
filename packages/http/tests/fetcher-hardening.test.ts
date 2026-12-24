@@ -32,6 +32,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
 	FetcherError,
 	FetcherParseError,
+	FetcherStatusError,
 	type FetcherOptions,
 	type FetcherValidationError,
 	fetcher,
@@ -1389,6 +1390,73 @@ describe("fetcher – retryOn cannot override the hard limits", () => {
 			});
 		}
 		expect(requests).toHaveLength(1);
+	});
+});
+
+describe("fetcher – a client failure it cannot read", () => {
+	const SECRET = "tenant-secret-7f3a";
+	const throwing = (): never => {
+		throw new Error(SECRET);
+	};
+	const hostile: ReadonlyArray<readonly [string, () => unknown]> = [
+		// Effect's client tests the value with `in`, which these allow, so the value
+		// reaches the fetcher, whose `instanceof` reads the prototype.
+		["a proxy whose getPrototypeOf trap throws", () => new Proxy({}, { getPrototypeOf: throwing })],
+		[
+			"an Error whose message getter throws",
+			() => Object.defineProperty(new Error("x"), "message", { get: throwing }),
+		],
+		["an object whose toString throws", () => ({ toString: throwing })],
+		[
+			"a FetcherError whose kind getter throws",
+			() =>
+				new Proxy(new FetcherStatusError("HTTP 503", "https://api.test/x", 503, undefined, 1), {
+					get: (target, key) => (key === "kind" ? throwing() : Reflect.get(target, key)),
+				}),
+		],
+	];
+
+	it.each(hostile)(
+		"fails %s as a final client-error rejection, not a defect",
+		async (_name, make) => {
+			const { requests, layer } = recordingClient(() =>
+				Effect.fail(make() as HttpClientError.HttpClientError),
+			);
+
+			const exit = await Effect.runPromiseExit(
+				Effect.provide(fetcher("https://api.test/x", "GET", { retries: 2, retryDelay: 0 }), layer),
+			);
+
+			expect(Exit.isFailure(exit)).toBe(true);
+			if (Exit.isFailure(exit)) {
+				expect(Cause.hasDies(exit.cause)).toBe(false);
+				const failed = exit.cause.reasons.find((reason) => reason._tag === "Fail");
+				const error = failed?._tag === "Fail" ? failed.error : undefined;
+				expect(error).toBeInstanceOf(FetcherError);
+				expect(error).toMatchObject({
+					kind: "rejected",
+					reason: "client-error",
+					message: "The client failed with a value that could not be read",
+				});
+				expect(JSON.stringify(error)).not.toContain(SECRET);
+			}
+			// Final: never sent again.
+			expect(requests).toHaveLength(1);
+		},
+	);
+
+	it("still reads a value it can read: a string is the message", async () => {
+		const { layer } = recordingClient(() =>
+			Effect.fail("refused by the test client" as unknown as HttpClientError.HttpClientError),
+		);
+
+		const error = await failure(fetcher("https://api.test/x", "GET"), layer);
+
+		expect(error).toMatchObject({
+			kind: "rejected",
+			reason: "client-error",
+			message: "refused by the test client",
+		});
 	});
 });
 
