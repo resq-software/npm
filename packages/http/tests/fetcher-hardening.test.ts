@@ -35,6 +35,7 @@ import {
 	type FetcherOptions,
 	type FetcherValidationError,
 	fetcher,
+	makeFetcher,
 	type RetryContext,
 } from "../src/index.js";
 
@@ -489,19 +490,123 @@ describe("fetcher – host lists on redirects", () => {
 	});
 });
 
+describe("fetcher – relative paths in a browser page", () => {
+	/** The URL each recorded request goes to, as the transport resolves it against `page`. */
+	const sentTo = (requests: ReadonlyArray<{ readonly url: string }>, page: string) =>
+		requests.map((request) => new URL(request.url, page).href);
+
+	it("joins every relative path to the page's origin, as on a server", async () => {
+		const page = "https://app.test/app/settings";
+		const { requests, layer } = recordingClient(okJson);
+		await inBrowser(page, async () => {
+			for (const input of ["api/users", "/api/users", "./x", "../x"]) {
+				await run(fetcher(input, "GET"), layer);
+			}
+		});
+		// Below the root, a path without a leading slash no longer resolves from the
+		// page's directory (/app/api/users).
+		expect(requests.map((request) => request.url)).toEqual([
+			"https://app.test/api/users",
+			"https://app.test/api/users",
+			"https://app.test/./x",
+			"https://app.test/../x",
+		]);
+		expect(sentTo(requests, page)).toEqual([
+			"https://app.test/api/users",
+			"https://app.test/api/users",
+			"https://app.test/x",
+			"https://app.test/x",
+		]);
+	});
+
+	it('keeps a relative path page-relative with baseUrl: ""', async () => {
+		const page = "https://app.test/app/settings";
+		const { requests, layer } = recordingClient(okJson);
+		await inBrowser(page, () => run(fetcher("api/users", "GET", { baseUrl: "" }), layer));
+		expect(requests[0]?.url).toBe("api/users");
+		expect(sentTo(requests, page)).toEqual(["https://app.test/app/api/users"]);
+	});
+
+	it("uses a baseUrl that is set, and the page's origin when a baseUrl function returns undefined", async () => {
+		const { requests, layer } = recordingClient(okJson);
+		await inBrowser("https://app.test/app/settings", async () => {
+			await run(fetcher("users", "GET", { baseUrl: "https://api.test/v1" }), layer);
+			await run(fetcher("users", "GET", { baseUrl: () => undefined }), layer);
+		});
+		expect(requests.map((request) => request.url)).toEqual([
+			"https://api.test/v1/users",
+			"https://app.test/users",
+		]);
+	});
+
+	it("leaves a relative path unjoined on an opaque origin, where Effect's client refuses it", async () => {
+		const page = "file:///home/user/app/index.html";
+		const { requests, layer } = recordingClient(okJson);
+		const error = await inBrowser(page, () => failure(fetcher("data.json", "GET"), layer));
+		// A file: page's origin is "null": there is no origin to join. Effect's
+		// client resolves the path against location.origin + location.pathname,
+		// which is no URL either, so the request is refused before it is sent.
+		expect(error).toMatchObject({ url: "data.json", kind: "rejected", reason: "client-error" });
+		expect(requests).toHaveLength(0);
+	});
+
+	it("leaves relative paths page-relative on an origin that is not http(s)", async () => {
+		const { requests, layer } = recordingClient(okJson);
+		vi.stubGlobal("window", {});
+		vi.stubGlobal("location", {
+			href: "chrome-extension://abcdef/popup.html",
+			origin: "chrome-extension://abcdef",
+			pathname: "/popup.html",
+		});
+		try {
+			await run(fetcher("data.json", "GET"), layer);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+		// An extension page's origin is no base URL; the call is not refused for it.
+		expect(requests[0]?.url).toBe("data.json");
+	});
+
+	it("reads the page's origin on every run, so a client follows the page", async () => {
+		const api = makeFetcher({ retries: 0 });
+		const { requests, layer } = recordingClient(okJson);
+		await inBrowser("https://one.test/", () => run(api.get("/x"), layer));
+		await inBrowser("https://two.test/", () => run(api.get("/x"), layer));
+		expect(requests.map((request) => request.url)).toEqual([
+			"https://one.test/x",
+			"https://two.test/x",
+		]);
+	});
+});
+
 describe("fetcher – relative inputs that leave the page origin (browser)", () => {
 	it.each([
 		["protocol-relative", "//evil.test/x"],
 		["backslash", "/\\evil.test/x"],
 		["triple slash", "///evil.test/x"],
-	])("applies allowedHosts to a %s path", async (_label, input) => {
+	])("keeps a %s path on the page's origin, as on a server", async (_label, input) => {
 		const { requests, layer } = recordingClient(okJson);
-		const error = await inBrowser("https://app.test/page", () =>
-			failure(fetcher(input, "GET", { allowedHosts: ["app.test"] }), layer),
+		await inBrowser("https://app.test/page", () =>
+			run(fetcher(input, "GET", { allowedHosts: ["app.test"] }), layer),
 		);
-		expect(error.message).toBe("Host 'evil.test' is not allowed");
-		expect(requests).toHaveLength(0);
+		expect(new URL(requests[0]?.url ?? "").host).toBe("app.test");
 	});
+
+	it.each([
+		["protocol-relative", "//evil.test/x"],
+		["backslash", "/\\evil.test/x"],
+		["triple slash", "///evil.test/x"],
+	])(
+		'applies allowedHosts to a %s path left page-relative by baseUrl: ""',
+		async (_label, input) => {
+			const { requests, layer } = recordingClient(okJson);
+			const error = await inBrowser("https://app.test/page", () =>
+				failure(fetcher(input, "GET", { baseUrl: "", allowedHosts: ["app.test"] }), layer),
+			);
+			expect(error.message).toBe("Host 'evil.test' is not allowed");
+			expect(requests).toHaveLength(0);
+		},
+	);
 
 	it.each([
 		["leading space", " https://evil.test/x"],
@@ -524,10 +629,11 @@ describe("fetcher – relative inputs that leave the page origin (browser)", () 
 
 	it("still exempts a plain relative path on the page origin", async () => {
 		const { requests, layer } = recordingClient(okJson);
-		await inBrowser("https://app.test/page", () =>
-			run(fetcher("/api/ok", "GET", { blockedHosts: ["app.test"] }), layer),
-		);
-		expect(requests[0]?.url).toBe("/api/ok");
+		await inBrowser("https://app.test/page", async () => {
+			await run(fetcher("/api/ok", "GET", { blockedHosts: ["app.test"] }), layer);
+			await run(fetcher("/api/ok", "GET", { baseUrl: "", blockedHosts: ["app.test"] }), layer);
+		});
+		expect(requests.map((request) => request.url)).toEqual(["https://app.test/api/ok", "/api/ok"]);
 	});
 
 	it("keeps a protocol-relative path on the base origin on the server", async () => {
@@ -1208,10 +1314,22 @@ describe("fetcher – workers (location without window)", () => {
 		expect(requests).toHaveLength(1);
 	});
 
-	it("applies host lists to a relative path that resolves off the worker's origin", async () => {
+	it("joins a relative path to the worker's origin", async () => {
+		const { requests, layer } = recordingClient(okJson);
+		await inWorker("https://app.test/js/worker.js", async () => {
+			await run(fetcher("api/x", "GET"), layer);
+			await run(fetcher("//evil.test/x", "GET", { allowedHosts: ["app.test"] }), layer);
+		});
+		expect(requests.map((request) => new URL(request.url).href)).toEqual([
+			"https://app.test/api/x",
+			"https://app.test//evil.test/x",
+		]);
+	});
+
+	it("applies host lists to a page-relative path that resolves off the worker's origin", async () => {
 		const { requests, layer } = recordingClient(okJson);
 		const error = await inWorker("https://app.test/worker.js", () =>
-			failure(fetcher("//evil.test/x", "GET", { allowedHosts: ["app.test"] }), layer),
+			failure(fetcher("//evil.test/x", "GET", { baseUrl: "", allowedHosts: ["app.test"] }), layer),
 		);
 		expect(error.message).toBe("Host 'evil.test' is not allowed");
 		expect(requests).toHaveLength(0);
