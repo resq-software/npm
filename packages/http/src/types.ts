@@ -548,8 +548,9 @@ export interface FetcherOptions<T = unknown> {
 	maxRetryAfter?: number;
 	/**
 	 * Most characters of an upstream response body kept on a {@link FetcherError}:
-	 * in a non-2xx error's `message`, and as `responseData.responseText` when a
-	 * 2xx body is not valid JSON. Longer text is cut and ends with `...`. A
+	 * in `bodyExcerpt`, and as `responseData.responseText` when a 2xx body is not
+	 * valid JSON. No `message` holds body text. Longer text is cut and ends with
+	 * `...`. A
 	 * non-negative integer, or `Infinity` to keep everything; defaults to `2000`.
 	 * Parsed JSON in `responseData` is never cut.
 	 */
@@ -572,7 +573,7 @@ export interface FetcherOptions<T = unknown> {
 	 * Most bytes of a non-2xx body the fetcher reads for the error. The reader
 	 * stops there and cancels the rest; the call still fails as the status
 	 * failure, with its status, `Retry-After` and retry rules unchanged.
-	 * `bodyExcerpt` and the message hold the text read, ending in `...`, and a
+	 * `bodyExcerpt` holds the text read, ending in `...`, and a
 	 * body cut short is not parsed, so `responseData` is absent. Bytes are counted
 	 * as for `maxResponseBytes`. A non-negative integer, or `Infinity` to read the
 	 * whole body; defaults to 64 KiB (65 536 bytes). `maxErrorBodyChars` still
@@ -741,9 +742,11 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * Encoding for a request body. Only `undefined` means no body (`null` is
-	 * sent as the JSON document `null`), and a body is sent with any method but
-	 * `GET` and `HEAD`, which refuse one (`body-not-allowed`).
+	 * Encoding for a request body. Only `undefined` means no body: `null` is
+	 * sent as the JSON document `null` (the text `null` under `"text"`), and
+	 * `"form"`, `"raw"` and `"urlencoded"` refuse it (`body-type-mismatch`). A
+	 * body is sent with any method but `GET` and `HEAD`, which refuse one
+	 * (`body-not-allowed`).
 	 *
 	 * - `"json"` (default) sends `JSON.stringify` of the body as `application/json`.
 	 * - `"text"` sends `JSON.stringify` of objects or `String(...)` of primitives
