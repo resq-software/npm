@@ -15,11 +15,10 @@
  */
 
 // `request({ method, url, body, params, ...options })` is the options-object form
-// of a call: the same run as the verbs, so the same result. It is new, so its body
-// follows 4.0's rules from the start, whatever `future.strictBody` says: only
-// `undefined` means "no body", a `GET` or `HEAD` body is refused, and a `DELETE`
-// or `OPTIONS` body is sent. `del()` and `options()` take a body as
-// `options.body`, under the same rules.
+// of a call: the same run as the verbs, so the same result, and its body follows
+// the same rules: only `undefined` means "no body", a `GET` or `HEAD` body is
+// refused, and a `DELETE` or `OPTIONS` body is sent. `del()` and `options()`
+// take a body as `options.body`.
 
 import { Effect, Exit, Schema } from "effect";
 import { FetchHttpClient, type HttpClient } from "effect/http";
@@ -195,7 +194,8 @@ describe("request(): the same run as the verbs", () => {
 			["POST", post(URL_)],
 			["DELETE", del(URL_)],
 			["OPTIONS", options(URL_)],
-			["HEAD", head(URL_)],
+			// `head()` resolves to the response; `fetcher()` gives a HEAD call's data.
+			["HEAD", fetcher(URL_, "HEAD")],
 		];
 		for (const [method, verb] of verbs) {
 			const viaVerb = valueOf((await run(verb)).exit);
@@ -285,7 +285,8 @@ describe("request(): the same run as the verbs", () => {
 		expect(viaResponse.data).toBeUndefined();
 		expect(steady(viaResponse)).toEqual(steady(viaVerb));
 		expect(valueOf((await run(request({ url: URL_, method: "HEAD" }), empty)).exit)).toBeNull();
-		expect(valueOf((await run(head(URL_), empty)).exit)).toBeNull();
+		expect(valueOf((await run(fetcher(URL_, "HEAD"), empty)).exit)).toBeNull();
+		expect(steady(valueOf((await run(head(URL_), empty)).exit))).toEqual(steady(viaVerb));
 
 		const api = makeFetcher({ baseUrl: BASE });
 		const client = valueOf(
@@ -312,7 +313,7 @@ describe("request(): the same run as the verbs", () => {
 	});
 });
 
-describe("request(): 4.0's body rules from the start", () => {
+describe("request(): body rules", () => {
 	it("sends a JSON body with POST, PUT and PATCH", async () => {
 		for (const method of ["POST", "PUT", "PATCH"] as const) {
 			const { sent } = await run(request({ url: URL_, method, body: { a: 1 } }));
@@ -321,7 +322,7 @@ describe("request(): 4.0's body rules from the start", () => {
 		}
 	});
 
-	it("sends a DELETE or OPTIONS body without future.strictBody", async () => {
+	it("sends a DELETE or OPTIONS body", async () => {
 		for (const method of ["DELETE", "OPTIONS"] as const) {
 			const { exit, sent } = await run(request({ url: URL_, method, body: { id: 1 } }));
 			expect(Exit.isSuccess(exit)).toBe(true);
@@ -331,12 +332,13 @@ describe("request(): 4.0's body rules from the start", () => {
 		}
 	});
 
-	it("sends null as the JSON document null, where post() drops it", async () => {
+	it("sends null as the JSON document null, as post() does", async () => {
 		const viaRequest = await run(request({ url: URL_, method: "POST", body: null }));
 		expect(viaRequest.sent[0]?.text).toBe("null");
 		expect(viaRequest.sent[0]?.contentType).toBe(JSON_TYPE);
 		const viaPost = await run(post(URL_, null));
-		expect(viaPost.sent[0]?.hasBody).toBe(false);
+		expect(viaPost.sent[0]?.text).toBe("null");
+		expect(viaPost.sent[0]?.contentType).toBe(JSON_TYPE);
 	});
 
 	it("sends no body when body is undefined", async () => {
@@ -402,10 +404,14 @@ describe("request(): 4.0's body rules from the start", () => {
 		expect(sent[0]?.text).toContain("value");
 	});
 
-	it("leaves fetcher()'s positional body under today's rules", async () => {
+	it("holds fetcher()'s positional body to the same rules", async () => {
 		const looseFetcher = fetcher as unknown as (...args: unknown[]) => AnyEffect;
 		const viaFetcher = await run(looseFetcher(URL_, "DELETE", {}, undefined, { a: 1 }));
-		expect(viaFetcher.sent[0]?.hasBody).toBe(false);
+		expect(viaFetcher.sent[0]?.text).toBe('{"a":1}');
+		expect(viaFetcher.sent[0]?.contentType).toBe(JSON_TYPE);
+		const refused = await run(looseFetcher(URL_, "GET", {}, undefined, { a: 1 }));
+		expect(refused.sent).toHaveLength(0);
+		expect(Exit.isFailure(refused.exit)).toBe(true);
 	});
 });
 
@@ -608,12 +614,11 @@ describe("request(): the call's own fields are checked first", () => {
 		expect(seen).toEqual([failureOf(exit)]);
 	});
 
-	it("waits for onError as a hook under future.terminalOnError", async () => {
+	it("waits for onError as a hook", async () => {
 		const order: string[] = [];
 		const { exit } = await run(
 			looseRequest({
 				url: 5,
-				future: { terminalOnError: true },
 				onError: () =>
 					Effect.sync(() => {
 						order.push("onError");

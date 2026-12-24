@@ -50,12 +50,28 @@ export type {
 	FetcherErrorReason,
 	FetcherErrorSafeJSON,
 	FetcherErrorSizeSource,
+	FetcherErrorTag,
+	FetcherFailure,
+	FetcherRequestFailure,
 	FetcherValidationErrorMetadata,
 	FetcherValidationErrorSafeJSON,
 	StatusErrorHeaderName,
 } from "./errors.js";
 export { asHttpClient, provideHttpClient } from "./client.js";
-export { FetcherError, FetcherValidationError, STATUS_ERROR_HEADERS } from "./errors.js";
+export {
+	FetcherAbortedError,
+	FetcherDeadlineError,
+	FetcherError,
+	FetcherParseError,
+	FetcherRejectedError,
+	FetcherStatusError,
+	FetcherTimeoutError,
+	FetcherTooLargeError,
+	FetcherTransportError,
+	FetcherValidationError,
+	isFetcherError,
+	STATUS_ERROR_HEADERS,
+} from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
 export { type Fetcher, makeFetcher } from "./make-fetcher.js";
 export { request, requestResponse } from "./request.js";

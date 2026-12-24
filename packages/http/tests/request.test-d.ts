@@ -29,16 +29,15 @@ import {
 	type BodyOptions,
 	del,
 	delResponse,
-	type FetcherError,
 	type FetcherRequest,
 	type FetcherResponse,
-	type FetcherValidationError,
 	get,
 	makeFetcher,
 	options,
 	optionsResponse,
 	request,
 	requestResponse,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/items";
@@ -47,7 +46,7 @@ interface User {
 	readonly name: string;
 }
 
-type Result<A> = Effect.Effect<A, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+type Result<A> = Effect.Effect<A, FetcherFailure, HttpClient.HttpClient>;
 
 describe("request(): the result", () => {
 	it("is unknown by default and the type argument when one is given", () => {

@@ -270,9 +270,10 @@ describe("onAttemptError", () => {
 	it("fires once per failed attempt, with the attempt, the retries left and whether it retries", async () => {
 		const seen = attemptErrors();
 
-		const { exit } = await run({ retries: 2, retryDelay: 100, onAttemptError: seen.hook }, [
-			unavailable,
-		]);
+		const { exit } = await run(
+			{ retries: 2, retryDelay: 100, retryJitter: "none", onAttemptError: seen.hook },
+			[unavailable],
+		);
 
 		expect(seen.contexts()).toEqual([
 			{ attempt: 1, retriesLeft: 2, willRetry: true },
@@ -290,10 +291,10 @@ describe("onAttemptError", () => {
 	it("does not fire for the attempt that succeeds", async () => {
 		const seen = attemptErrors();
 
-		const { exit } = await run({ retries: 2, retryDelay: 100, onAttemptError: seen.hook }, [
-			unavailable,
-			noContent,
-		]);
+		const { exit } = await run(
+			{ retries: 2, retryDelay: 100, retryJitter: "none", onAttemptError: seen.hook },
+			[unavailable, noContent],
+		);
 
 		expect(Exit.isSuccess(exit)).toBe(true);
 		expect(seen.contexts()).toEqual([{ attempt: 1, retriesLeft: 2, willRetry: true }]);
@@ -336,6 +337,7 @@ describe("onAttemptError", () => {
 			{
 				retries: 5,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				deadline: 1_500,
 				onAttemptError: seen.hook,
 				onRetry: retried.hook,
@@ -365,10 +367,16 @@ describe("onAttemptError", () => {
 	it("reports Infinity retries left when retries is Infinity", async () => {
 		const seen = attemptErrors();
 
-		await run({ retries: Number.POSITIVE_INFINITY, retryDelay: 100, onAttemptError: seen.hook }, [
-			unavailable,
-			noContent,
-		]);
+		await run(
+			{
+				retries: Number.POSITIVE_INFINITY,
+				deadline: 60_000,
+				retryDelay: 100,
+				retryJitter: "none",
+				onAttemptError: seen.hook,
+			},
+			[unavailable, noContent],
+		);
 
 		expect(seen.contexts()).toEqual([
 			{ attempt: 1, retriesLeft: Number.POSITIVE_INFINITY, willRetry: true },
@@ -418,7 +426,7 @@ describe("onRetry", () => {
 		const log: string[] = [];
 
 		const { exit } = await run(
-			{ retries: 3, retryDelay: 100, onRetry: retried.hook },
+			{ retries: 3, retryDelay: 100, retryJitter: "none", onRetry: retried.hook },
 			[unavailable, unavailable, unavailable, noContent],
 			log,
 		);
@@ -444,7 +452,7 @@ describe("onRetry", () => {
 		const log: string[] = [];
 
 		await run(
-			{ retries: 1, retryDelay: 100, onRetry: retried.hook },
+			{ retries: 1, retryDelay: 100, retryJitter: "none", onRetry: retried.hook },
 			[() => new Response(null, { status: 503, headers: { "retry-after": "3" } }), noContent],
 			log,
 		);
@@ -473,7 +481,9 @@ describe("onRetry", () => {
 		const retried = retryEvents();
 
 		await run({ retries: 3, onRetry: retried.hook }, [notFound]);
-		await run({ retries: 1, retryDelay: 100, onRetry: retried.hook }, [unavailable]);
+		await run({ retries: 1, retryDelay: 100, retryJitter: "none", onRetry: retried.hook }, [
+			unavailable,
+		]);
 
 		// Only the first attempt of the second call is retried.
 		expect(retried.calls.map((event) => event.attempt)).toEqual([1]);
@@ -491,6 +501,7 @@ describe("onRetry", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				onAttemptError: (_error, { attempt }) => stamp(`onAttemptError ${attempt}`),
 				onRetry: ({ attempt, nextAttempt }) => stamp(`onRetry ${attempt}->${nextAttempt}`),
 				onError: () => {
@@ -525,6 +536,7 @@ describe("a hook's Effect or promise", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				onAttemptError: () => Effect.sync(() => log.push("attempt effect")),
 				onRetry: () => Effect.sync(() => log.push("retry effect")),
 			},
@@ -539,7 +551,12 @@ describe("a hook's Effect or promise", () => {
 		const log: string[] = [];
 
 		await run(
-			{ retries: 1, retryDelay: 100, onRetry: () => Effect.sleep(Duration.millis(500)) },
+			{
+				retries: 1,
+				retryDelay: 100,
+				retryJitter: "none",
+				onRetry: () => Effect.sleep(Duration.millis(500)),
+			},
 			[unavailable, noContent],
 			log,
 		);
@@ -602,6 +619,7 @@ describe("a failing hook", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				onAttemptError: failing,
 				onRetry: (event) => {
 					retried.hook(event);
@@ -638,7 +656,13 @@ describe("a failing hook", () => {
 		const { ended, layer: tracer } = recordingTracer();
 
 		await run(
-			{ retries: 1, retryDelay: 100, onAttemptError: failing, onRetry: () => failing() },
+			{
+				retries: 1,
+				retryDelay: 100,
+				retryJitter: "none",
+				onAttemptError: failing,
+				onRetry: () => failing(),
+			},
 			[unavailable, noContent],
 			[],
 			{ tracer },
@@ -657,7 +681,13 @@ describe("a failing hook", () => {
 		const { ended, layer: tracer } = recordingTracer();
 
 		await run(
-			{ retries: 1, retryDelay: 100, onAttemptError: () => {}, onRetry: () => Effect.void },
+			{
+				retries: 1,
+				retryDelay: 100,
+				retryJitter: "none",
+				onAttemptError: () => {},
+				onRetry: () => Effect.void,
+			},
 			[unavailable, noContent],
 			[],
 			{ tracer },
@@ -717,6 +747,7 @@ describe("a failing hook", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				onAttemptError: () => hostile as unknown as PromiseLike<void>,
 			},
 			[unavailable, noContent],
@@ -736,6 +767,7 @@ describe("a failing hook", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				onAttemptError: () => Effect.service(Missing) as unknown as Effect.Effect<unknown, unknown>,
 			},
 			[unavailable, noContent],
@@ -781,6 +813,7 @@ describe("a failing hook", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				onAttemptError: () => {
 					throw new Error("SECRET-HOOK-MESSAGE");
 				},
@@ -796,7 +829,7 @@ describe("a failing hook", () => {
 });
 
 describe("a throwing retryOn", () => {
-	it("still ends the call as its defect, after onAttemptError sees the failure", async () => {
+	it("is isolated: the call fails with the attempt's own error, after onAttemptError sees it", async () => {
 		const seen = attemptErrors();
 		const retried = retryEvents();
 
@@ -814,12 +847,13 @@ describe("a throwing retryOn", () => {
 
 		expect(seen.contexts()).toEqual([{ attempt: 1, retriesLeft: 2, willRetry: false }]);
 		expect(retried.calls).toEqual([]);
+		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 503, attempt: 1 });
 		if (!Exit.isFailure(exit)) throw new Error("expected the call to fail");
-		expect(Cause.hasDies(exit.cause)).toBe(true);
-		expect(Cause.pretty(exit.cause)).toContain("retryOn failed");
+		expect(Cause.hasDies(exit.cause)).toBe(false);
+		expect(Cause.pretty(exit.cause)).not.toContain("retryOn failed");
 	});
 
-	it("keeps its own defect when onAttemptError throws too", async () => {
+	it("keeps both throws out of the call when onAttemptError throws too", async () => {
 		const { exit } = await run(
 			{
 				retries: 2,
@@ -833,8 +867,10 @@ describe("a throwing retryOn", () => {
 			[unavailable],
 		);
 
+		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 503 });
 		if (!Exit.isFailure(exit)) throw new Error("expected the call to fail");
-		expect(Cause.pretty(exit.cause)).toContain("retryOn failed");
+		expect(Cause.hasDies(exit.cause)).toBe(false);
+		expect(Cause.pretty(exit.cause)).not.toContain("retryOn failed");
 		expect(Cause.pretty(exit.cause)).not.toContain("SECRET-HOOK-MESSAGE");
 	});
 });
@@ -847,6 +883,7 @@ describe("a failing hook when the deadline ends the call", () => {
 			{
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				deadline: 500,
 				onAttemptError: failing,
 				onError: (error) => seenErrors.push(error),
@@ -868,7 +905,13 @@ describe("a failing hook when the deadline ends the call", () => {
 describe("interruption", () => {
 	it("lets the deadline end a hook that never finishes", async () => {
 		const { exit, requests } = await run(
-			{ retries: 1, retryDelay: 100, deadline: 5_000, onRetry: () => Effect.never },
+			{
+				retries: 1,
+				retryDelay: 100,
+				retryJitter: "none",
+				deadline: 5_000,
+				onRetry: () => Effect.never,
+			},
 			[unavailable, noContent],
 		);
 
@@ -883,6 +926,7 @@ describe("interruption", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				signal: controller.signal,
 				onRetry: () =>
 					Effect.sync(() => controller.abort("stop")).pipe(Effect.andThen(Effect.never)),
@@ -924,6 +968,7 @@ describe("interruption", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				deadline: 5_000,
 				onRetry: () => Effect.uninterruptible(Effect.never),
 			},
@@ -941,6 +986,7 @@ describe("interruption", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				signal: controller.signal,
 				onRetry: () =>
 					Effect.uninterruptible(
@@ -959,6 +1005,7 @@ describe("interruption", () => {
 			{
 				retries: 1,
 				retryDelay: 100,
+				retryJitter: "none",
 				deadline: 500,
 				onRetry: () => Effect.uninterruptible(Effect.sleep(Duration.minutes(1))),
 			},
@@ -979,6 +1026,7 @@ describe("interruption", () => {
 			{
 				retries: 1,
 				retryDelay: 800,
+				retryJitter: "none",
 				deadline: 1_000,
 				onRetry: (event) =>
 					Effect.andThen(
@@ -1149,7 +1197,13 @@ describe("option validation", () => {
 
 	it("accepts hooks set to undefined, as spread from optional config", async () => {
 		const { exit, requests } = await run(
-			{ retries: 1, retryDelay: 100, onAttemptError: undefined, onRetry: undefined },
+			{
+				retries: 1,
+				retryDelay: 100,
+				retryJitter: "none",
+				onAttemptError: undefined,
+				onRetry: undefined,
+			},
 			[unavailable, noContent],
 		);
 

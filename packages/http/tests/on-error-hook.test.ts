@@ -16,8 +16,9 @@
  */
 
 /**
- * `future.terminalOnError`, 4.0's `onError` ahead of 4.0: it fires once per failed
- * call, for the failure the call ends with, and follows the hook rules (what it
+ * `onError` as 4.0 runs it: it fires once per failed call, for the failure the
+ * call ends with (3.x also fired it for each schema failure inside the retry
+ * cycle), and follows the hook rules (what it
  * returns is waited for within the call; a failure of it is recorded by name and
  * dropped). A throw from `retryOn` is isolated the same way: the attempt is not
  * retried and the call fails with that attempt's own error.
@@ -41,9 +42,6 @@ import { runObserver } from "../src/hooks.js";
 //#region Helpers
 
 const TARGET = "https://api.test/resource?token=SECRET-TOKEN";
-
-/** The flag under test, on. */
-const ON = { terminalOnError: true } as const;
 
 const unavailable = (): Response => new Response(null, { status: 503 });
 const notFound = (): Response => new Response(null, { status: 404 });
@@ -313,51 +311,48 @@ const FAILURES = [
 
 //#region Once per failed call
 
-describe("onError under future.terminalOnError: once per failed call", () => {
-	it("fires once for a schema failure, which today it reports twice", async () => {
+describe("onError: once per failed call", () => {
+	it("fires once for a schema failure, which 3.x reported twice", async () => {
 		const terminal = errors();
-		const today = errors();
 
-		const on = await run({ schema: NAMED, future: ON, onError: terminal.hook }, [wrongShape]);
-		const off = await run({ schema: NAMED, onError: today.hook }, [wrongShape]);
+		const on = await run({ schema: NAMED, onError: terminal.hook }, [wrongShape]);
 
 		const failure = failureOf(on.exit);
 		expect(failure).toBeInstanceOf(FetcherValidationError);
 		expect(terminal.seen).toHaveLength(1);
 		expect(terminal.seen[0]).toBe(failure);
-		expect(today.seen).toHaveLength(2);
-		expect(today.seen.every((error) => error === failureOf(off.exit))).toBe(true);
 	});
 
 	it("fires once, for the last attempt, when retryOn retries schema failures", async () => {
 		const terminal = errors();
-		const today = errors();
-		const retried = { schema: NAMED, retries: 2, retryDelay: 10, retryOn: () => true } as const;
+		const retried = {
+			schema: NAMED,
+			retries: 2,
+			retryDelay: 10,
+			retryJitter: "none",
+			retryOn: () => true,
+		} as const;
 
-		const on = await run({ ...retried, future: ON, onError: terminal.hook }, [wrongShape]);
-		const off = await run({ ...retried, onError: today.hook }, [wrongShape]);
+		const on = await run({ ...retried, onError: terminal.hook }, [wrongShape]);
 
 		expect(on.requests).toBe(3);
 		const failure = failureOf(on.exit);
 		expect(failure).toMatchObject({ attempt: 3 });
 		expect(terminal.seen).toHaveLength(1);
 		expect(terminal.seen[0]).toBe(failure);
-		// Today: once per rejected decode, then once more for the failure.
-		expect(off.requests).toBe(3);
-		expect(today.seen).toHaveLength(4);
 	});
 
 	it.each([
 		["a status error", {}, undefined, { kind: "status", status: 404, attempt: 1 }],
 		[
 			"the last of several retried failures",
-			{ retries: 2, retryDelay: 10 },
+			{ retries: 2, retryDelay: 10, retryJitter: "none" },
 			undefined,
 			{ kind: "status", status: 503, attempt: 3 },
 		],
 		[
 			"a deadline",
-			{ retries: 3, retryDelay: 1_000, deadline: 500 },
+			{ retries: 3, retryDelay: 1_000, retryJitter: "none", deadline: 500 },
 			undefined,
 			{ kind: "deadline" },
 		],
@@ -379,7 +374,7 @@ describe("onError under future.terminalOnError: once per failed call", () => {
 		const responses = "retries" in options ? [unavailable] : [notFound];
 
 		const { exit } = await run(
-			{ ...options, future: ON, onError: terminal.hook },
+			{ ...options, onError: terminal.hook },
 			responses,
 			body === undefined ? {} : { body },
 		);
@@ -394,10 +389,10 @@ describe("onError under future.terminalOnError: once per failed call", () => {
 	it("does not fire for a call that recovers", async () => {
 		const terminal = errors();
 
-		const { exit } = await run({ retries: 1, retryDelay: 10, future: ON, onError: terminal.hook }, [
-			unavailable,
-			noContent,
-		]);
+		const { exit } = await run(
+			{ retries: 1, retryDelay: 10, retryJitter: "none", onError: terminal.hook },
+			[unavailable, noContent],
+		);
 
 		expect(exit !== undefined && Exit.isSuccess(exit)).toBe(true);
 		expect(terminal.seen).toEqual([]);
@@ -410,7 +405,7 @@ describe("onError under future.terminalOnError: once per failed call", () => {
 			{
 				retries: 1,
 				retryDelay: 10,
-				future: ON,
+				retryJitter: "none",
 				onAttemptError: (_error, { attempt }: AttemptErrorContext) => {
 					log.push(`onAttemptError ${attempt}`);
 				},
@@ -440,13 +435,13 @@ describe("onError under future.terminalOnError: once per failed call", () => {
 
 //#region The hook rules
 
-describe("onError under future.terminalOnError: the hook rules", () => {
+describe("onError: the hook rules", () => {
 	it.each(FAILURES)(
 		"keeps the call's own failure when onError %s, and marks the span by name only",
 		async (_label, failing) => {
 			const { ended, layer: tracer } = recordingTracer();
 
-			const { exit } = await run({ future: ON, onError: failing }, [notFound], { tracer });
+			const { exit } = await run({ onError: failing }, [notFound], { tracer });
 
 			expect(failureOf(exit)).toMatchObject({ kind: "status", status: 404 });
 			expect(died(exit)).toBe(false);
@@ -460,7 +455,7 @@ describe("onError under future.terminalOnError: the hook rules", () => {
 		const { ended, layer: tracer } = recordingTracer();
 
 		const { exit } = await runLive(
-			{ future: ON, onError: () => Promise.reject(new Error("SECRET-HOOK-MESSAGE")) },
+			{ onError: () => Promise.reject(new Error("SECRET-HOOK-MESSAGE")) },
 			[notFound],
 			[],
 			tracer,
@@ -470,25 +465,11 @@ describe("onError under future.terminalOnError: the hook rules", () => {
 		expect(hookMarks(packageSpan(ended))).toEqual({ attribute: "onError", events: ["onError"] });
 	});
 
-	it("still lets a throw from onError end the call as a defect without the flag", async () => {
-		const { exit } = await run(
-			{
-				onError: () => {
-					throw new Error("onError failed");
-				},
-			},
-			[notFound],
-		);
-
-		expect(died(exit)).toBe(true);
-	});
-
 	it("runs an Effect onError returns, inside the call", async () => {
 		const log: string[] = [];
 
 		const { exit, endedAt } = await run(
 			{
-				future: ON,
 				onError: () =>
 					Effect.sleep(Duration.seconds(1)).pipe(
 						Effect.andThen(Clock.currentTimeMillis),
@@ -518,7 +499,6 @@ describe("onError under future.terminalOnError: the hook rules", () => {
 
 		const call = runLive(
 			{
-				future: ON,
 				onError: async () => {
 					reach();
 					await gate;
@@ -548,10 +528,9 @@ describe("onError under future.terminalOnError: the hook rules", () => {
 	});
 
 	it("waits without a bound when the call has neither a deadline nor a signal", async () => {
-		const { exit, endedAt } = await run(
-			{ future: ON, onError: () => Effect.sleep(Duration.hours(1)) },
-			[notFound],
-		);
+		const { exit, endedAt } = await run({ onError: () => Effect.sleep(Duration.hours(1)) }, [
+			notFound,
+		]);
 
 		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 404 });
 		expect(endedAt).toBe(3_600_000);
@@ -562,14 +541,13 @@ describe("onError under future.terminalOnError: the hook rules", () => {
 
 //#region Deadline and signal
 
-describe("onError under future.terminalOnError: the deadline and the signal", () => {
+describe("onError: the deadline and the signal", () => {
 	it("stops waiting at the deadline, and still fails with the call's own error", async () => {
 		const log: string[] = [];
 
 		const { exit, endedAt } = await run(
 			{
 				deadline: 1_000,
-				future: ON,
 				onError: () => slowHook("onError", log),
 			},
 			[notFound],
@@ -590,8 +568,8 @@ describe("onError under future.terminalOnError: the deadline and the signal", ()
 			{
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				deadline: 500,
-				future: ON,
 				onError: () =>
 					Effect.sync(() => log.push("onError called")).pipe(Effect.andThen(Effect.never)),
 			},
@@ -611,7 +589,6 @@ describe("onError under future.terminalOnError: the deadline and the signal", ()
 			{
 				timeout: 10_000,
 				deadline: 500,
-				future: ON,
 				onError: () =>
 					Effect.sync(() => log.push("onError called")).pipe(Effect.andThen(Effect.never)),
 			},
@@ -631,7 +608,6 @@ describe("onError under future.terminalOnError: the deadline and the signal", ()
 		const { exit } = await run(
 			{
 				signal: controller.signal,
-				future: ON,
 				onError: () => slowHook("onError", log, () => controller.abort("stop")),
 			},
 			[notFound],
@@ -648,7 +624,6 @@ describe("onError under future.terminalOnError: the deadline and the signal", ()
 		const { exit } = await run(
 			{
 				signal: AbortSignal.abort("stop"),
-				future: ON,
 				onError: () =>
 					Effect.sync(() => log.push("onError called")).pipe(Effect.andThen(Effect.never)),
 			},
@@ -662,31 +637,29 @@ describe("onError under future.terminalOnError: the deadline and the signal", ()
 });
 
 describe("hooks the call stops waiting for", () => {
-	it.each([
-		["onAttemptError", "without the flag", {}],
-		["onAttemptError", "under the flag", { future: ON }],
-		["onRetry", "without the flag", {}],
-		["onRetry", "under the flag", { future: ON }],
-	] as const)("interrupts %s that aborts the call itself (%s)", async (hook, _label, flags) => {
-		const controller = new AbortController();
-		const log: string[] = [];
-		const observe = () => slowHook(hook, log, () => controller.abort("stop"));
+	it.each(["onAttemptError", "onRetry"] as const)(
+		"interrupts %s that aborts the call itself",
+		async (hook) => {
+			const controller = new AbortController();
+			const log: string[] = [];
+			const observe = () => slowHook(hook, log, () => controller.abort("stop"));
 
-		const { exit } = await run(
-			{
-				retries: 1,
-				retryDelay: 10,
-				signal: controller.signal,
-				...flags,
-				...(hook === "onAttemptError" ? { onAttemptError: observe } : { onRetry: observe }),
-			},
-			[unavailable, noContent],
-			{ log },
-		);
+			const { exit } = await run(
+				{
+					retries: 1,
+					retryDelay: 10,
+					retryJitter: "none",
+					signal: controller.signal,
+					...(hook === "onAttemptError" ? { onAttemptError: observe } : { onRetry: observe }),
+				},
+				[unavailable, noContent],
+				{ log },
+			);
 
-		expect(failureOf(exit)).toMatchObject({ kind: "aborted", abortReason: "stop" });
-		expect(log).toEqual(["send 1 @0", `${hook} started`, `${hook} interrupted`]);
-	});
+			expect(failureOf(exit)).toMatchObject({ kind: "aborted", abortReason: "stop" });
+			expect(log).toEqual(["send 1 @0", `${hook} started`, `${hook} interrupted`]);
+		},
+	);
 
 	// The interrupt lands while the hook's synchronous part runs, before the
 	// caller starts waiting for it: the hook must still be interrupted.
@@ -721,7 +694,7 @@ describe("hooks the call stops waiting for", () => {
 		const log: string[] = [];
 
 		const exit = await runActing(
-			{ future: ON, onError: () => slowHook("onError", log) },
+			{ onError: () => slowHook("onError", log) },
 			scripted([notFound], log).layer,
 			1_000,
 			(fiber) => Fiber.interrupt(fiber),
@@ -742,8 +715,8 @@ describe("hooks the call stops waiting for", () => {
 			{
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				signal: controller.signal,
-				future: ON,
 				onError: (error) => {
 					seen.push(error);
 				},
@@ -767,7 +740,6 @@ describe("hooks the call stops waiting for", () => {
 				timeout: 10_000,
 				retries: 3,
 				signal: controller.signal,
-				future: ON,
 				onError: (error) => {
 					seen.push(error);
 				},
@@ -786,10 +758,10 @@ describe("hooks the call stops waiting for", () => {
 
 //#region Calls that never send
 
-describe("onError under future.terminalOnError: calls that never send", () => {
+describe("onError: calls that never send", () => {
 	it("waits for onError on a pre-flight rejection, which no deadline bounds yet", async () => {
 		const { exit, endedAt } = await run(
-			{ timeout: -1, deadline: 500, future: ON, onError: () => Effect.sleep(Duration.seconds(2)) },
+			{ timeout: -1, deadline: 500, onError: () => Effect.sleep(Duration.seconds(2)) },
 			[noContent],
 		);
 
@@ -802,11 +774,10 @@ describe("onError under future.terminalOnError: calls that never send", () => {
 		async (_label, failing) => {
 			const { ended, layer: tracer } = recordingTracer();
 
-			const { exit, requests } = await run(
-				{ timeout: -1, future: ON, onError: failing },
-				[noContent],
-				{ tracer, wrap: (call) => Effect.withSpan(call, "caller") },
-			);
+			const { exit, requests } = await run({ timeout: -1, onError: failing }, [noContent], {
+				tracer,
+				wrap: (call) => Effect.withSpan(call, "caller"),
+			});
 
 			expect(failureOf(exit)).toMatchObject({ kind: "rejected", reason: "invalid-option" });
 			expect(died(exit)).toBe(false);
@@ -822,7 +793,6 @@ describe("onError under future.terminalOnError: calls that never send", () => {
 
 		const { exit } = await run(
 			{
-				future: ON,
 				onError: () => {
 					throw new Error("SECRET-HOOK-MESSAGE");
 				},
@@ -843,17 +813,13 @@ describe("onError under future.terminalOnError: calls that never send", () => {
 
 //#region A throwing retryOn
 
-describe("retryOn under future.terminalOnError", () => {
-	it.each([
-		["without the flag", {}],
-		["under the flag", { future: ON }],
-	] as const)("calls retryOn on the same receiver as before (%s)", async (_label, flags) => {
+describe("a throwing retryOn", () => {
+	it("calls retryOn on the options, as 3.x did", async () => {
 		const receivers: unknown[] = [];
 
 		const { exit } = await run(
 			{
 				retries: 1,
-				...flags,
 				retryOn: function (this: unknown) {
 					receivers.push(this);
 					return true;
@@ -876,7 +842,7 @@ describe("retryOn under future.terminalOnError", () => {
 		};
 
 		const { exit } = await run(
-			{ retries: 2, retryJitter: "full", future: ON, retryOn: () => true },
+			{ retries: 2, retryJitter: "full", retryOn: () => true },
 			[unavailable, noContent],
 			{ wrap: (call) => Effect.provideService(call, Random.Random, sampler) },
 		);
@@ -901,7 +867,7 @@ describe("retryOn under future.terminalOnError", () => {
 			{
 				retries: 2,
 				retryDelay: 10,
-				future: ON,
+				retryJitter: "none",
 				retryOn: throwing,
 				onAttemptError: (_error, context) => {
 					attempts.push(context);
@@ -933,7 +899,6 @@ describe("retryOn under future.terminalOnError", () => {
 		const { exit } = await run(
 			{
 				retries: 2,
-				future: ON,
 				retryOn: throwing,
 				onAttemptError: () => Effect.fail(new Error("SECRET-HOOK-MESSAGE")),
 				onError: () => Effect.die(new Error("SECRET-HOOK-MESSAGE")),
@@ -948,34 +913,13 @@ describe("retryOn under future.terminalOnError", () => {
 			events: ["retryOn", "onAttemptError", "onError"],
 		});
 	});
-
-	it("still ends the call as its defect without the flag, the very value it threw", async () => {
-		const thrown = new Error("retryOn failed");
-		const { exit } = await run(
-			{
-				retries: 2,
-				retryOn: () => {
-					throw thrown;
-				},
-			},
-			[unavailable],
-		);
-
-		expect(died(exit)).toBe(true);
-		const defects =
-			exit !== undefined && Exit.isFailure(exit)
-				? exit.cause.reasons.flatMap((reason) => (reason._tag === "Die" ? [reason.defect] : []))
-				: [];
-		expect(defects).toEqual([thrown]);
-		expect(defects[0]).toBe(thrown);
-	});
 });
 
 //#endregion
 
 //#region Option validation
 
-describe("future.terminalOnError: option validation", () => {
+describe("onError and retryOn: option validation", () => {
 	it.each([
 		["onError", "a function name", "string"],
 		["onError", null, "null"],
@@ -984,7 +928,6 @@ describe("future.terminalOnError: option validation", () => {
 	] as const)("refuses a %s of %s that is not a function", async (name, value, got) => {
 		const terminal = errors();
 		const options = {
-			future: ON,
 			...(name === "retryOn" ? { onError: terminal.hook } : {}),
 			[name]: value,
 		} as unknown as FetcherOptions<unknown>;
@@ -1000,74 +943,9 @@ describe("future.terminalOnError: option validation", () => {
 	});
 
 	it("accepts onError and retryOn set to undefined, as spread from optional config", async () => {
-		const { exit } = await run({ future: ON, onError: undefined, retryOn: undefined }, [noContent]);
+		const { exit } = await run({ onError: undefined, retryOn: undefined }, [noContent]);
 
 		expect(exit !== undefined && Exit.isSuccess(exit)).toBe(true);
-	});
-
-	it("leaves hooks that are not functions alone without the flag, as today", async () => {
-		const options = { onError: "nope", retryOn: 5 } as unknown as FetcherOptions<unknown>;
-
-		const { exit } = await run(options, [noContent]);
-
-		expect(exit !== undefined && Exit.isSuccess(exit)).toBe(true);
-	});
-
-	it("reports an invalid future, not the hooks it would have governed", async () => {
-		const terminal = errors();
-		const options = {
-			future: { terminalOnError: "yes" },
-			retryOn: 5,
-			onError: terminal.hook,
-		} as unknown as FetcherOptions<unknown>;
-
-		const { exit } = await run(options, [noContent]);
-
-		const failure = failureOf(exit);
-		expect(failure.message).toBe(
-			'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }, got { terminalOnError: string }',
-		);
-		expect(terminal.seen).toEqual([failure]);
-	});
-
-	it.each([
-		["yes", "string"],
-		[1, "number"],
-		[null, "null"],
-		[[], "array"],
-		[{}, "object"],
-	] as const)("refuses terminalOnError: %j", async (value, got) => {
-		const options = { future: { terminalOnError: value } } as unknown as FetcherOptions<unknown>;
-
-		const { exit } = await run(options, [noContent]);
-
-		expect(failureOf(exit).message).toBe(
-			`Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }, got { terminalOnError: ${got} }`,
-		);
-	});
-
-	it("turns each flag on on its own", async () => {
-		const told: boolean[] = [];
-
-		const { exit, requests } = await run(
-			{
-				retries: 2,
-				future: { strictRetry: true, terminalOnError: true },
-				retryOn: ({ retryableByDefault }) => {
-					told.push(retryableByDefault);
-					throw new Error("retryOn failed");
-				},
-			},
-			[unavailable],
-			{ body: { id: 1 } },
-		);
-
-		// strictRetry: a POST without a key is not retried by default.
-		expect(told).toEqual([false]);
-		// terminalOnError: the throw is isolated.
-		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 503 });
-		expect(died(exit)).toBe(false);
-		expect(requests).toBe(1);
 	});
 });
 

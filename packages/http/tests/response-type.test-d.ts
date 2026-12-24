@@ -28,14 +28,11 @@ import { describe, expectTypeOf, it } from "vitest";
 import {
 	del,
 	delResponse,
-	type FetcherError,
 	type FetcherOptions,
 	type FetcherResponse,
-	type FetcherValidationError,
 	fetcher,
 	get,
 	getResponse,
-	head,
 	headResponse,
 	options,
 	optionsResponse,
@@ -47,6 +44,7 @@ import {
 	putResponse,
 	type ResponseData,
 	type ResponseType,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/file";
@@ -55,7 +53,7 @@ interface User {
 	readonly name: string;
 }
 
-type Result<A> = Effect.Effect<A, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+type Result<A> = Effect.Effect<A, FetcherFailure, HttpClient.HttpClient>;
 type Bytes = Uint8Array<ArrayBuffer>;
 
 describe("responseType on the plain verbs", () => {
@@ -65,7 +63,6 @@ describe("responseType on the plain verbs", () => {
 		expectTypeOf(get(URL, { responseType: "void" })).toEqualTypeOf<Result<void>>();
 		expectTypeOf(del(URL, { responseType: "text" })).toEqualTypeOf<Result<string>>();
 		expectTypeOf(options(URL, { responseType: "bytes" })).toEqualTypeOf<Result<Bytes>>();
-		expectTypeOf(head(URL, { responseType: "void" })).toEqualTypeOf<Result<void>>();
 	});
 
 	it("types the body verbs with every body type", () => {
@@ -134,7 +131,6 @@ describe("responseType on the plain verbs", () => {
 		expectTypeOf(get(URL, { responseType: "json" })).toEqualTypeOf<Result<unknown>>();
 		expectTypeOf(get<User>(URL)).toEqualTypeOf<Result<User>>();
 		expectTypeOf(get(URL, widened)).toEqualTypeOf<Result<User>>();
-		expectTypeOf(head(URL)).toEqualTypeOf<Result<unknown>>();
 	});
 
 	it("refuses a responseType it does not know", () => {

@@ -174,11 +174,10 @@ const off = { tracing: { clientSpan: false } } as const;
 //#region The option
 
 describe("tracing option: checked and read once in pre-flight", () => {
-	const expected = 'Invalid option "tracing": expected { clientSpan?: boolean }';
+	const expected = 'Invalid option "tracing": expected false, true or { clientSpan?: boolean }';
 
 	it.each([
 		["a string", "off", `${expected}, got "off"`],
-		["true", true, `${expected}, got boolean`],
 		["a number", 0, `${expected}, got number`],
 		["null", null, `${expected}, got null`],
 		["an array", [], `${expected}, got array`],
