@@ -321,7 +321,7 @@ describe("shared email shell", () => {
 				(element) => normalizedText(element) === "ResQ Systems",
 			);
 			const headerDescriptor = headerElements.find(
-				(element) => normalizedText(element) === "AUTONOMOUS DISASTER RESPONSE",
+				(element) => normalizedText(element) === "DISASTER RESPONSE COORDINATION",
 			);
 			expect(headerBrand).toBeDefined();
 			expect(headerDescriptor).toBeDefined();
