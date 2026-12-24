@@ -181,8 +181,8 @@ export function fetcher<T = unknown>(
  *
  * Resolves a relative path against {@link FetcherOptions.baseUrl}, or by
  * default against the runtime-detected base URL (`VITE_SITE_URL`, then
- * `SITE_URL`, falling back to `http://localhost:5173` server-side; no
- * prefix in the browser). Appends `params` to the URL's query string
+ * `SITE_URL`, falling back to `http://localhost:5173` server-side; the
+ * page's origin in a browser page or web worker). Appends `params` to the URL's query string
  * (before any fragment, joined with `&` to an existing query), picks the
  * body encoding (`json` / `text` / `form`) per `options.bodyType`, and
  * runs the request through `HttpClient` with exponential-backoff retry on

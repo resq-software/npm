@@ -50,8 +50,9 @@ export type HostPattern = Lowercase<string> | `*.${string}`;
  *
  * - A string, or a function's string result, is used as given (trailing slashes
  *   removed). `""` keeps relative paths relative, even on the server.
- * - A function returning `undefined` falls back to the default resolution: no
- *   prefix in a browser; otherwise `VITE_SITE_URL`, then `SITE_URL`, then
+ * - A function returning `undefined` falls back to the default resolution: the
+ *   page's origin in a browser page or web worker (no prefix where the origin is
+ *   opaque or not http(s)); otherwise `VITE_SITE_URL`, then `SITE_URL`, then
  *   `http://localhost:5173`.
  *
  * Anything else, such as a value without an `http://` or `https://` scheme, fails
@@ -201,16 +202,6 @@ const siteUrlFromEnv = (): string | undefined => {
 	}
 };
 
-/**
- * The base URL used when no {@link BaseUrl} option applies: none in a browser
- * page or web worker (the transport resolves relative paths against `location`),
- * else the site URL from the environment.
- */
-const defaultBaseUrl = (): string => {
-	if (globalThis.window !== undefined || globalThis.location !== undefined) return "";
-	return siteUrlFromEnv() ?? DEFAULT_SERVER_BASE_URL;
-};
-
 const canParse = (url: string): boolean => {
 	try {
 		new URL(url);
@@ -218,6 +209,36 @@ const canParse = (url: string): boolean => {
 	} catch {
 		return false;
 	}
+};
+
+/**
+ * The page's origin, the default base for relative paths in a browser page or
+ * web worker. `undefined` where `location` has no origin to join: an opaque one
+ * (`"null"`, for `file:` pages and sandboxed frames), one that is not http(s)
+ * (an extension page), or a `location` that cannot be read. Relative paths then
+ * stay relative, for the transport to resolve against the page.
+ */
+const pageOriginBase = (): string | undefined => {
+	try {
+		const origin: unknown = globalThis.location?.origin;
+		return typeof origin === "string" && isAbsoluteHttpUrl(origin) && canParse(origin)
+			? origin
+			: undefined;
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * The base URL used when no {@link BaseUrl} option applies: the page's origin in
+ * a browser page or web worker (none where it has no http(s) origin, see
+ * {@link pageOriginBase}), else the site URL from the environment.
+ */
+const defaultBaseUrl = (): string => {
+	if (globalThis.window !== undefined || globalThis.location !== undefined) {
+		return pageOriginBase() ?? "";
+	}
+	return siteUrlFromEnv() ?? DEFAULT_SERVER_BASE_URL;
 };
 
 /**
@@ -315,10 +336,10 @@ export const resolveRequestTarget = (
 	}
 	const trustedOrigin =
 		base !== "" ? new URL(base).origin : page === undefined ? undefined : new URL(page).origin;
-	// A relative input normally stays on the trusted origin. One that resolves
-	// elsewhere ("//evil.com", "/\\evil.com", " http://evil.com" in a browser) was
-	// chosen by whoever built the path, so it gets the same host checks as an
-	// absolute URL.
+	// A relative input normally stays on the trusted origin. One left relative
+	// (`baseUrl: ""` in a browser, or a page with no http(s) origin) can resolve
+	// elsewhere ("//evil.com", "/\\evil.com"): that target was chosen by whoever
+	// built the path, so it gets the same host checks as an absolute URL.
 	const checkHosts = absoluteInput || parsed.origin !== (trustedOrigin ?? PLACEHOLDER_ORIGIN);
 	return { url, parsed, trustedOrigin, checkHosts };
 };
