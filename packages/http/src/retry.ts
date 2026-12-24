@@ -145,34 +145,47 @@ interface RetryTokenClaim {
 }
 
 /**
- * Whether a retry follows a failure: what {@link RetryDecider} answers.
+ * What follows a failure, as {@link RetryDecider} answers: a retry, nothing
+ * (the call ends with what the attempt has), or the deadline failure, since
+ * the retry's wait cannot end before the deadline.
  *
  * @internal
  */
-export type RetryVerdict = "retry" | "final";
+export type RetryVerdict = "retry" | "final" | "deadline";
 
 /**
  * Asks the retry loop, from inside an attempt, what it will do once the attempt
- * fails with `failure`: retry, or end the call with it. An endpoint call asks
- * before it reads the body of a status it declared, so the body of a response
- * that is retried is discarded unread, and one that is not becomes the result.
+ * fails with `failure`: retry, end the call with it, or fail with the deadline.
+ * An endpoint call asks before it reads the body of a status it declared, so
+ * the body of a response that is retried is discarded unread, and one that is
+ * not becomes the result.
  *
- * The answer is the decision itself, made once: `retryOn` runs, the jitter is
- * drawn and a retry budget's token is taken here, and the loop acts on it when
- * the attempt fails with that same failure, without deciding again. An attempt
- * told `"final"` does not fail with it.
+ * The answer is the decision itself, made once per attempt: `retryOn` runs,
+ * the jitter is drawn and a retry budget's token is taken here, and the loop
+ * acts on it when the attempt fails, without deciding again. An attempt told
+ * `"final"` does not fail with `failure`; one told `"retry"` or `"deadline"`
+ * fails with it.
  *
  * @internal
  */
-export type RetryDecider = (failure: AttemptFailure) => Effect.Effect<RetryVerdict>;
+export interface RetryDecider {
+	(failure: AttemptFailure): Effect.Effect<RetryVerdict>;
+	/**
+	 * `false` when no failure of this attempt can be retried (its retries are
+	 * spent): the answer is `"final"` whatever it fails with, so the attempt need
+	 * not ask.
+	 */
+	readonly mayRetry: boolean;
+}
 
 /**
  * A decision an attempt's {@link RetryDecider} made, kept until the attempt
- * fails. `Final` holds whatever the attempt then fails with; `Retry` holds only
- * for the failure it was made for.
+ * fails. `Final` holds whatever the attempt then fails with; `Retry` and
+ * `Deadline` hold only for the failure they were made for.
  */
 type Decided =
 	| { readonly _tag: "Final" }
+	| { readonly _tag: "Deadline"; readonly failure: AttemptFailure }
 	| {
 			readonly _tag: "Retry";
 			readonly decision: Extract<RetryDecision, { readonly _tag: "Wait" }>;
@@ -181,6 +194,20 @@ type Decided =
 			/** The budget's token, taken for the retry (with a budget only). */
 			readonly claim: RetryTokenClaim | undefined;
 	  };
+
+/** The answer a decision gives when its attempt asks again. */
+const verdictOf = (decided: Decided): RetryVerdict => {
+	switch (decided._tag) {
+		case "Final":
+			return "final";
+		case "Deadline":
+			return "deadline";
+		case "Retry":
+			return "retry";
+		default:
+			return assertNever(decided);
+	}
+};
 
 /**
  * What a call `originLimit` refused fails with inside the retry loop: the
@@ -392,8 +419,11 @@ export const statusEarns = (status: number): boolean => !DEFAULT_RETRY_STATUSES.
  */
 export const failureEarns = (error: AttemptFailure): boolean => {
 	switch (error.kind) {
+		// A body the schema rejected: the service answered. An endpoint call's
+		// carries the status whose schema rejected it, and a status the built-in
+		// rule retries earns nothing, as it would have as a status failure.
 		case "validation":
-			return true;
+			return error.status === undefined || statusEarns(error.status);
 		case "status":
 		case "parse":
 			return error.status !== undefined && statusEarns(error.status);
@@ -604,12 +634,10 @@ export const runWithRetries = <T extends { readonly status: number }>(
 				if (hooks.progress !== undefined) hooks.progress.attempts = starting;
 				// The decision the loop would make once this attempt failed, made now
 				// for an attempt that asks (see `RetryDecider`).
-				const decide: RetryDecider = (failure) =>
+				const ask = (failure: AttemptFailure): Effect.Effect<RetryVerdict> =>
 					Effect.withFiber((fiber) => {
 						// Asked again, the attempt gets the answer it already has.
-						if (asked !== undefined) {
-							return Effect.succeed<RetryVerdict>(asked._tag === "Final" ? "final" : "retry");
-						}
+						if (asked !== undefined) return Effect.succeed(verdictOf(asked));
 						const now = fiber.getRef(Clock.Clock).currentTimeMillisUnsafe();
 						const random = fiber.getRef(Random.Random);
 						const final = (): Effect.Effect<RetryVerdict> => {
@@ -627,7 +655,14 @@ export const runWithRetries = <T extends { readonly status: number }>(
 							}
 							return Effect.die(defect);
 						}
-						// A stop, or a wait the deadline leaves no room for: nothing follows.
+						// A wait the deadline leaves no room for: the attempt fails with the
+						// failure, and the loop with the deadline failure carrying it, as it
+						// would have decided once the attempt failed.
+						if (decision._tag === "DeadlineExceeded") {
+							asked = { _tag: "Deadline", failure };
+							return Effect.succeed("deadline");
+						}
+						// A stop: nothing follows.
 						if (decision._tag !== "Wait") return final();
 						const { budget } = hooks;
 						if (budget === undefined) {
@@ -650,6 +685,10 @@ export const runWithRetries = <T extends { readonly status: number }>(
 							}),
 						);
 					});
+				// `decideRetry` stops at once when the retries are spent, whatever the failure.
+				const decide: RetryDecider = Object.assign(ask, {
+					mayRetry: retriesDone < policy.retries,
+				});
 				// The retry this attempt is starts its send: its budget token is spent.
 				const send = Effect.suspend(() => {
 					if (claim !== undefined) claim.spent = true;
@@ -813,12 +852,19 @@ export const runWithRetries = <T extends { readonly status: number }>(
 									return assertNever(decision);
 							}
 						};
-						if (made === undefined || made.failure === error) return act(made);
+						// The deadline left the retry no room: the loop fails with the
+						// deadline failure, as for a wait decided now.
+						if (made?._tag === "Deadline" && made.failure === error) {
+							return Effect.andThen(reportFailure(false), exceeded);
+						}
+						if (made === undefined || (made._tag === "Retry" && made.failure === error)) {
+							return act(made);
+						}
 						// A retry decided for a failure the attempt then did not fail with:
 						// its token goes back, and the failure is decided as any other.
 						const { budget } = hooks;
 						const decideAgain = Effect.suspend(() => act(undefined));
-						return made.claim === undefined || budget === undefined
+						return made._tag !== "Retry" || made.claim === undefined || budget === undefined
 							? decideAgain
 							: Effect.andThen(settleClaim(made.claim, budget), decideAgain);
 					});

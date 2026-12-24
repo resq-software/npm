@@ -72,6 +72,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 	schema?: SyncSchema<T>,
 	traceId?: string,
 	errors: ValidationMode = "first",
+	status?: number,
 ): Effect.fn.Return<T, FetcherValidationError> {
 	if (!schema) {
 		return data as T;
@@ -98,7 +99,7 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 			problems,
 			data,
 			attempt,
-			{ traceId, issues: collected?.issues, issuesTruncated: collected?.truncated },
+			{ traceId, issues: collected?.issues, issuesTruncated: collected?.truncated, status },
 		);
 		// Serialises with no body, so whatever logs it logs no body either.
 		return yield* Effect.fail(asBodyFree(built));
@@ -131,6 +132,12 @@ export interface ResponseReading {
 	 * parameters. Absent for the verbs.
 	 */
 	readonly maskUrl?: ((text: string) => string) | undefined;
+	/**
+	 * Redacts, in a failure's message, the request URL it quotes (the body
+	 * reader's own error does) and what `maskUrl` masks. Absent, messages are
+	 * kept as built.
+	 */
+	readonly scrub?: ((message: string) => string) | undefined;
 }
 
 /**
@@ -226,9 +233,19 @@ export const parseFailure = (
 	traceId: string | undefined,
 	text: string,
 	maxBodyChars: number,
-	message?: string,
+	options?: {
+		/** The message, in place of the one built from the status and content type. */
+		readonly message?: string | undefined;
+		/**
+		 * See {@link ResponseReading.scrub}: applied to the content type, before
+		 * the message is built from it (a given message is a fixed phrase).
+		 */
+		readonly scrub?: ((message: string) => string) | undefined;
+	},
 ): FetcherFailure => {
-	const rawContentType = HttpHeaders.get(response.headers, "content-type");
+	const scrub = options?.scrub ?? ((value: string) => value);
+	// Scrubbed before it is capped, so the cap cannot cut a masked value in two.
+	const rawContentType = Option.map(HttpHeaders.get(response.headers, "content-type"), scrub);
 	// A header that is blank once cleaned is no content type. Decide that
 	// before capping: the cap appends "...", which is not blank.
 	const contentTypeField = Option.getOrUndefined(
@@ -240,7 +257,7 @@ export const parseFailure = (
 			(value) => messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
 		),
 	);
-	const errorMessage = message ?? parseMessage(response.status, contentTypeField);
+	const errorMessage = options?.message ?? parseMessage(response.status, contentTypeField);
 	// No `responseData`: the body is on `bodyExcerpt`, cleaned and capped, and
 	// the parser's own error is not kept, since engines quote the body in it.
 	return createFetcherError(errorMessage, url, response.status, undefined, attempt, {
@@ -328,7 +345,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 	retryAfterMs: number | undefined,
 	limits: ResponseReading,
 ): Effect.fn.Return<unknown, FetcherFailure> {
-	const { maxBodyChars } = limits;
+	const { maxBodyChars, scrub } = limits;
 	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
 	const traceId = yield* resolveTraceId(response.headers);
 
@@ -362,7 +379,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 				: // The body could not be read at all.
 					Effect.fail(
 						bodyReadFailure(
-							`Failed to parse response: ${error.message}`,
+							readFailureMessage(error.message, scrub),
 							url,
 							response.status,
 							attempt,
@@ -383,8 +400,22 @@ export const parseResponse = Effect.fnUntraced(function* (
 	const text = bodyText(read);
 	return yield* Effect.try({
 		try: () => parseJson(text),
-		catch: () => parseFailure(response, url, attempt, traceId, text, maxBodyChars),
+		catch: () => parseFailure(response, url, attempt, traceId, text, maxBodyChars, { scrub }),
 	});
 });
+
+/**
+ * The message of a body that could not be read: the body reader's own, which
+ * quotes the request URL, scrubbed when `scrub` is given.
+ *
+ * @internal
+ */
+export const readFailureMessage = (
+	detail: string,
+	scrub: ((message: string) => string) | undefined,
+): string => {
+	const message = `Failed to parse response: ${detail}`;
+	return scrub === undefined ? message : scrub(message);
+};
 
 //#endregion

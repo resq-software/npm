@@ -20,7 +20,12 @@
 // for the verbs. Declaring a status does not change retries.
 
 import { Duration, Effect, Exit, Fiber, Layer, Schema } from "effect";
-import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+	HttpClient,
+	type HttpClientError,
+	type HttpClientRequest,
+	HttpClientResponse,
+} from "effect/http";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import { call, empty, endpoint, json } from "../src/endpoint/index.js";
@@ -88,19 +93,26 @@ const successOf = <A>(exit: Exit.Exit<A, FetcherFailure>): A => {
 	return exit.value;
 };
 
-/** A body of `count` chunks of `size` bytes, counting how many were pulled. */
+/**
+ * A body of `count` chunks of `size` bytes, counting how many were pulled. No
+ * chunk is pulled ahead of a read (`highWaterMark: 0`), so the count is what
+ * the reader asked for.
+ */
 const counted = (count: number, size: number) => {
 	let pulled = 0;
-	const body = new ReadableStream<Uint8Array>({
-		pull(controller) {
-			if (pulled >= count) {
-				controller.close();
-				return;
-			}
-			pulled += 1;
-			controller.enqueue(encoder.encode("x".repeat(size)));
+	const body = new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				if (pulled >= count) {
+					controller.close();
+					return;
+				}
+				pulled += 1;
+				controller.enqueue(encoder.encode("x".repeat(size)));
+			},
 		},
-	});
+		{ highWaterMark: 0 },
+	);
 	return { body, pulled: () => pulled };
 };
 
@@ -443,6 +455,146 @@ describe("call – declaring a status does not change retries", () => {
 		);
 		expect(client.requests).toHaveLength(1);
 		expect(tokens).toEqual({ during: 0, after: 1 });
+	});
+});
+
+describe("call – the limits, the deadline and the retry budget", () => {
+	it("refuses a declared non-2xx Content-Length past maxResponseBytes unread, once no retry can follow", async () => {
+		const body = counted(10, 500);
+		const client = transport(
+			() =>
+				new Response(body.body, {
+					status: 404,
+					headers: { "content-type": "application/json", "content-length": "5000" },
+				}),
+		);
+		const error = failureOf(
+			await run(
+				call(getItem, { params: { id: "1" } }, { baseUrl: BASE, maxResponseBytes: 1_000 }),
+				client.layer,
+			),
+		);
+		expect(error).toMatchObject({
+			kind: "too-large",
+			status: 404,
+			source: "content-length",
+			limit: 1_000,
+		});
+		expect(body.pulled()).toBe(0);
+	});
+
+	it("still reads the prefix first while a retry can follow, and refuses the rest by its Content-Length", async () => {
+		const body = counted(10, 500);
+		const client = transport(
+			() =>
+				new Response(body.body, {
+					status: 404,
+					headers: { "content-type": "application/json", "content-length": "5000" },
+				}),
+		);
+		const error = failureOf(
+			await run(
+				call(
+					getItem,
+					{ params: { id: "1" } },
+					{ baseUrl: BASE, retries: 2, maxResponseBytes: 1_000, maxErrorBodyBytes: 600 },
+				),
+				client.layer,
+			),
+		);
+		expect(client.requests).toHaveLength(1);
+		expect(error).toMatchObject({ kind: "too-large", status: 404, source: "content-length" });
+		expect(body.pulled()).toBe(2);
+	});
+
+	it("fails with the deadline when a declared status's retry cannot wait within it, the rest unread", async () => {
+		const body = counted(10, 4);
+		const client = transport(
+			() => new Response(body.body, { status: 503, headers: { "retry-after": "10" } }),
+		);
+		const attempts: boolean[] = [];
+		const error = failureOf(
+			await run(
+				call(
+					getItem,
+					{ params: { id: "1" } },
+					{
+						baseUrl: BASE,
+						retries: 3,
+						retryDelay: 0,
+						deadline: 1_000,
+						maxErrorBodyBytes: 4,
+						onAttemptError: (_failure, { willRetry }) => {
+							attempts.push(willRetry);
+						},
+					},
+				),
+				client.layer,
+			),
+		);
+		expect(client.requests).toHaveLength(1);
+		expect(error).toMatchObject({ kind: "deadline" });
+		expect(error.lastFailure).toMatchObject({ kind: "status", status: 503 });
+		expect(attempts).toEqual([false]);
+		expect(body.pulled()).toBeLessThanOrEqual(2);
+	});
+
+	it("keeps the status on a declared body its schema rejects, and earns no tokens for a 503", async () => {
+		const budget = retryBudget({ ratio: 0.5, initial: 0, max: 10 });
+		const overloaded = transport(() => jsonReply({ unexpected: true }, 503));
+		const error = failureOf(
+			await run(
+				call(getItem, { params: { id: "1" } }, { baseUrl: BASE, retryBudget: budget }),
+				overloaded.layer,
+			),
+		);
+		expect(error).toBeInstanceOf(FetcherValidationError);
+		expect(error).toMatchObject({ kind: "validation", status: 503 });
+		expect(error.toSafeJSON()).toMatchObject({ kind: "validation", status: 503 });
+		expect(budget.tokens).toBe(0);
+
+		const answered = transport(() => jsonReply({ unexpected: true }, 200));
+		const other = failureOf(
+			await run(
+				call(getItem, { params: { id: "1" } }, { baseUrl: BASE, retryBudget: budget }),
+				answered.layer,
+			),
+		);
+		expect(other).toMatchObject({ kind: "validation", status: 200 });
+		expect(budget.tokens).toBe(0.5);
+	});
+
+	it("keeps the status of a validation failure a custom client raised, earning as that status does", async () => {
+		const budget = retryBudget({ ratio: 0.5, initial: 0, max: 10 });
+		const raise = (status: number | undefined) =>
+			Layer.succeed(
+				HttpClient.HttpClient,
+				HttpClient.make(() =>
+					Effect.fail(
+						new FetcherValidationError("nested", `${BASE}/items/1`, "problems", undefined, 1, {
+							status,
+						}) as unknown as HttpClientError.HttpClientError,
+					),
+				),
+			);
+		const overloaded = failureOf(
+			await run(
+				call(getItem, { params: { id: "1" } }, { baseUrl: BASE, retryBudget: budget }),
+				raise(503),
+			),
+		);
+		expect(overloaded).toBeInstanceOf(FetcherValidationError);
+		expect(overloaded).toMatchObject({ kind: "validation", status: 503 });
+		expect(budget.tokens).toBe(0);
+		// A verb's validation failure carries no status, and earns as it always did.
+		const plain = failureOf(
+			await run(
+				call(getItem, { params: { id: "1" } }, { baseUrl: BASE, retryBudget: budget }),
+				raise(undefined),
+			),
+		);
+		expect(plain.status).toBeUndefined();
+		expect(budget.tokens).toBe(0.5);
 	});
 });
 

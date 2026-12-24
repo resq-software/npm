@@ -72,7 +72,10 @@ export type DeclaredResponse = JsonResponse | EmptyResponse;
 /** The statuses that are followed as redirects, which cannot be declared. */
 export type RedirectStatus = 301 | 302 | 303 | 307 | 308;
 
-/** The statuses an endpoint resolves with, by status code. */
+/**
+ * The statuses an endpoint resolves with, by status code: `200` or `"200"`,
+ * which name the same property (so a quoted redirect status is refused too).
+ */
 export type DeclaredResponses = { readonly [status: number]: DeclaredResponse } & {
 	readonly [S in RedirectStatus]?: never;
 };
@@ -244,56 +247,65 @@ const templateParams = (path: unknown): ReadonlyArray<string> => {
 	return names;
 };
 
-/** The schema of a path parameter's spec, or a refusal. */
-const paramSchema = (name: string, spec: unknown): PathParamSchema => {
+// The checks below read each part of a definition once and return the frozen
+// copy the endpoint keeps, so what `call` runs is exactly what was checked: a
+// getter is not read twice, a non-enumerable spec is not dropped, and a later
+// change to the caller's objects changes nothing.
+
+/** A path parameter's spec, copied: a bare schema as it is, a wrapper as a frozen copy. */
+const copyParamSpec = (name: string, spec: unknown): PathParamSpec => {
 	if (Schema.isSchema(spec)) return spec as PathParamSchema;
-	if (isRecord(spec) && Schema.isSchema(spec.schema)) {
-		const { redact } = spec;
-		if (redact !== undefined && typeof redact !== "boolean") {
-			refuse(`path parameter "${name}": redact must be a boolean`);
+	if (isRecord(spec)) {
+		const { schema, redact } = spec;
+		if (Schema.isSchema(schema)) {
+			if (redact !== undefined && typeof redact !== "boolean") {
+				refuse(`path parameter "${name}": redact must be a boolean`);
+			}
+			return Object.freeze({ schema: schema as PathParamSchema, redact: redact === true });
 		}
-		return spec.schema as PathParamSchema;
 	}
 	return refuse(`path parameter "${name}" must be a schema, or { schema, redact? }`);
 };
 
-/** Checks that `params` has a spec for each name in the template, and no other. */
-const checkParams = (names: ReadonlyArray<string>, params: unknown): void => {
+/** A spec for each name in the template and no other, copied. */
+const copyParams = (names: ReadonlyArray<string>, params: unknown): PathParamSpecs => {
 	if (params === undefined) {
 		if (names.length > 0) refuse(`params must declare ${names.map((n) => `"${n}"`).join(", ")}`);
-		return;
+		return Object.freeze({});
 	}
 	if (!isRecord(params)) refuse("params must be an object");
 	const record = params as { readonly [key: string]: unknown };
-	for (const key of Object.keys(record)) {
+	// Every own name, a non-enumerable one included.
+	for (const key of Object.getOwnPropertyNames(record)) {
 		if (!names.includes(key)) refuse(`params declares "${key}", which the path does not hold`);
 	}
+	const copy: { [name: string]: PathParamSpec } = {};
 	for (const name of names) {
 		if (!Object.hasOwn(record, name)) refuse(`params must declare "${name}"`);
-		paramSchema(name, record[name]);
+		copy[name] = copyParamSpec(name, record[name]);
 	}
+	return Object.freeze(copy);
 };
 
-/** Checks that `query`, when set, is an object of schemas. */
-const checkQuery = (query: unknown): void => {
-	if (query === undefined) return;
-	if (!isRecord(query)) {
-		refuse("query must be an object of schemas");
-		return;
-	}
-	for (const [key, field] of Object.entries(query)) {
+/** The query's schemas, copied, or `undefined` for none. */
+const copyQuery = (query: unknown): QueryFields | undefined => {
+	if (query === undefined) return undefined;
+	if (!isRecord(query)) return refuse("query must be an object of schemas");
+	const copy: { [name: string]: QueryFieldSchema } = {};
+	for (const key of Object.keys(query)) {
+		const field = query[key];
 		if (!Schema.isSchema(field)) refuse(`query field "${key}" must be a schema`);
+		copy[key] = field as QueryFieldSchema;
 	}
+	return Object.freeze(copy);
 };
 
-/** Checks the declared statuses, for `method`. */
-const checkResponses = (method: string, responses: unknown): void => {
-	if (!isRecord(responses)) {
-		refuse("responses must be an object keyed by status");
-		return;
-	}
+/** The declared statuses for `method`, each copied as `json(schema)` or `empty()`. */
+const copyResponses = (method: string, responses: unknown): DeclaredResponses => {
+	if (!isRecord(responses)) return refuse("responses must be an object keyed by status");
 	const statuses = Object.keys(responses);
 	if (statuses.length === 0) refuse("responses must declare at least one status");
+	const copy: { [status: number]: DeclaredResponse } = {};
 	for (const key of statuses) {
 		const status = Number(key);
 		if (!/^[1-5]\d\d$/.test(key) || status < 100 || status > 599) {
@@ -303,14 +315,17 @@ const checkResponses = (method: string, responses: unknown): void => {
 			refuse(`response status ${status} is followed as a redirect, so it cannot be declared`);
 		}
 		const declared = responses[key];
-		const isJson =
-			isRecord(declared) && declared._tag === "json" && Schema.isSchema(declared.schema);
-		const isEmpty = isRecord(declared) && declared._tag === "empty";
+		const tag = isRecord(declared) ? declared._tag : undefined;
+		const schema = tag === "json" && isRecord(declared) ? declared.schema : undefined;
+		const isJson = tag === "json" && Schema.isSchema(schema);
+		const isEmpty = tag === "empty";
 		if (!isJson && !isEmpty) refuse(`response status ${status} must be json(schema) or empty()`);
 		if (method === "HEAD" && !isEmpty) {
 			refuse(`a HEAD response has no body, so status ${status} must be empty()`);
 		}
+		copy[status] = isEmpty ? EMPTY : json(schema as ResponseBodySchema);
 	}
+	return Object.freeze(copy);
 };
 
 //#endregion
@@ -386,21 +401,21 @@ export const endpoint = <
 		refuse(`method must be one of ${[...METHODS].join(", ")}`);
 	}
 	const names = templateParams(path);
-	checkParams(names, params);
-	checkQuery(query);
+	const keptParams = copyParams(names, params);
+	const keptQuery = copyQuery(query);
 	if (body !== undefined) {
 		if (method === "GET" || method === "HEAD") refuse(`a ${method} request has no body`);
 		if (!Schema.isSchema(body)) refuse("body must be a schema");
 	}
-	checkResponses(method as string, responses);
+	const keptResponses = copyResponses(method as string, responses);
 	const made: Endpoint<M, P, Params, Query, Body, Responses> = Object.freeze({
 		_tag: "Endpoint",
 		method: method as M,
 		path: path as P,
-		params: Object.freeze({ ...(isRecord(params) ? params : {}) }) as Params,
-		query: (isRecord(query) ? Object.freeze({ ...query }) : undefined) as Query | undefined,
+		params: keptParams as Params,
+		query: keptQuery as Query | undefined,
 		body: body as Body,
-		responses: Object.freeze({ ...(responses as object) }) as Responses,
+		responses: keptResponses as Responses,
 	});
 	MADE.add(made);
 	return made;

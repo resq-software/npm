@@ -101,6 +101,20 @@ describe("endpoint – types", () => {
 		expectTypeOf<EndpointResult<typeof health>>().toEqualTypeOf<FetcherResponse<null, 204>>();
 	});
 
+	it("reads a quoted status key as its status code", () => {
+		const quoted = endpoint({
+			method: "GET",
+			path: "/incidents/:id",
+			params: { id: Schema.String },
+			responses: { "200": json(Incident), "404": json(NotFound), 304: empty() },
+		});
+		expectTypeOf<EndpointResult<typeof quoted>>().toEqualTypeOf<
+			| FetcherResponse<{ readonly id: string; readonly title: string }, 200>
+			| FetcherResponse<{ readonly error: string }, 404>
+			| FetcherResponse<null, 304>
+		>();
+	});
+
 	it("requires the parameters, and leaves out a query whose fields are all optional", () => {
 		expectTypeOf<EndpointInput<typeof getIncident>>().toEqualTypeOf<{
 			readonly params: { readonly id: string };
@@ -172,6 +186,12 @@ describe("endpoint – types", () => {
 			path: "/x",
 			// @ts-expect-error: a followed redirect cannot be declared.
 			responses: { 301: empty() },
+		});
+		endpoint({
+			method: "GET",
+			path: "/x",
+			// @ts-expect-error: nor quoted.
+			responses: { "308": empty() },
 		});
 		// @ts-expect-error: json() takes a schema.
 		json({ id: "x" });

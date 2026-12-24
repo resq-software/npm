@@ -112,12 +112,20 @@ export type CallArgs<E extends AnyEndpoint> =
  * `data` the status's decoded body (`null` for one declared empty), so
  * narrowing on `status` narrows `data`.
  */
-export type EndpointResult<E extends AnyEndpoint> = {
-	readonly [S in keyof E["responses"] & number]: FetcherResponse<
-		DeclaredData<E["responses"][S]>,
-		S
+export type EndpointResult<E extends AnyEndpoint> = ResultMembers<
+	E["responses"]
+>[keyof ResultMembers<E["responses"]>];
+
+/** A declared status's key as its status code: `200` for `200` and for `"200"`. */
+type StatusCode<K> = K extends number ? K : K extends `${infer N extends number}` ? N : never;
+
+/** One result per declared status, keyed as declared. */
+type ResultMembers<R> = {
+	readonly [S in keyof R as [StatusCode<S>] extends [never] ? never : S]-?: FetcherResponse<
+		DeclaredData<R[S]>,
+		StatusCode<S>
 	>;
-}[keyof E["responses"] & number];
+};
 
 /** A refusal before anything is sent. */
 type Refusal = ReturnType<typeof rejectCall>;
@@ -250,15 +258,19 @@ const IS_TOKEN_CHAR = new RegExp(`^[${TOKEN_CHARS}]$`);
 
 const utf8 = new TextEncoder();
 
+/** A character percent-encoded, each UTF-8 byte once or twice: `%40`, `%2540`. */
+const escapesOf = (char: string): string =>
+	[...utf8.encode(char)].map((byte) => `%(?:25)?${byte.toString(16).padStart(2, "0")}`).join("");
+
 /**
- * One character of a value as a URL may carry it: as it is, percent-encoded
- * (each UTF-8 byte, once or twice: `%40`, `%2540`), or, for a space, `+`.
+ * One character of a value as a URL may carry it: as it is, or percent-encoded
+ * (see {@link escapesOf}) in either letter case (`s` as `%73` and as `%53`;
+ * the pattern's `i` flag covers raw letters and hex digits, not the byte a
+ * letter of the other case encodes to), or, for a space, `+`.
  */
 const charPattern = (char: string): string => {
-	const escapes = [...utf8.encode(char)]
-		.map((byte) => `%(?:25)?${byte.toString(16).padStart(2, "0")}`)
-		.join("");
-	const forms = [escapeRegExp(char), escapes];
+	const cases = new Set([char, char.toLowerCase(), char.toUpperCase()]);
+	const forms = [escapeRegExp(char), ...[...cases].map(escapesOf)];
 	if (char === " ") forms.push("\\+");
 	return `(?:${forms.join("|")})`;
 };

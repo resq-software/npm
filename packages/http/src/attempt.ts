@@ -45,7 +45,7 @@ import {
 } from "./errors.js";
 import { type DeclaredBody, type DeclaredStatuses, readDeclared } from "./declared.js";
 import type { KeyWitness } from "./idempotency.js";
-import { redactUrlWithPatterns } from "./observability.js";
+import { redactLinkHeader, redactUrlWithPatterns } from "./observability.js";
 import type { ResponseType, ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
 import {
@@ -61,7 +61,12 @@ import {
 } from "./redirect.js";
 import { makePrepare, unfollowedRedirect, witnessingKeys } from "./redirect-policy.js";
 import { parseResponse, validateResponse } from "./response.js";
-import { type AttemptFailure, parseRetryAfterMs, type RetryDecider } from "./retry.js";
+import {
+	type AttemptFailure,
+	parseRetryAfterMs,
+	type RetryDecider,
+	type RetryVerdict,
+} from "./retry.js";
 import {
 	callerTracerDisabledWhen,
 	currentTraceId,
@@ -196,7 +201,9 @@ export const runAttempt = <T>(
  * The {@link RetryDecider} of an attempt run outside a retry loop: nothing
  * follows any failure.
  */
-const unasked: RetryDecider = () => Effect.succeed("final");
+const unasked: RetryDecider = Object.assign(() => Effect.succeed<RetryVerdict>("final"), {
+	mayRetry: false,
+});
 
 /** {@link runAttempt}'s attempt, before its failures are made body-free. */
 const attemptOnce = <T>(
@@ -248,7 +255,14 @@ const attemptOnce = <T>(
 		 * redacted as this call redacts its own, whatever the call that built it
 		 * redacted.
 		 */
-		const redaction: CopyRedaction = { url: redactUrl, text: plan.scrub };
+		const redaction: CopyRedaction = {
+			url: redactUrl,
+			link: (value) => {
+				const redacted = redactLinkHeader(value, plan.redactedQueryNames);
+				return maskUrl === undefined ? redacted : maskUrl(redacted);
+			},
+			text: plan.scrub,
+		};
 		const passOn = (error: FetcherError): FetcherFailure => bodyFreeCopy(error, redaction);
 		const callerDisabledWhen = yield* callerTracerDisabledWhen;
 		const override = plan.clientSpan ? undefined : skippingEveryRequest(callerDisabledWhen);
@@ -374,6 +388,7 @@ const attemptOnce = <T>(
 							responseType: plan.responseType,
 							redactedQueryNames: plan.redactedQueryNames,
 							maskUrl,
+							scrub: plan.scrub,
 						};
 						// An endpoint call reads its declared statuses as its result.
 						const declaredRead =
@@ -430,13 +445,15 @@ const attemptOnce = <T>(
 					// for one declared empty): the endpoint's result type, so `T`.
 					((declaredBody._tag === "empty"
 						? null
-						: yield* validateResponse(
+						: // The failure keeps the status whose schema rejected the body.
+							yield* validateResponse(
 								parsed.raw,
 								attempt,
 								safeUrl,
 								declaredBody.schema,
 								traceId,
 								plan.validationErrors,
+								parsed.status,
 							)) as T);
 		return {
 			data,

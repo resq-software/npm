@@ -59,6 +59,63 @@ describe("endpoint – what it builds", () => {
 		expect(Object.keys(made.responses)).toEqual(["200"]);
 	});
 
+	it("copies and freezes each parameter wrapper and status, leaving the caller's objects as they were", () => {
+		const wrapper = { schema: Schema.String, redact: true };
+		const described = { _tag: "json", schema: Item };
+		const query = { full: Schema.optionalKey(Schema.Boolean) };
+		const made = endpoint({
+			method: "GET",
+			path: "/users/:email",
+			params: { email: wrapper },
+			query,
+			responses: { 200: described },
+		} as never) as unknown as {
+			readonly params: { readonly email: { readonly schema: unknown; readonly redact: boolean } };
+			readonly query: object;
+			readonly responses: { readonly 200: { readonly _tag: string; readonly schema: unknown } };
+		};
+		wrapper.redact = false;
+		described.schema = Schema.Struct({ other: Schema.Number }) as never;
+		expect(made.params.email).not.toBe(wrapper);
+		expect(made.params.email).toEqual({ schema: Schema.String, redact: true });
+		expect(Object.isFrozen(made.params.email)).toBe(true);
+		expect(made.responses[200]).not.toBe(described);
+		expect(made.responses[200]).toEqual({ _tag: "json", schema: Item });
+		expect(Object.isFrozen(made.responses[200])).toBe(true);
+		expect(made.query).not.toBe(query);
+		expect(Object.isFrozen(made.query)).toBe(true);
+		expect(Object.isFrozen(wrapper)).toBe(false);
+		expect(Object.isFrozen(described)).toBe(false);
+	});
+
+	it("keeps a parameter spec that is not enumerable, and reads a getter's spec once", () => {
+		const params = {};
+		Object.defineProperty(params, "id", { value: Schema.String, enumerable: false });
+		const hidden = endpoint({
+			method: "GET",
+			path: "/items/:id",
+			params,
+			responses: { 200: json(Item) },
+		} as never) as unknown as { readonly params: { readonly id?: unknown } };
+		expect(hidden.params.id).toBe(Schema.String);
+
+		let reads = 0;
+		const getter = {
+			get id() {
+				reads += 1;
+				return reads === 1 ? Schema.String : "not a schema";
+			},
+		};
+		const read = endpoint({
+			method: "GET",
+			path: "/items/:id",
+			params: getter,
+			responses: { 200: json(Item) },
+		} as never) as unknown as { readonly params: { readonly id?: unknown } };
+		expect(reads).toBe(1);
+		expect(read.params.id).toBe(Schema.String);
+	});
+
 	it("accepts a trailing slash, a literal colon inside a segment and every method", () => {
 		expect(build({ ...minimal, path: "/items/" })).not.toThrow();
 		expect(build({ ...minimal, path: "/models/flash:generate" })).not.toThrow();

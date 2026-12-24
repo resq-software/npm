@@ -35,6 +35,7 @@ import {
 	parseJson,
 	type ResponseReading,
 	readErrorBody,
+	readFailureMessage,
 	statusFailure,
 	tooLargeFailure,
 } from "./response.js";
@@ -92,17 +93,22 @@ const notEmptyMessage = (status: number): string => `Expected an empty body for 
  * - A status not in `declared` fails as a status failure, built as the verbs
  *   build it (a `2xx` one too, its message saying it was not declared), so it
  *   is retried, or not, as theirs is.
- * - A declared `2xx` status is read in full within `maxResponseBytes`.
+ * - A declared `2xx` status is read in full within `maxResponseBytes`, as is
+ *   any declared status once `decide` can no longer retry.
  * - A declared status of any other class is first read as a status failure
  *   reads it, within `maxErrorBodyBytes`, and the failure that would be built
- *   from it is put to `decide`. A retry follows: the attempt fails with that
- *   failure, its body discarded. None does: the rest of the body is read, in
- *   full within `maxResponseBytes`, and the response is the result.
+ *   from it is put to `decide`. A retry follows, or the deadline leaves a
+ *   retry no room: the attempt fails with that failure, its body discarded,
+ *   and the loop retries or fails with the deadline. None does: the rest of
+ *   the body is read, in full within `maxResponseBytes`, and the response is
+ *   the result.
  *
  * A body declared `empty()` must be empty (data `null`), or it fails as
  * `parse`; a `json()` body is parsed as the verbs parse one (an empty body is
  * `null`), or it fails as `parse`. A body past `maxResponseBytes` fails as
- * `too-large`, one that breaks off as `body-read`.
+ * `too-large`, one that breaks off as `body-read`. Every message is passed
+ * through `limits.scrub`, so a URL or masked value the body reader or the
+ * content type quotes is redacted.
  *
  * @param decide - Asks the retry loop whether a retry follows a failure.
  * @internal
@@ -149,7 +155,7 @@ export const readDeclared = (
 					)
 				: Effect.fail(
 						bodyReadFailure(
-							`Failed to parse response: ${error.message}`,
+							readFailureMessage(error.message, limits.scrub),
 							url,
 							status,
 							attempt,
@@ -163,24 +169,25 @@ export const readDeclared = (
 				return bytes.byteLength === 0
 					? Effect.succeed(null)
 					: Effect.fail(
-							parseFailure(
-								response,
-								url,
-								attempt,
-								traceId,
-								text,
-								limits.maxBodyChars,
-								notEmptyMessage(status),
-							),
+							parseFailure(response, url, attempt, traceId, text, limits.maxBodyChars, {
+								message: notEmptyMessage(status),
+								scrub: limits.scrub,
+							}),
 						);
 			}
 			return Effect.try({
 				try: () => parseJson(text),
-				catch: () => parseFailure(response, url, attempt, traceId, text, limits.maxBodyChars),
+				catch: () =>
+					parseFailure(response, url, attempt, traceId, text, limits.maxBodyChars, {
+						scrub: limits.scrub,
+					}),
 			});
 		};
 
-		if (succeeded) {
+		// A 2xx is never retried, and nor is anything once the retries are spent:
+		// the body is read in full at once, so a `Content-Length` past
+		// `maxResponseBytes` fails before a byte of it is read.
+		if (succeeded || !decide.mayRetry) {
 			const read = yield* readBody(response, {
 				maxBytes: limits.maxResponseBytes,
 				overflow: "fail",
@@ -198,7 +205,10 @@ export const readDeclared = (
 			traceId,
 			limits,
 		);
-		if ((yield* decide(failure)) === "retry") return yield* Effect.fail(failure);
+		// A retry, or the deadline failure a retry's wait cannot fit before: the
+		// attempt fails with the status failure, unread, and the loop acts on the
+		// decision. Only a final answer reads the rest.
+		if ((yield* decide(failure)) !== "final") return yield* Effect.fail(failure);
 		const bytes = yield* split.rest(limits.maxResponseBytes).pipe(Effect.catch(readFailure));
 		return { raw: yield* decode(bytes), body };
 	});

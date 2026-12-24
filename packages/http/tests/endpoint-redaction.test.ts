@@ -21,10 +21,15 @@
 // package span records the template as `http.route`.
 
 import { Effect, Exit, Layer, Schema, Tracer } from "effect";
-import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+	HttpClient,
+	type HttpClientError,
+	type HttpClientRequest,
+	HttpClientResponse,
+} from "effect/http";
 import { describe, expect, it } from "vitest";
 import { call, endpoint, json } from "../src/endpoint/index.js";
-import type { FetcherFailure } from "../src/index.js";
+import { FetcherError, type FetcherFailure, FetcherStatusError } from "../src/index.js";
 
 //#region Helpers
 
@@ -102,6 +107,12 @@ const leaks = (value: unknown): boolean => {
 	const text = JSON.stringify(value);
 	return text.includes(EMAIL) || text.includes(SENT);
 };
+
+/** A body that breaks off before its first byte. */
+const brokenBody = (): ReadableStream<Uint8Array> =>
+	new ReadableStream<Uint8Array>({
+		start: (controller) => controller.error(new Error("connection reset")),
+	});
 
 //#endregion
 
@@ -200,6 +211,13 @@ describe("call – a redacted path parameter", () => {
 		["a query value with + for the space", "/search?q=sec+ret@x"],
 		["a segment with an extension", "/users/sec%20ret@x.json"],
 		["another letter case", "/users/SEC%20RET%40X"],
+		["every byte encoded, in capitals", "/users/%53%45%43%20%52%45%54%40%58"],
+		["every byte encoded, in lower case", "/users/%73%65%63%20%72%65%74%40%78"],
+		["one capital encoded among raw letters", "/users/%53ec%20ret@x"],
+		[
+			"every byte double-encoded, in capitals",
+			"/users/%2553%2545%2543%2520%2552%2545%2554%2540%2558",
+		],
 	])("is masked in a header's URL: %s", async (_name, location) => {
 		const secret = endpoint({
 			method: "GET",
@@ -220,6 +238,123 @@ describe("call – a redacted path parameter", () => {
 			for (let round = 0; round < 3; round += 1) decoded = decodeURIComponent(decoded);
 			expect(decoded.toLowerCase()).not.toContain("sec ret@x");
 		}
+	});
+
+	it("is masked in a followed redirect's finalUrl that encodes it in capitals", async () => {
+		const secret = endpoint({
+			method: "GET",
+			path: "/users/:name",
+			params: { name: { schema: Schema.String, redact: true } },
+			responses: { 200: json(User) },
+		});
+		const client = transport((_request, index) =>
+			index === 1
+				? new Response(null, {
+						status: 302,
+						headers: { location: "/users/%53%45%43%20%52%45%54%40%58/profile" },
+					})
+				: named({ name: "x" }),
+		);
+		const result = successOf(
+			await run(call(secret, { params: { name: "sec ret@x" } }, { baseUrl: BASE }), client.layer),
+		);
+		expect(result.finalUrl).toBe(`${BASE}/users/REDACTED/profile`);
+	});
+
+	it("is masked in the Location and Link of failures a custom client raised, nested ones too", async () => {
+		const raisedUrl = `${BASE}/users/${SENT}`;
+		const raised = new FetcherStatusError("HTTP 409", raisedUrl, 409, undefined, 1, {
+			headers: {
+				location: `${raisedUrl}/v2`,
+				link: `<${raisedUrl}/v3>; rel="next"`,
+				etag: '"v1"',
+			},
+		});
+		const wrapper = new FetcherError("Request exceeded deadline", raisedUrl, 409, undefined, 1, {
+			kind: "deadline",
+			deadlineMs: 500,
+			cause: raised,
+			lastFailure: raised,
+		});
+		for (const thrown of [raised, wrapper]) {
+			const layer = Layer.succeed(
+				HttpClient.HttpClient,
+				HttpClient.make(() => Effect.fail(thrown as unknown as HttpClientError.HttpClientError)),
+			);
+			const error = failureOf(
+				await run(call(getUser, { params: { email: EMAIL } }, { baseUrl: BASE }), layer),
+			);
+			const copy = thrown === raised ? error : error.lastFailure;
+			expect(copy).toMatchObject({
+				kind: "status",
+				headers: {
+					location: `${BASE}/users/REDACTED/v2`,
+					link: `<${BASE}/users/REDACTED/v3>; rel="next"`,
+					etag: '"v1"',
+				},
+			});
+			expect(Object.isFrozen((copy as { headers?: object }).headers)).toBe(true);
+			expect(JSON.stringify((copy as { headers?: object }).headers)).not.toContain(SENT);
+		}
+		// The client's own errors are not touched.
+		expect(raised.headers?.location).toBe(`${raisedUrl}/v2`);
+	});
+
+	it.each([
+		{ status: 200, retries: 0 },
+		{ status: 404, retries: 0 },
+		{ status: 404, retries: 2 },
+	])(
+		"is masked in the message of a declared $status body that breaks off (retries: $retries)",
+		async ({ status, retries }) => {
+			const withMissing = endpoint({
+				method: "GET",
+				path: "/users/:email",
+				params: { email: { schema: Schema.String, redact: true } },
+				responses: { 200: json(User), 404: json(User) },
+			});
+			const client = transport(
+				() =>
+					new Response(brokenBody(), {
+						status,
+						headers: { "content-type": "application/json" },
+					}),
+			);
+			const error = failureOf(
+				await run(
+					call(
+						withMissing,
+						{ params: { email: EMAIL } },
+						{ baseUrl: BASE, retries, retryDelay: 0 },
+					),
+					client.layer,
+				),
+			);
+			expect(client.requests).toHaveLength(1);
+			expect(error).toMatchObject({ kind: "transport", reason: "body-read", status });
+			expect(error.message).toContain("Failed to parse response");
+			expect(error.message).toContain(`${BASE}/users/REDACTED`);
+			expect(error.message.includes(EMAIL) || error.message.includes(SENT)).toBe(false);
+			expect(leaks(error)).toBe(false);
+		},
+	);
+
+	it("is masked in a parse failure's content type and message", async () => {
+		const client = transport(
+			() =>
+				new Response("<html>", {
+					status: 200,
+					headers: { "content-type": `text/html; origin=${BASE}/users/${SENT}` },
+				}),
+		);
+		const error = failureOf(
+			await run(call(getUser, { params: { email: EMAIL } }, { baseUrl: BASE }), client.layer),
+		);
+		expect(error).toMatchObject({ kind: "parse", status: 200 });
+		expect(error.message).toContain("REDACTED");
+		expect(error.message.includes(EMAIL) || error.message.includes(SENT)).toBe(false);
+		expect(String((error as { contentType?: string }).contentType)).toContain("REDACTED");
+		expect(leaks(error)).toBe(false);
 	});
 
 	it("masks only a whole token, so a segment that holds the value inside other text stays", async () => {

@@ -307,7 +307,7 @@ const masked = (
 ): FetcherFailure =>
 	maskUrl === undefined || !isFetcherError(error)
 		? error
-		: bodyFreeCopy(error, { url: maskUrl, text: maskUrl });
+		: bodyFreeCopy(error, { url: maskUrl, link: maskUrl, text: maskUrl });
 
 /**
  * Runs one call and reports how it ended to its `onSettled`, exactly once,
