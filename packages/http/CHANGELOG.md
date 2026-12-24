@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 3.8.0
+
+### Minor Changes
+
+- [#475](https://github.com/resq-software/npm/pull/475) [`f4d6656`](https://github.com/resq-software/npm/commit/f4d6656e2bbd54db87794c9a053fea7880de3a29) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add the @resq-systems/http/testing subpath with mockHttpClient, reply helpers and a loopback server for tests
+
 ## 3.7.0
 
 ### Minor Changes
