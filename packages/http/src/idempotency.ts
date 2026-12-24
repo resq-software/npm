@@ -134,6 +134,32 @@ export const findInvalidIdempotencyKey = (
 };
 
 /**
+ * The `Idempotency-Key` a call sets in its own `headers`, as the request would
+ * carry it: Effect stores header names in lower case and keeps the last value
+ * set, so this is the last entry whose name matches in any case. Without the
+ * `idempotencyKey` option it is the call's key, sent only to the first
+ * request's origin as the option's is.
+ *
+ * `undefined` when `headers` sets none, or when what would be sent is not a
+ * string, or cannot be read (only untyped code can pass either): such a header
+ * is then left on the request as it was.
+ *
+ * @internal
+ */
+export const headerIdempotencyKey = (headers: unknown): string | undefined => {
+	if (typeof headers !== "object" || headers === null) return undefined;
+	let entries: ReadonlyArray<readonly [string, unknown]>;
+	try {
+		entries = Object.entries(headers);
+	} catch {
+		return undefined;
+	}
+	const matching = entries.filter(([name]) => name.toLowerCase() === IDEMPOTENCY_KEY_HEADER);
+	const sent = matching.at(-1)?.[1];
+	return typeof sent === "string" ? sent : undefined;
+};
+
+/**
  * The methods RFC 9110 §9.2.2 calls idempotent, which the built-in retry rule retries
  * without an idempotency key. Any other method (`POST`, `PATCH`, or one only a
  * JavaScript caller can pass) is retried by default only when every request
