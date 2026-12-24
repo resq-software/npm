@@ -111,15 +111,60 @@ export const runFetch = <T>(
 		}),
 	);
 
+/** Why `head()` and `headResponse()` refuse a `schema`. */
+const HEAD_SCHEMA_REFUSAL =
+	'Invalid option "schema": a HEAD response has no body to validate, so head() and headResponse() take none';
+
+/**
+ * Whether a run's options set a `schema`. One that cannot be read counts as
+ * unset here: pre-flight refuses it, as it would on any verb.
+ */
+const setsSchema = (once: FetcherOptions<unknown>): boolean => {
+	try {
+		return Reflect.get(once, "schema") !== undefined;
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * The call `head()` and `headResponse()` make, on a `makeFetcher` client too: a
+ * `HEAD` that resolves to its response with no data. A `HEAD` response has no
+ * body, so a `schema` (from a caller without types, or a cast) is refused as
+ * `invalid-option` before anything is sent, rather than run against nothing.
+ *
+ * @param client - A `makeFetcher` client's defaults, as {@link runFetch} takes them.
+ * @internal
+ */
+export const runHead = (
+	input: string,
+	options: Omit<FetcherOptions<unknown>, "schema">,
+	params: QueryParams | undefined,
+	client?: ClientDefaults,
+): ResponseEffect<void> =>
+	withoutData(
+		Effect.suspend(() =>
+			start<unknown>(options, client, (once, redactedQueryNames) =>
+				setsSchema(once)
+					? rejectCall(
+							HEAD_SCHEMA_REFUSAL,
+							redactUrlWithPatterns(input, redactedQueryNames),
+							"invalid-option",
+						)
+					: { _tag: "Call", input, method: "HEAD", params, body: { value: undefined } },
+			),
+		),
+	);
+
 /**
  * The call `request()` and `requestResponse()` make: `init` is the options, and
  * holds the `url`, `method`, `params` and `body` too, read once each when the
  * call runs and checked before the options are. Anything but an options object it can read is refused, with the
  * client's defaults (its `onError` included) as the run's options.
  *
- * @param headWithoutData - Resolve a `HEAD` call with no data, as
- *   `headResponse()` does (`requestResponse()`); otherwise its data is `null`,
- *   as `head()`'s is (`request()`).
+ * @param headWithoutData - Resolve a `HEAD` call with no data, as `head()` and
+ *   `headResponse()` do (`requestResponse()`); otherwise its data is `null`, as
+ *   `fetcher(url, "HEAD")`'s is (`request()`).
  * @internal
  */
 export const runRequest = <T>(
@@ -370,7 +415,7 @@ const rejectionHook = <T>(
 };
 
 /**
- * A `HEAD` response as `headResponse()` resolves to it: with no data.
+ * A `HEAD` response as `head()` and `headResponse()` resolve to it: with no data.
  *
  * @internal
  */

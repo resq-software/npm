@@ -113,6 +113,12 @@ describe("the plain verbs", () => {
 	it("keep resolving to the data alone", () => {
 		expectTypeOf(get<User>(URL)).toEqualTypeOf<Result<User>>();
 		expectTypeOf(get(URL, { schema: Item })).toEqualTypeOf<Result<{ readonly id: number }>>();
-		expectTypeOf(head(URL)).toEqualTypeOf<Result<unknown>>();
+	});
+
+	it("give head() the response with no data, as headResponse() has, and no schema", () => {
+		expectTypeOf(head(URL)).toEqualTypeOf<Result<FetcherResponse<void>>>();
+		expectTypeOf(head).toEqualTypeOf(headResponse);
+		// @ts-expect-error a HEAD response has no body to validate
+		head(URL, { schema: Item });
 	});
 });

@@ -109,8 +109,9 @@ export function requestResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 /**
  * Issue a request as {@link request} does, and resolve to the
  * {@link FetcherResponse}: its `data`, `status`, `headers`, URLs, `attempts` and
- * duration. A `HEAD` call resolves with no data (`undefined`), as
- * `headResponse()` does; `request()` resolves it to `null`, as `head()` does.
+ * duration. A `HEAD` call resolves with no data (`undefined`), as `head()` and
+ * `headResponse()` do; `request()` resolves it to `null`, as
+ * `fetcher(url, "HEAD")` does.
  *
  * @example
  * ```ts

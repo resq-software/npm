@@ -33,7 +33,6 @@ import {
 	fetcher,
 	get,
 	getResponse,
-	head,
 	headResponse,
 	options,
 	optionsResponse,
@@ -64,7 +63,6 @@ describe("responseType on the plain verbs", () => {
 		expectTypeOf(get(URL, { responseType: "void" })).toEqualTypeOf<Result<void>>();
 		expectTypeOf(del(URL, { responseType: "text" })).toEqualTypeOf<Result<string>>();
 		expectTypeOf(options(URL, { responseType: "bytes" })).toEqualTypeOf<Result<Bytes>>();
-		expectTypeOf(head(URL, { responseType: "void" })).toEqualTypeOf<Result<void>>();
 	});
 
 	it("types the body verbs with every body type", () => {
@@ -133,7 +131,6 @@ describe("responseType on the plain verbs", () => {
 		expectTypeOf(get(URL, { responseType: "json" })).toEqualTypeOf<Result<unknown>>();
 		expectTypeOf(get<User>(URL)).toEqualTypeOf<Result<User>>();
 		expectTypeOf(get(URL, widened)).toEqualTypeOf<Result<User>>();
-		expectTypeOf(head(URL)).toEqualTypeOf<Result<unknown>>();
 	});
 
 	it("refuses a responseType it does not know", () => {

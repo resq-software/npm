@@ -346,7 +346,7 @@ const ack = post("https://api.example.com/events", event, { responseType: "void"
 - `"json"`, `"text"` and `"bytes"` read within `maxResponseBytes`, and a larger body fails as `too-large` as before. `"void"` reads nothing, so the limit does not apply: a fetch body is cancelled at once, and on any other `HttpClient` backend the body goes when the attempt ends, as every response does.
 - `"text"` reads the `charset` parameter as the WHATWG MIME type parser does (a `;` inside a quoted value does not end it, escapes are undone, an empty value is skipped), drops a leading byte-order mark and replaces malformed bytes. An unknown, empty or `replacement` label falls back to UTF-8.
 - A `schema` validates the value read: the parsed JSON, the string, the bytes or `undefined`. A schema's type is the call's type, so `get(url, { responseType: "text", schema: Schema.NumberFromString })` is an `Effect<number, ...>`.
-- With a literal `responseType` and no schema, every verb, `fetcher()` (its method given or left `undefined`) and the `*Response` verbs type the result as the type reads it. With a schema, the schema's own output type is kept, literal or branded. An explicit type argument (`get<User>(url, { responseType: "text" })`, even `get<"text">(...)`) is kept as the result type, an unchecked assertion as without the option. `headResponse()`'s `data` stays `undefined`.
+- With a literal `responseType` and no schema, every verb, `fetcher()` (its method given or left `undefined`) and the `*Response` verbs type the result as the type reads it. With a schema, the schema's own output type is kept, literal or branded. An explicit type argument (`get<User>(url, { responseType: "text" })`, even `get<"text">(...)`) is kept as the result type, an unchecked assertion as without the option. `head()`'s and `headResponse()`'s `data` stays `undefined`.
 - Any other value fails pre-flight as `rejected` with reason `invalid-option`, before anything is sent.
 
 ### Error callback (`onError`)
@@ -436,7 +436,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
 
 ### Convenience Methods
 
-All return `Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>`; each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)). To share options across calls, make a client with `makeFetcher` (see [Clients with defaults](#clients-with-defaults-makefetcher)).
+All but `head` return `Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>`, resolving to the data; `head` resolves to the response (below). Each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)). To share options across calls, make a client with `makeFetcher` (see [Clients with defaults](#clients-with-defaults-makefetcher)).
 
 | Function | Signature |
 |----------|-----------|
@@ -451,7 +451,17 @@ All return `Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>`; each has a
 
 `del` and `options` take a body as `options.body`, typed by `options.bodyType` (see [One-object calls](#one-object-calls-request)).
 
-A response with an empty body resolves to `null`: every `head()` call, a `204`, and any other `2xx` without a body (with a `schema`, `null` is what gets validated). `head()` does not return the response headers, so it serves as an existence or reachability check (a non-2xx status fails with `status` set); to read `Content-Length` or `ETag`, use `headResponse()` (see [Response metadata](#response-metadata)).
+A response with an empty body resolves to `null`: a `204`, and any other `2xx` without a body (with a `schema`, `null` is what gets validated).
+
+`head()` resolves to the response with no `data`, as `headResponse()` does: its `status`, `headers` (`Content-Length`, `ETag`, ...), URLs, attempts and trace ID (see [Response metadata](#response-metadata)). A non-2xx status fails with a `FetcherStatusError`.
+
+```ts
+const { headers } = yield* head("/files/report.pdf");
+const size = Number(headers["content-length"]);
+```
+
+- **It takes no `schema`.** A `HEAD` response has no body to validate, so the type leaves `schema` out, and one passed anyway (from untyped code, or through a cast) fails the call before anything is sent, as a `rejected` failure with `reason: "invalid-option"`.
+- **For the old result**, `null` on any `2xx`, call `fetcher(url, "HEAD")` or `request({ url, method: "HEAD" })`, which resolve a `HEAD` call to its data.
 
 All methods support schema overloads for compile-time type safety:
 
@@ -466,7 +476,7 @@ const user = get("/api/users/1", { schema: UserSchema });
 
 ### One-object calls (`request`)
 
-`request(init)` takes the whole call as one object: `url`, `method` (`"GET"` when left out), `params` and `body`, beside any option. `requestResponse(init)` is its `*Response` twin. Both run the verbs' path, so a call resolves and fails as the verb for its method does, with the same pre-flight, retries, redirects and hooks. A `HEAD` call resolves as `head()` and `headResponse()` do: `requestResponse()` leaves out `data`.
+`request(init)` takes the whole call as one object: `url`, `method` (`"GET"` when left out), `params` and `body`, beside any option. `requestResponse(init)` is its `*Response` twin. Both run the verbs' path, so a call resolves and fails as the verb for its method does, with the same pre-flight, retries, redirects and hooks. A `HEAD` call made with `requestResponse()` resolves as `head()` and `headResponse()` do, without `data`; one made with `request()` resolves to `null`, as `fetcher(url, "HEAD")` does.
 
 ```ts
 import { request } from "@resq-systems/http";
@@ -504,7 +514,7 @@ const size = Number(file["content-length"]);
 
 | Field | What it is |
 |-------|------------|
-| `data` | The decoded body, validated against `schema` when one is set. `headResponse` has none (`undefined`) and takes no `schema` |
+| `data` | The decoded body, validated against `schema` when one is set. `head` and `headResponse` have none (`undefined`) and take no `schema` |
 | `status` | The final response's status, after any redirect |
 | `headers` | The final response's headers, as Effect's `Headers`: every value is readable, and inspecting the object (logging it, `toJSON`) masks the names Effect redacts |
 | `url` | The request URL, redacted as `FetcherError.url` is, fragment included |
