@@ -459,6 +459,68 @@ export function npmErrorSummary(text) {
 }
 
 /**
+ * Configures each package in turn, pausing between npm calls. After a package
+ * fails because npm had no terminal to ask for two-factor authentication, the
+ * rest are not tried: each would fail the same way and count toward the
+ * registry's rate limit.
+ *
+ * @template {{ name: string }} P
+ * @param {readonly P[]} packages - The packages, in order.
+ * @param {(pkg: P) => Promise<string>} configure - Configures one; resolves to its outcome.
+ * @param {() => Promise<void>} pause - Waits between two packages.
+ * @returns {Promise<Array<{ name: string, outcome: string }>>} One outcome per
+ *   package, `not-tried` for those skipped.
+ */
+export async function configureEach(packages, configure, pause) {
+	const outcomes = [];
+	for (const [index, pkg] of packages.entries()) {
+		if (outcomes.some(({ outcome }) => outcome === "needs-terminal")) {
+			outcomes.push({ name: pkg.name, outcome: "not-tried" });
+			continue;
+		}
+		if (index > 0) await pause();
+		outcomes.push({ name: pkg.name, outcome: await configure(pkg) });
+	}
+	return outcomes;
+}
+
+/**
+ * Says whether an outcome of {@link configureEach} leaves work to do.
+ *
+ * @param {string} outcome
+ * @returns {boolean} False only for a created, already trusted or (in a dry
+ *   run) would-create publisher.
+ */
+export function isProblem(outcome) {
+	return !["created", "trusted", "would-create"].includes(outcome);
+}
+
+/**
+ * Says whether npm's output reports that it wanted two-factor authentication
+ * it could not get: `EOTP`, or a one-time password it had no terminal to ask
+ * for.
+ *
+ * @param {string} text - npm's output.
+ * @returns {boolean}
+ */
+export function wantsOneTimePassword(text) {
+	return /\bEOTP\b|one-time pass|\botp\b/i.test(String(text));
+}
+
+/**
+ * Reads why an `npm trust` call failed, from npm's output.
+ *
+ * @param {string} text - npm's output.
+ * @returns {"2fa" | "forbidden" | "unknown"} `2fa` when npm wanted two-factor
+ *   authentication it could not get, `forbidden` for a 403, `unknown` otherwise.
+ */
+export function trustFailureKind(text) {
+	if (wantsOneTimePassword(text)) return "2fa";
+	if (/\bE403\b|\b403 Forbidden\b/.test(String(text))) return "forbidden";
+	return "unknown";
+}
+
+/**
  * @typedef {object} PackageInfo
  * @property {string} dir - The directory under packages/.
  * @property {string} name - The package name.
@@ -686,18 +748,45 @@ function lastLine(text) {
  * to prompt for a one-time password; interactive runs share this terminal, so
  * it can.
  */
+/**
+ * Whether npm can prompt here. It asks for two-factor authentication (a login
+ * URL to open, or a one-time password) only on a terminal.
+ */
+function hasTerminal() {
+	return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+/**
+ * Runs npm. An `interactive` call on a terminal shares it, so npm can prompt;
+ * without one, npm cannot prompt anyway, so its output is captured, to explain
+ * a failure, and then printed as it would have been.
+ *
+ * @returns {{ status: number, stdout: string, stderr: string, captured: boolean }}
+ *   `captured` is false when npm wrote straight to the terminal.
+ */
 function runNpm(args, { interactive = false } = {}) {
+	const shared = interactive && hasTerminal();
 	const options = {
 		cwd: REPO_ROOT,
 		encoding: "utf8",
-		stdio: interactive ? "inherit" : ["ignore", "pipe", "pipe"],
+		stdio: shared ? "inherit" : [interactive ? "inherit" : "ignore", "pipe", "pipe"],
 	};
 	const result =
 		process.platform === "win32"
 			? spawnSync(windowsCommandLine(args), { ...options, shell: true })
 			: spawnSync("npm", args, options);
 	if (result.error) throw result.error;
-	return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+	const run = {
+		status: result.status ?? 1,
+		stdout: result.stdout ?? "",
+		stderr: result.stderr ?? "",
+		captured: !shared,
+	};
+	if (interactive && !shared) {
+		process.stdout.write(run.stdout);
+		process.stderr.write(run.stderr);
+	}
+	return run;
 }
 
 function listTrust(name) {
@@ -706,7 +795,7 @@ function listTrust(name) {
 		const output = `${result.stdout}\n${result.stderr}`;
 		return {
 			ok: false,
-			reason: /one-time pass|EOTP|\botp\b/i.test(output)
+			reason: wantsOneTimePassword(output)
 				? "npm wants 2FA before it lists publishers; it will ask while creating instead"
 				: npmErrorSummary(output),
 		};
@@ -782,6 +871,17 @@ async function configurePackage(pkg, { repository, workflow, environment, dryRun
 		return "created";
 	}
 	console.log(`  ✖ npm trust exited with status ${result.status}; npm's error is above.`);
+	// Output npm wrote straight to the terminal cannot be read: give every hint.
+	const kind = result.captured ? trustFailureKind(`${result.stdout}\n${result.stderr}`) : "unknown";
+	if (kind === "2fa") {
+		console.log("    npm wanted two-factor authentication it had no terminal to ask for (EOTP).");
+		return "needs-terminal";
+	}
+	if (kind === "unknown") {
+		console.log(
+			"    EOTP means npm wanted two-factor authentication it could not ask for: run this from a terminal.",
+		);
+	}
 	console.log(
 		`    403 Forbidden means npm will not let this account manage ${pkg.name}: it needs write access (see \`${printableCommand(["access", "list", "collaborators", pkg.name, ...registryArgs(pkg.name)])}\`) and two-factor authentication turned on.`,
 	);
@@ -879,7 +979,7 @@ async function main(argv) {
 	if (!options.dryRun && !options.yes) {
 		if (!process.stdin.isTTY) {
 			throw new Error(
-				"Not continuing without confirmation: pass --yes, or run this from a terminal.",
+				"Not continuing without confirmation. Run this from a terminal: npm needs one to ask for two-factor authentication while it creates the publishers (--yes skips this question, not npm's).",
 			);
 		}
 		const proceed = await confirm(
@@ -891,20 +991,24 @@ async function main(argv) {
 		}
 	}
 
-	const outcomes = [];
-	for (const [index, { pkg }] of targets.entries()) {
-		if (index > 0 && !options.dryRun) await sleep(CALL_SPACING_MS);
-		outcomes.push({
-			name: pkg.name,
-			outcome: await configurePackage(pkg, {
+	if (!options.dryRun && !hasTerminal()) {
+		console.log(
+			"\nNo terminal: npm cannot ask for two-factor authentication here, so creating a publisher will likely fail with EOTP. If it does, this stops after that package.",
+		);
+	}
+
+	const outcomes = await configureEach(
+		targets.map(({ pkg }) => pkg),
+		(pkg) =>
+			configurePackage(pkg, {
 				repository,
 				workflow: options.workflow,
 				environment: options.environment,
 				dryRun: options.dryRun,
 				loggedIn,
 			}),
-		});
-	}
+		() => (options.dryRun ? Promise.resolve() : sleep(CALL_SPACING_MS)),
+	);
 
 	const namesWith = (outcome) =>
 		outcomes.filter((entry) => entry.outcome === outcome).map((entry) => entry.name);
@@ -914,6 +1018,8 @@ async function main(argv) {
 		["would create", namesWith("would-create")],
 		["needs attention", namesWith("attention")],
 		["failed", namesWith("failed")],
+		["needs a terminal", namesWith("needs-terminal")],
+		["not tried", namesWith("not-tried")],
 	].filter(([, names]) => names.length > 0);
 	console.log("\nSummary:");
 	for (const [label, names] of rows) {
@@ -924,7 +1030,10 @@ async function main(argv) {
 			"\nNext: publish within 2 days. Merge the release PR, or re-run the failed Release workflow run.",
 		);
 	}
-	const problems = namesWith("attention").length + namesWith("failed").length + denied.length;
+	if (namesWith("needs-terminal").length > 0) {
+		console.log(`\n${TERMINAL_HELP}`);
+	}
+	const problems = outcomes.filter(({ outcome }) => isProblem(outcome)).length + denied.length;
 	return problems > 0 ? 1 : 0;
 }
 
@@ -942,6 +1051,9 @@ function packagesWithoutWriteAccess(planned, user) {
 			: [];
 	});
 }
+
+const TERMINAL_HELP =
+	"npm wanted two-factor authentication (EOTP) and had no terminal to ask on. Run this script from a terminal, not through a pipe or another program's shell: npm then shows a login link to open, or asks for a one-time password.";
 
 function twoFactorHelp(user) {
 	return [

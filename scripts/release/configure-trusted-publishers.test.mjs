@@ -26,8 +26,10 @@ import { describe, it } from "node:test";
 import {
 	classifyTrust,
 	compareVersions,
+	configureEach,
 	DEFAULT_WORKFLOW,
 	hasWriteAccess,
+	isProblem,
 	npmErrorSummary,
 	parseCollaborators,
 	parseArgs,
@@ -42,7 +44,9 @@ import {
 	sharedRepository,
 	printableCommand,
 	trustCommandArgs,
+	trustFailureKind,
 	twoFactorState,
+	wantsOneTimePassword,
 	windowsCommandLine,
 	writersOf,
 } from "./configure-trusted-publishers.mjs";
@@ -424,6 +428,103 @@ describe("twoFactorState", () => {
 		assert.equal(twoFactorState(profile({ name: "eng" })), "unknown");
 		assert.equal(twoFactorState(profile({ name: "eng", tfa: { pending: false } })), "unknown");
 		assert.equal(twoFactorState(profile(["eng"])), "unknown");
+	});
+});
+
+describe("wantsOneTimePassword", () => {
+	it("recognises npm's EOTP error and its one-time password prompt", () => {
+		assert.equal(wantsOneTimePassword("npm error code EOTP\nnpm error This operation requires a one-time password."), true);
+		assert.equal(wantsOneTimePassword("This operation requires a one-time password from your authenticator."), true);
+		assert.equal(wantsOneTimePassword("npm ERR! Enter OTP:"), true);
+	});
+
+	it("does not read other failures as 2FA", () => {
+		assert.equal(wantsOneTimePassword("npm error code E403\nnpm error 403 403 Forbidden - PUT …"), false);
+		assert.equal(wantsOneTimePassword("npm error code E404"), false);
+		assert.equal(wantsOneTimePassword("a hotpot of output"), false);
+	});
+});
+
+describe("trustFailureKind", () => {
+	it("reads EOTP as 2fa, even beside a 403", () => {
+		assert.equal(trustFailureKind("npm error code EOTP\nnpm error 403 Forbidden"), "2fa");
+	});
+
+	it("reads a 403 as forbidden", () => {
+		assert.equal(trustFailureKind("npm error code E403\nnpm error 403 403 Forbidden - POST https://…"), "forbidden");
+		assert.equal(trustFailureKind("npm error 403 Forbidden - POST https://…"), "forbidden");
+	});
+
+	it("reads anything else as unknown", () => {
+		assert.equal(trustFailureKind("npm error code E409\nnpm error 409 Conflict"), "unknown");
+		assert.equal(trustFailureKind(""), "unknown");
+	});
+});
+
+describe("configureEach", () => {
+	const named = (...names) => names.map((name) => ({ name }));
+
+	it("configures every package in order, pausing between them", async () => {
+		const events = [];
+		const outcomes = await configureEach(
+			named("a", "b", "c"),
+			async ({ name }) => {
+				events.push(name);
+				return "created";
+			},
+			async () => {
+				events.push("pause");
+			},
+		);
+		assert.deepEqual(events, ["a", "pause", "b", "pause", "c"]);
+		assert.deepEqual(
+			outcomes.map(({ outcome }) => outcome),
+			["created", "created", "created"],
+		);
+	});
+
+	it("keeps going after an ordinary failure", async () => {
+		const outcomes = await configureEach(
+			named("a", "b"),
+			async ({ name }) => (name === "a" ? "failed" : "created"),
+			async () => {},
+		);
+		assert.deepEqual(outcomes, [
+			{ name: "a", outcome: "failed" },
+			{ name: "b", outcome: "created" },
+		]);
+	});
+
+	it("stops calling npm after a package needs a terminal for 2FA", async () => {
+		const tried = [];
+		let pauses = 0;
+		const outcomes = await configureEach(
+			named("a", "b", "c", "d"),
+			async ({ name }) => {
+				tried.push(name);
+				return name === "b" ? "needs-terminal" : "created";
+			},
+			async () => {
+				pauses += 1;
+			},
+		);
+		assert.deepEqual(tried, ["a", "b"]);
+		assert.equal(pauses, 1);
+		assert.deepEqual(outcomes, [
+			{ name: "a", outcome: "created" },
+			{ name: "b", outcome: "needs-terminal" },
+			{ name: "c", outcome: "not-tried" },
+			{ name: "d", outcome: "not-tried" },
+		]);
+	});
+});
+
+describe("isProblem", () => {
+	it("counts everything but a created, trusted or would-create publisher", () => {
+		for (const outcome of ["created", "trusted", "would-create"]) assert.equal(isProblem(outcome), false);
+		for (const outcome of ["attention", "failed", "needs-terminal", "not-tried"]) {
+			assert.equal(isProblem(outcome), true);
+		}
 	});
 });
 

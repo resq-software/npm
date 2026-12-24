@@ -1,5 +1,5 @@
 <!--
-  Copyright 2026 ResQ
+  Copyright 2026 ResQ Systems, Inc.
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -41,7 +41,7 @@ node scripts/release/configure-trusted-publishers.mjs --dry-run   # look first
 node scripts/release/configure-trusted-publishers.mjs
 ```
 
-The [script](../scripts/release/configure-trusted-publishers.mjs) runs `npm trust github` for each package and skips packages that already trust `release.yml`. npm asks for 2FA on the first call. On the npm website you can choose to skip 2FA for the next 5 minutes, which lets the rest go through without more prompts.
+The [script](../scripts/release/configure-trusted-publishers.mjs) runs `npm trust github` for each package and skips packages that already trust `release.yml`. npm asks for 2FA on the first call. On the npm website you can choose to skip 2FA for the next 5 minutes, which lets the rest go through without more prompts. Run it from a terminal: npm can ask for 2FA only there. Through a pipe or another program's shell, npm fails with `EOTP`, and the script stops after the first package and says so, rather than spending the registry's rate limit on calls that would fail the same way.
 
 **Do this right before the publish.** npm requires a new trusted publisher to complete its first publish within 2 days of being created. That is why, by default, the script only configures packages whose `package.json` version is not on npm yet: the ones the next release run will publish.
 
