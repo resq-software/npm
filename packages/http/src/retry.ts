@@ -145,6 +145,14 @@ export interface CallProgress {
 }
 
 /**
+ * The budget token a retry took: spent once the retry's attempt starts its
+ * send, given back if the retry ends before that.
+ */
+interface RetryTokenClaim {
+	spent: boolean;
+}
+
+/**
  * The hooks that observe the retry loop, taken from {@link FetcherOptions}.
  *
  * @internal
@@ -574,13 +582,19 @@ export const runWithRetries = <T extends { readonly status: number }>(
 		const attemptWithRetries = (
 			retriesDone: number,
 			deadlineAt: number | undefined,
+			claim?: RetryTokenClaim,
 		): Effect.Effect<T, AttemptFailure> =>
 			Effect.suspend(() => {
 				attempt = retriesDone + 1;
 				const starting = attempt;
 				if (hooks.progress !== undefined) hooks.progress.attempts = starting;
+				// The retry this attempt is starts its send: its budget token is spent.
+				const send = Effect.suspend(() => {
+					if (claim !== undefined) claim.spent = true;
+					return runAttempt(starting);
+				});
 				const { onAttempt } = hooks;
-				if (onAttempt === undefined) return runAttempt(starting);
+				if (onAttempt === undefined) return send;
 				return Effect.andThen(
 					runObserver("onAttempt", () => onAttempt(starting)),
 					Effect.suspend(() =>
@@ -588,7 +602,7 @@ export const runWithRetries = <T extends { readonly status: number }>(
 						// send before the race's abort branch runs, though its listener has
 						// already fired. Waiting here leaves the outcome to that branch, which
 						// ends the run as aborted, with nothing sent.
-						abort?.signal.aborted === true ? Effect.never : runAttempt(starting),
+						abort?.signal.aborted === true ? Effect.never : send,
 					),
 				);
 			}).pipe(
@@ -664,49 +678,40 @@ export const runWithRetries = <T extends { readonly status: number }>(
 											: Effect.as(Effect.sleep(Duration.millis(delayMs)), true),
 									),
 								);
-								const retryNext = attemptWithRetries(retriesDone + 1, deadlineAt);
 								if (budget === undefined) {
-									return Effect.flatMap(hooksThenWait, (fits) => (fits ? retryNext : exceeded));
+									return Effect.flatMap(hooksThenWait, (fits) =>
+										fits ? attemptWithRetries(retriesDone + 1, deadlineAt) : exceeded,
+									);
 								}
 								// The budget is asked after the decision and before `onAttemptError`,
-								// so `willRetry` is exact. The token is taken and its give-back armed
-								// in one uninterruptible step: when the deadline or the signal ends
-								// the call during the hooks or the wait, or the wait no longer fits,
-								// the retry never sends and the token goes back.
-								const giveBack = returnRetryToken(budget);
-								const reserved = Effect.uninterruptibleMask((restore) =>
-									Effect.flatMap(
-										takeRetryToken(budget),
-										(granted): Effect.Effect<"retry" | "exceeded" | "vetoed"> =>
-											granted
-												? restore(hooksThenWait).pipe(
-														Effect.onInterrupt(() => giveBack),
-														Effect.flatMap((fits) =>
-															fits
-																? Effect.succeed("retry" as const)
-																: Effect.as(giveBack, "exceeded" as const),
-														),
-													)
-												: Effect.succeed("vetoed" as const),
+								// so `willRetry` is exact.
+								const vetoed = Effect.annotateCurrentSpan({
+									"resq.http.retry_budget_exhausted": true,
+								}).pipe(Effect.andThen(reportFailure(false)), Effect.andThen(Effect.fail(error)));
+								// Spent once the retry's attempt starts its send; until then, the
+								// token goes back however the retry ends (the deadline, the signal
+								// or an interruption during the hooks, the wait or the next
+								// attempt's `onAttempt`, or a wait that no longer fits).
+								const claim: RetryTokenClaim = { spent: false };
+								const settle = Effect.suspend(() => {
+									if (claim.spent) return Effect.void;
+									claim.spent = true;
+									return returnRetryToken(budget);
+								});
+								// Taken, and its give-back armed, in one uninterruptible step.
+								return Effect.uninterruptibleMask((restore) =>
+									Effect.flatMap(takeRetryToken(budget), (granted) =>
+										granted
+											? restore(
+													Effect.flatMap(hooksThenWait, (fits) =>
+														fits
+															? attemptWithRetries(retriesDone + 1, deadlineAt, claim)
+															: exceeded,
+													),
+												).pipe(Effect.onExit(() => settle))
+											: restore(vetoed),
 									),
 								);
-								return Effect.flatMap(reserved, (next) => {
-									switch (next) {
-										case "retry":
-											return retryNext;
-										case "exceeded":
-											return exceeded;
-										case "vetoed":
-											return Effect.annotateCurrentSpan({
-												"resq.http.retry_budget_exhausted": true,
-											}).pipe(
-												Effect.andThen(reportFailure(false)),
-												Effect.andThen(Effect.fail(error)),
-											);
-										default:
-											return assertNever(next);
-									}
-								});
 							}
 							default:
 								return assertNever(decision);

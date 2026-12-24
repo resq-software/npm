@@ -87,7 +87,9 @@ export interface RetryBudgetFields {
  *   never add one, and `retryOn` cannot override it.
  * - **A token comes back when its retry never sends**: when the deadline, the
  *   signal or an interruption ends the call during the hooks or the wait
- *   before it, or the wait no longer fits in the deadline after the hooks.
+ *   before it or during the retry's own `onAttempt`, or the wait no longer
+ *   fits in the deadline after the hooks. Once the retry's attempt starts its
+ *   send, the token is spent.
  * - **A call earns `ratio` tokens**, up to `max`, once it has its outcome (and,
  *   under `future.terminalOnError`, its `onError` has run; always before
  *   `onSettled`), when it succeeds or fails with an answer the service gave

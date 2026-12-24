@@ -775,6 +775,71 @@ describe("giving a token back", () => {
 		expect(budget.tokens).toBe(1);
 	});
 
+	it("gives it back when the deadline cuts the retry's onAttempt short", async () => {
+		const budget = retryBudget({ initial: 1, max: 1 });
+		const service = answering(status(503));
+		const started: Array<number> = [];
+		const { exit, elapsed } = await runTimed(
+			get(TARGET, {
+				retries: 3,
+				retryDelay: 10,
+				deadline: 150,
+				retryBudget: budget,
+				onAttempt: ({ attempt }) => {
+					started.push(attempt);
+					return attempt === 1 ? undefined : Effect.sleep(Duration.millis(1_000));
+				},
+			}),
+			service.layer,
+		);
+		expect(failureOf(exit)).toMatchObject({ kind: "deadline" });
+		expect(elapsed).toBe(150);
+		expect(started).toEqual([1, 2]);
+		expect(service.state.sent).toBe(1);
+		expect(budget.tokens).toBe(1);
+	});
+
+	it("gives it back when the signal fires during the retry's onAttempt", async () => {
+		const budget = retryBudget({ initial: 1, max: 1 });
+		const service = answering(status(503));
+		const controller = new AbortController();
+		const { exit } = await runTimed(
+			get(TARGET, {
+				retries: 3,
+				retryDelay: 10,
+				signal: controller.signal,
+				retryBudget: budget,
+				onAttempt: ({ attempt }) => {
+					// Fires the signal and returns: the send must not start.
+					if (attempt === 2) controller.abort();
+				},
+			}),
+			service.layer,
+		);
+		expect(failureOf(exit)).toMatchObject({ kind: "aborted" });
+		expect(service.state.sent).toBe(1);
+		expect(budget.tokens).toBe(1);
+	});
+
+	it("gives it back when the caller interrupts the retry's onAttempt", async () => {
+		const budget = retryBudget({ initial: 1, max: 1 });
+		const service = answering(status(503));
+		const { exit } = await runTimed(
+			get(TARGET, {
+				retries: 3,
+				retryDelay: 10,
+				retryBudget: budget,
+				onAttempt: ({ attempt }) =>
+					attempt === 1 ? undefined : Effect.sleep(Duration.millis(1_000)),
+			}),
+			service.layer,
+			{ at: 500, run: (fiber) => Fiber.interrupt(fiber) },
+		);
+		expect(interrupted(exit)).toBe(true);
+		expect(service.state.sent).toBe(1);
+		expect(budget.tokens).toBe(1);
+	});
+
 	it("keeps it once the retry has sent", async () => {
 		const budget = retryBudget({ initial: 1, max: 1 });
 		const service = thenSilent(status(503));
