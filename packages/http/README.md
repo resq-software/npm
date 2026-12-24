@@ -21,6 +21,8 @@
 
 > Effect-based HTTP client with retry, timeout, schema validation, and security middleware.
 
+Upgrading from 3.x? The [migration guide](https://github.com/resq-software/npm/blob/master/packages/http/MIGRATING.md) lists what 4.0 changes and what to do about each change.
+
 ## Installation
 
 ```bash
@@ -367,7 +369,7 @@ const ack = post("https://api.example.com/events", event, { responseType: "void"
 
 ### The deprecated `future` option
 
-`future` held the 3.x opt-ins to 4.0 behaviour (`strictRetry`, `terminalOnError`, `bodyFreeMessages`, `strictBody`, `boundedDefaults`, `checkedRedirects` and `strictUrls`). 4.0 always applies every flag, so the option changes nothing: remove it. Until you do, code written for 3.x keeps working. The option is still checked and read once in pre-flight, and `{}` and flags set to `true` (or `undefined`) are accepted. A flag set to `false` asks for behaviour that is gone, so it fails the call with `invalid-option` before anything is sent (`future.strictRetry cannot be turned off; 4.0 always applies it, so remove the option`), as do an unknown flag, a value that is not an object, and a getter that throws. TypeScript accepts only `true` for each flag and marks the option deprecated.
+`future` held the 3.x opt-ins to 4.0 behaviour (`strictRetry`, `terminalOnError`, `bodyFreeMessages`, `strictBody`, `boundedDefaults`, `checkedRedirects` and `strictUrls`). 4.0 always applies every flag, so the option changes nothing: remove it (see the [migration guide](https://github.com/resq-software/npm/blob/master/packages/http/MIGRATING.md)). Until you do, code written for 3.x keeps working. The option is still checked and read once in pre-flight, and `{}` and flags set to `true` (or `undefined`) are accepted. A flag set to `false` asks for behaviour that is gone, so it fails the call with `invalid-option` before anything is sent (`future.strictRetry cannot be turned off; 4.0 always applies it, so remove the option`), as do an unknown flag, a value that is not an object, and a getter that throws. TypeScript accepts only `true` for each flag and marks the option deprecated.
 
 ### Composing with Effect
 
