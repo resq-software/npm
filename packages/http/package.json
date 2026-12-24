@@ -19,6 +19,11 @@
 			"types": "./lib/security.d.mts",
 			"import": "./lib/security.mjs",
 			"default": "./lib/security.mjs"
+		},
+		"./testing": {
+			"types": "./lib/testing/index.d.mts",
+			"import": "./lib/testing/index.mjs",
+			"default": "./lib/testing/index.mjs"
 		}
 	},
 	"main": "lib/index.mjs",
