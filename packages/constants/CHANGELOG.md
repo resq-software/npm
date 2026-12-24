@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+### Patch Changes
+
+- [#478](https://github.com/resq-software/npm/pull/478) [`56bb0f7`](https://github.com/resq-software/npm/commit/56bb0f78be130d12ee309a6fc3f2400fdea061b4) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Update the brand copy. `brand.productName` is now "ResQ Systems", and `brand.description`, `brand.tagline` and `brand.emailDescriptor` have new text. The incident-alert and mission-approval emails, and the email contract's `identity` values and digest, follow the new copy.
+
 ## 0.7.0
 
 ### Minor Changes

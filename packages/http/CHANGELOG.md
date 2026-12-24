@@ -16,6 +16,33 @@
   limitations under the License.
 -->
 
+## 4.0.0
+
+### Major Changes
+
+- [#482](https://github.com/resq-software/npm/pull/482) [`865c7a9`](https://github.com/resq-software/npm/commit/865c7a99a953dec58082b2117d10c7d7b9b65bd7) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Report one error class per kind of failure: `FetcherStatusError`, `FetcherTimeoutError`, `FetcherDeadlineError`, `FetcherTransportError`, `FetcherParseError`, `FetcherTooLargeError`, `FetcherAbortedError` and `FetcherRejectedError`, each extending `FetcherError` with its own `_tag` and `name`, and `FetcherValidationError`, which now extends `FetcherError` too. A call's error type is the new `FetcherFailure` union, so `Effect.catchTag("FetcherError", …)` no longer matches: catch the class you mean (`Effect.catchTag("FetcherStatusError", …)`), or test `instanceof FetcherError` / the newly exported `isFetcherError`, which match every class. A deadline error's last attempt failure is on the new `lastFailure` (still on `cause` too), and a parse failure no longer has `responseData` (its body is on `bodyExcerpt`). `FetcherErrorKind` gains `validation`, so an exhaustive `switch` on a `FetcherError`'s `kind` needs that case. `FetcherValidationError.problems` and `getProblemsString()` are deprecated in favour of `issues`. A `FetcherValidationError` a custom client raises now passes on as one, as other nested fetcher errors do, instead of as a `client-error` rejection
+
+- [#479](https://github.com/resq-software/npm/pull/479) [`82f9f00`](https://github.com/resq-software/npm/commit/82f9f00249eb61be2f860938d653a517dd95c5ab) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Make the 3.x `future` opt-ins the fetcher's behaviour and deprecate the `future` option
+  
+  - Retries: only `DEFAULT_RETRY_STATUSES` (`408`, `429`, `500`, `502`, `503`, `504`), transport failures and timeouts are retried by default; `POST` and `PATCH` only when every request sent carried an `Idempotency-Key`; `Retry-After` is read on every listed status; a client's own refusal (`client-error`, `circuit-open`, `rate-limited`) is a final `kind: "rejected"` failure that `retryOn` is not asked about
+  - `onError` fires once per failed call, with the failure it ends with, and follows the hook rules (awaited, bounded by the deadline and signal, a throw recorded and dropped); a throwing `retryOn` no longer ends the call as a defect; `onError` and `retryOn` must be functions
+  - Error messages never quote the response body (`HTTP 503`, `Response is not valid JSON (status 200, content-type text/html)`), and `JSON.stringify(error)` gives `toSafeJSON()`; the body stays on `responseData` and `bodyExcerpt`, and a `FetcherError` a custom client raises is handed on as a body-free copy
+  - Bodies are sent as written or refused: only `undefined` means no body (`null` is sent as JSON), a `GET` or `HEAD` body fails with `body-not-allowed`, a `DELETE` or `OPTIONS` body is sent, and a body JSON would mangle fails with `body-type-mismatch`
+  - Bounded defaults: `maxResponseBytes` 10 MiB, `maxErrorBodyBytes` 64 KiB, `retryJitter: "full"`, `maxRetryDelay` 30 s, and `retries: Infinity` needs a finite `deadline`
+  - Outside browser pages the fetcher follows and checks every redirect itself: `maxRedirects` always applies, a loop fails as a final `redirect-limit` carrying the redacted `location`, and a hop to another scheme is refused
+  - An input naming a scheme other than `http` or `https` fails pre-flight as `scheme-not-allowed` on every runtime
+  - `future` still accepts flags set to `true`, which change nothing; a flag set to `false` is refused with `invalid-option`, and `FutureOptions` flags are typed `true`
+
+- [#484](https://github.com/resq-software/npm/pull/484) [`3a21998`](https://github.com/resq-software/npm/commit/3a2199860ead18a07d618151566f90fb4d4714a8) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Make `head()` resolve to the response with no data, as `headResponse()` does, instead of `null`: its `status`, `headers`, URLs, attempts and trace ID. `head()` and a client's `head()` take no `schema`, and one passed anyway (from untyped code or a cast) now fails before anything is sent as an `invalid-option` rejection, as it does on `headResponse()`. `fetcher(url, "HEAD")` and `request({ url, method: "HEAD" })` still resolve a `HEAD` call to `null`
+
+- [#486](https://github.com/resq-software/npm/pull/486) [`4d774b2`](https://github.com/resq-software/npm/commit/4d774b28a07f30f1313ee9ad61a8ed93396d6cfc) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Join relative paths to the page's origin in a browser page or web worker with no `baseUrl`, as they are joined to the base URL on a server; `baseUrl: ""` keeps them page-relative
+
+- [#485](https://github.com/resq-software/npm/pull/485) [`4a86e5c`](https://github.com/resq-software/npm/commit/4a86e5c96884ab419755aa373ac836ea84fbbe2c) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Treat an `Idempotency-Key` set in `headers` as the call's key, sent only to the first request's origin as the `idempotencyKey` option's is, instead of with every redirect hop
+
+### Minor Changes
+
+- [#481](https://github.com/resq-software/npm/pull/481) [`a8ebec5`](https://github.com/resq-software/npm/commit/a8ebec59bf51314bc6fa928cb714511b2a9994d0) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add `tracing: false`, which makes a call send no span and no trace headers: no fetcher span, no Effect `HttpClient` span and no `traceparent`/`b3`, with Effect's tracer turned off for the call alone. Hooks and calls nested in a custom client keep their own tracing, an error still carries the caller's real trace ID, and `tracing: true` is the default. The README gains a "Hot paths" section: one `ManagedRuntime`, a shared `dispatcher` through `FetchHttpClient.RequestInit`, `tracing: false` and `timeout: Infinity`
+
 ## 3.8.0
 
 ### Minor Changes
