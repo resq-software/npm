@@ -153,6 +153,13 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * - `concurrency-limited`: the call's `originLimit` already had `concurrency`
  *   attempts in flight and `maxQueue` calls waiting for its origin. Nothing was
  *   sent for that attempt; never retried.
+ *
+ * Rejected by a handed-over response (`withResponse`, `getStream`), final:
+ * - `body-consumed`: the body was read once already in a way that cannot be
+ *   mixed: `stream` after another reader, any reader after `stream`, or
+ *   `stream` run a second time.
+ * - `response-closed`: the body was read after the callback ended, or after
+ *   the scope `getStream` ran in closed.
  */
 export type FetcherErrorReason =
 	| "invalid-option"
@@ -173,7 +180,9 @@ export type FetcherErrorReason =
 	| "client-error"
 	| "circuit-open"
 	| "rate-limited"
-	| "concurrency-limited";
+	| "concurrency-limited"
+	| "body-consumed"
+	| "response-closed";
 
 /**
  * The response headers a `status` failure keeps, by lowercase name: the

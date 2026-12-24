@@ -23,12 +23,14 @@
  * connection.
  *
  * This is the package's only body reader. Effect's own readers (`text`, `json`,
- * `arrayBuffer`) buffer the whole body, and cannot be mixed with `stream`.
+ * `arrayBuffer`) buffer the whole body, and cannot be mixed with `stream`. A
+ * body handed out as a stream ({@link boundedStream}) is counted the same way,
+ * chunk by chunk as the consumer pulls it.
  *
  * @module @resq-systems/http/body
  */
 
-import { Effect, Option, Stream } from "effect";
+import { Cause, Effect, Option, Result, Stream } from "effect";
 import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from "effect/http";
 import type { FetcherErrorSizeSource } from "./errors.js";
 import { releaseBody } from "./redirect.js";
@@ -210,6 +212,71 @@ export const readBody = (
 							bytes: concat(chunks, kept, limit.owned === true),
 							truncated: over,
 						}),
+			),
+		);
+	});
+
+/**
+ * `response`'s body as a stream, bounded as a `fail` read by {@link readBody}
+ * is: a `Content-Length` above `maxBytes` fails before a byte is read, and the
+ * chunk that takes the count past it fails the stream instead of being handed
+ * out. Bytes are counted as the HttpClient hands them out, after any
+ * decompression.
+ * - A response with no body at all streams nothing.
+ * - A body that cannot be read, one a middleware already locked or consumed
+ *   included, fails with the HttpClient's decode error, as does a body whose
+ *   transport fails partway through.
+ * - Chunks are handed on as the HttpClient hands them out, not copied.
+ * - Nothing bounds the time between chunks.
+ * Ending the stream early (a failure, or a consumer that stops pulling)
+ * cancels the rest of the body when the stream's scope closes.
+ * @param maxBytes - Most bytes to hand out. `Infinity` hands out the whole body.
+ * @internal
+ */
+export const boundedStream = (
+	response: HttpClientResponse.HttpClientResponse,
+	maxBytes: number,
+): Stream.Stream<Uint8Array, HttpClientError.HttpClientError | BodyTooLarge> =>
+	Stream.suspend(() => {
+		const declared = declaredLength(response);
+		if (declared !== undefined && declared > maxBytes) {
+			return Stream.fromEffect(
+				Effect.andThen(
+					releaseBody(response),
+					Effect.fail(new BodyTooLarge(maxBytes, declared, "content-length")),
+				),
+			);
+		}
+		let received = 0;
+		return response.stream.pipe(
+			Stream.catch(
+				(
+					error: HttpClientError.HttpClientError,
+				): Stream.Stream<never, HttpClientError.HttpClientError> =>
+					isEmptyBody(error) ? Stream.empty : Stream.fail(error),
+			),
+			Stream.mapEffect((chunk: Uint8Array) => {
+				received += chunk.byteLength;
+				return received <= maxBytes
+					? Effect.succeed(chunk)
+					: Effect.fail(new BodyTooLarge(maxBytes, received, "stream"));
+			}),
+			// The stream dies, rather than fails, when the body is already locked or
+			// used (taking its reader throws), or when cancelling the rest after the
+			// limit fails. A typed failure (the limit, or a read that failed) is kept
+			// over any such death; a death alone is a body that could not be read.
+			// An interruption passes through.
+			Stream.catchCause(
+				(
+					cause: Cause.Cause<HttpClientError.HttpClientError | BodyTooLarge>,
+				): Stream.Stream<never, HttpClientError.HttpClientError | BodyTooLarge> => {
+					const typed = Cause.findError(cause);
+					if (Result.isSuccess(typed)) return Stream.fail(typed.success);
+					const died = cause.reasons.find(Cause.isDieReason);
+					return died === undefined
+						? Stream.failCause(cause)
+						: Stream.fail(unreadable(response, died.defect));
+				},
 			),
 		);
 	});

@@ -265,6 +265,26 @@ const withoutFailures = <E>(cause: Cause.Cause<E>): Cause.Cause<never> =>
 		),
 	);
 
+/**
+ * The exit a handed-over call's span ends with (`withResponse`, `getStream`),
+ * holding nothing from the response or the callback, as
+ * {@link withSanitizedSpan} records a call: no value on success; on a failure
+ * the call surfaced, the phrase for it; on an interruption, the interruption;
+ * on anything else (the callback's own failure, or a defect), a fixed phrase.
+ * @param closed - How the scope the call lived in closed.
+ * @param surfaced - The failure the call itself surfaced, if any.
+ * @internal
+ */
+export const sanitizedSpanExit = (
+	closed: Exit.Exit<unknown, unknown>,
+	surfaced: FetcherFailure | undefined,
+): Exit.Exit<void, Error> => {
+	if (surfaced !== undefined) return Exit.fail(new SpanFailure(describeSpanFailure(surfaced)));
+	if (Exit.isSuccess(closed)) return Exit.void;
+	if (Cause.hasInterruptsOnly(closed.cause)) return Exit.failCause(withoutFailures(closed.cause));
+	return Exit.fail(new SpanFailure("request failed"));
+};
+
 /** Replays a captured outcome as an effect. */
 const replay = <A, E>(outcome: Exit.Exit<A, E>): Effect.Effect<A, E> =>
 	Exit.isSuccess(outcome) ? Effect.succeed(outcome.value) : Effect.failCause(outcome.cause);

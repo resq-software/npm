@@ -158,6 +158,7 @@ describe("makeFetcher: creation", () => {
 				"fetcher",
 				"get",
 				"getResponse",
+				"getStream",
 				"head",
 				"headResponse",
 				"options",
@@ -170,6 +171,7 @@ describe("makeFetcher: creation", () => {
 				"putResponse",
 				"request",
 				"requestResponse",
+				"withResponse",
 			].sort(),
 		);
 		for (const verb of Object.values(client)) expect(typeof verb).toBe("function");

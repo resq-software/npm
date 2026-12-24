@@ -27,7 +27,7 @@
  */
 
 import { type Brand, unsafeBrand } from "@resq-systems/types";
-import { Effect, Semaphore } from "effect";
+import { Effect, Exit, Scope, Semaphore } from "effect";
 import { describeValue, readPolicyOptions } from "./policy-options.js";
 
 //#region Types
@@ -198,14 +198,18 @@ export const trackedOrigins = (limit: OriginLimit): number => stateOf(limit).ori
  * Runs `effect` holding a permit to `origin`, waiting for one if none is free.
  *
  * The wait is interruptible (the deadline, the signal, the caller), and the
- * permit is always released when `effect` ends, however it ends. Once
- * `concurrency + maxQueue` calls hold or wait for a permit to `origin`, the
- * call does not wait: it runs `refused` instead.
+ * permit is always released when `effect` ends, however it ends, unless
+ * `keepUntil` is given and `effect` succeeds: the permit is then held until
+ * that scope closes (`withResponse`, whose connection stays open while its
+ * callback runs). Once `concurrency + maxQueue` calls hold or wait for a
+ * permit to `origin`, the call does not wait: it runs `refused` instead.
  *
  * @param limit - A limit pre-flight accepted.
  * @param origin - The key: the first request's origin.
  * @param refused - What a refused call fails with.
  * @param effect - The attempt to run under the permit.
+ * @param keepUntil - Where a successful attempt's permit is released, if not
+ *   when the attempt ends.
  * @internal
  */
 export const withOriginPermit = <A, E, R, E2>(
@@ -213,6 +217,7 @@ export const withOriginPermit = <A, E, R, E2>(
 	origin: string,
 	refused: Effect.Effect<never, E2>,
 	effect: Effect.Effect<A, E, R>,
+	keepUntil?: Scope.Scope,
 ): Effect.Effect<A, E | E2, R> =>
 	// The count goes up and its decrement is armed in one uninterruptible step,
 	// so an interruption cannot leave a call counted that has gone.
@@ -231,7 +236,22 @@ export const withOriginPermit = <A, E, R, E2>(
 				current.users -= 1;
 				if (current.users === 0 && origins.get(origin) === current) origins.delete(origin);
 			});
-			return restore(current.semaphore.withPermit(effect)).pipe(Effect.ensuring(leave));
+			if (keepUntil === undefined) {
+				return restore(current.semaphore.withPermit(effect)).pipe(Effect.ensuring(leave));
+			}
+			const release = Effect.andThen(current.semaphore.release(1), leave);
+			// Only the wait for the permit and the attempt are interruptible: once
+			// the permit is taken, it is either released or handed to `keepUntil`.
+			return Effect.matchCauseEffect(restore(current.semaphore.take(1)), {
+				onFailure: (cause): Effect.Effect<never, E | E2> =>
+					Effect.andThen(leave, Effect.failCause(cause)),
+				onSuccess: () =>
+					Effect.flatMap(Effect.exit(restore(effect)), (exit) =>
+						Exit.isSuccess(exit)
+							? Effect.andThen(Scope.addFinalizer(keepUntil, release), exit)
+							: Effect.andThen(release, exit),
+					),
+			});
 		}),
 	);
 

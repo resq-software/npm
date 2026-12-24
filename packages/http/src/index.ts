@@ -73,6 +73,12 @@ export {
 	STATUS_ERROR_HEADERS,
 } from "./errors.js";
 export { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+export {
+	getStream,
+	type ResponseCallback,
+	type WithResponse,
+	withResponse,
+} from "./handover.js";
 export { type Fetcher, makeFetcher } from "./make-fetcher.js";
 export { request, requestResponse } from "./request.js";
 export {
@@ -120,6 +126,8 @@ export type {
 	RetryEvent,
 	SettledEvent,
 	SettledOutcome,
+	StreamedResponse,
+	StreamOptions,
 	UrlEncodedBody,
 	TracingOptions,
 	TypedResponseType,

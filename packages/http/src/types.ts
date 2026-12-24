@@ -23,7 +23,7 @@
  * @module @resq-systems/http/types
  */
 
-import { type Effect, Schema } from "effect";
+import { type Effect, Schema, type Stream } from "effect";
 import type { Headers as HttpHeaders } from "effect/http";
 import type { FetcherError, FetcherFailure, FetcherValidationError } from "./errors.js";
 // Type-only, for the {@link} targets in the docs below; erased at runtime.
@@ -166,9 +166,11 @@ export interface SettledEvent {
 	 */
 	readonly status?: number;
 	/**
-	 * The failure the call ended with, for `"failure"`. Absent only when the call
+	 * The failure the call ended with, for `"failure"`. Absent when the call
 	 * died of a defect rather than a typed failure (a defect in a custom client,
-	 * say), which is never passed on.
+	 * say), which is never passed on, and when a handed-over call
+	 * (`withResponse`, `getStream`) ended with a failure of the caller's own:
+	 * one the callback raised, or the exit the caller's scope closed with.
 	 */
 	readonly error?: FetcherFailure;
 }
@@ -1030,6 +1032,94 @@ export type FetcherRequest<T = unknown> = FetcherOptions<T> & {
 		| { readonly method: "HEAD"; readonly body?: undefined; readonly schema?: undefined }
 		| ({ readonly method: "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" } & BodyOptions)
 	);
+/**
+ * What `withResponse` and `getStream` take beside the URL: every
+ * {@link FetcherOptions option} but `schema` and `responseType` (the body is
+ * handed over unread, and read through the response), and, as `request()`
+ * takes them, `method`, `params` and the body.
+ *
+ * - `method` defaults to `"GET"`. A `GET` or `HEAD` request takes no body; any
+ *   other method takes one, typed by its `bodyType` (see {@link BodyOptions}).
+ * - `timeout` bounds each attempt's wait for the response headers only.
+ *   `deadline` and `signal` bound the whole call: the headers, then the
+ *   callback or the stream.
+ * - `maxResponseBytes` bounds the body as it is read, by any reader.
+ */
+export type StreamOptions = Omit<FetcherOptions<unknown>, "schema" | "responseType"> & {
+	readonly params?: QueryParams | undefined;
+} & (
+		| { readonly method?: "GET" | "HEAD" | undefined; readonly body?: undefined }
+		| ({ readonly method: "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" } & BodyOptions)
+	);
+
+/**
+ * A `2xx` response whose body has not been read: what `withResponse` hands its
+ * callback. It is readable until the callback ends, when the connection is
+ * released; a read after that fails as `rejected`, reason `response-closed`.
+ *
+ * The body is read once. `bytes()`, `text()`, `json()` and `valid()` share one
+ * read: the first reads the body, within `maxResponseBytes`, and the others
+ * reuse it. `stream` hands the body out as it arrives instead, and cannot be
+ * mixed with them: `stream` after another reader, a reader after `stream`, or
+ * `stream` run twice fails as `rejected`, reason `body-consumed`. Both
+ * rejections are final.
+ *
+ * Every failure a reader returns is a {@link FetcherFailure}: `too-large` past
+ * `maxResponseBytes`, `transport` with reason `body-read` when the body cannot be
+ * read or its transport fails partway, `parse` for a body that is not JSON, and
+ * a validation failure from `valid()`.
+ */
+export interface StreamedResponse {
+	/** The final response's status, a `2xx` (anything else fails the call). */
+	readonly status: number;
+	/** The final response's headers, as on {@link FetcherResponse.headers}. */
+	readonly headers: HttpHeaders.Headers;
+	/** The request URL, redacted as on {@link FetcherResponse.url}. */
+	readonly url: string;
+	/** Where the response came from, redacted as on {@link FetcherResponse.finalUrl}. */
+	readonly finalUrl: string;
+	/** Whether a redirect was followed on the way to the response. */
+	readonly redirected: boolean;
+	/** The attempts the call made, the successful one included. */
+	readonly attempts: number;
+	/** The trace ID, as on {@link FetcherResponse.traceId}. */
+	readonly traceId?: string | undefined;
+	/**
+	 * A header's value, the name matched ignoring case; `undefined` when the
+	 * response has none.
+	 */
+	readonly header: (name: string) => string | undefined;
+	/**
+	 * The body's bytes. Each call resolves to a copy of its own, so changing one
+	 * changes neither the body the other readers see nor a later copy.
+	 */
+	readonly bytes: () => Effect.Effect<Uint8Array, FetcherFailure>;
+	/**
+	 * The body as text, decoded with the charset its `Content-Type` names (UTF-8
+	 * when it names none, or one `TextDecoder` does not know), as
+	 * `responseType: "text"` decodes it.
+	 */
+	readonly text: () => Effect.Effect<string, FetcherFailure>;
+	/**
+	 * The body parsed as JSON, as `responseType: "json"` parses it: an empty
+	 * body is `null`, and a body that is not JSON fails as `parse`.
+	 */
+	readonly json: () => Effect.Effect<unknown, FetcherFailure>;
+	/**
+	 * The body parsed as JSON and decoded with `schema`, as the verbs' `schema`
+	 * option decodes it, honouring the call's `validation` option.
+	 */
+	readonly valid: <T>(schema: SyncSchema<T>) => Effect.Effect<T, FetcherFailure>;
+	/**
+	 * The body as it arrives, each chunk as the HttpClient hands it out. Bytes
+	 * are counted as they are pulled, and the chunk that takes the count past
+	 * `maxResponseBytes` fails the stream as `too-large` instead. Nothing bounds
+	 * the time between chunks: bound a stalled stream with Effect's `Stream`
+	 * timeout operators.
+	 */
+	readonly stream: Stream.Stream<Uint8Array, FetcherFailure>;
+}
+
 /**
  * HTTP headers as a flat map of string names to single string values. Multi-value
  * headers are not modelled here — pass a pre-joined string. Header-name case is
