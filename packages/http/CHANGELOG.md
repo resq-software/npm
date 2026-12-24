@@ -16,6 +16,16 @@
   limitations under the License.
 -->
 
+## 4.1.0
+
+### Minor Changes
+
+- [#493](https://github.com/resq-software/npm/pull/493) [`0c3a3d8`](https://github.com/resq-software/npm/commit/0c3a3d81ca9e5364ef52ed894b5e1698e9705265) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add withResponse and getStream, which hand a response over at its headers to read its body lazily, once and within maxResponseBytes, or as a stream
+
+- [#494](https://github.com/resq-software/npm/pull/494) [`7b8dc79`](https://github.com/resq-software/npm/commit/7b8dc795153ac38d0cc9ed219276784b874b091c) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add typed endpoint contracts under @resq-systems/http/endpoint: endpoint() declares a route with schemas per status and call() resolves with a status-narrowed union
+
+- [#494](https://github.com/resq-software/npm/pull/494) [`7b8dc79`](https://github.com/resq-software/npm/commit/7b8dc795153ac38d0cc9ed219276784b874b091c) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add an optional status to FetcherValidationError, kept by endpoint calls for the declared status whose schema rejected the body
+
 ## 4.0.1
 
 ### Patch Changes
