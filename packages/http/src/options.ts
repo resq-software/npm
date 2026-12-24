@@ -352,33 +352,51 @@ export const findUnknownKey = (
 	}
 };
 
+/** {@link resolveTracing}'s answer for an accepted `tracing`. */
+export interface ResolvedTracing {
+	readonly ok: true;
+	/** Whether the call is traced at all: `false` only for `tracing: false`. */
+	readonly traced: boolean;
+	/** Whether Effect's own client span is made: `false` for `tracing: false` too. */
+	readonly clientSpan: boolean;
+}
+
+const TRACED: ResolvedTracing = Object.freeze({ ok: true, traced: true, clientSpan: true });
+const TRACED_WITHOUT_CLIENT_SPAN: ResolvedTracing = Object.freeze({
+	ok: true,
+	traced: true,
+	clientSpan: false,
+});
+const UNTRACED: ResolvedTracing = Object.freeze({ ok: true, traced: false, clientSpan: false });
+
 /**
  * Checks the `tracing` option and reads `clientSpan` once, inside a guard: a
  * getter that throws (on the option or on `clientSpan`) or a revoked `Proxy` is
  * an invalid option rather than a defect, and a later read that answers
  * differently cannot turn Effect's client span back on mid-call.
  *
- * An unknown key, own or inherited, is refused rather than ignored: a misspelt
- * `clientspan: false` would otherwise leave the span, and the raw response in
- * its exit, in place (see {@link findUnknownKey}).
+ * `false` turns tracing off for the call, and `true` is the default spelled
+ * out. An unknown key, own or inherited, is refused rather than ignored: a
+ * misspelt `clientspan: false` would otherwise leave the span, and the raw
+ * response in its exit, in place (see {@link findUnknownKey}).
  *
  * @param options - The call's options; a missing `tracing` means the defaults.
- * @returns Whether Effect's client span is made (`true` unless `clientSpan` is
- *   `false`), or a message naming the option, what it accepts and what it got.
+ * @returns Whether the call is traced and whether Effect's client span is made
+ *   (`true` unless `clientSpan` is `false`), or a message naming the option,
+ *   what it accepts and what it got.
  */
 export const resolveTracing = (options: {
 	readonly tracing?: unknown;
-}):
-	| { readonly ok: true; readonly clientSpan: boolean }
-	| { readonly ok: false; readonly message: string } => {
-	const expected = 'Invalid option "tracing": expected { clientSpan?: boolean }';
+}): ResolvedTracing | { readonly ok: false; readonly message: string } => {
+	const expected = 'Invalid option "tracing": expected false, true or { clientSpan?: boolean }';
 	let value: unknown;
 	try {
 		value = options.tracing;
 	} catch {
 		return { ok: false, message: `${expected}, got a value that cannot be read` };
 	}
-	if (value === undefined) return { ok: true, clientSpan: true };
+	if (value === undefined || value === true) return TRACED;
+	if (value === false) return UNTRACED;
 	if (typeof value !== "object" || value === null || isArraySafely(value)) {
 		return { ok: false, message: `${expected}, got ${showValue(value)}` };
 	}
@@ -398,8 +416,8 @@ export const resolveTracing = (options: {
 	} catch {
 		return { ok: false, message: `${expected}, got an object whose clientSpan cannot be read` };
 	}
-	if (clientSpan === undefined) return { ok: true, clientSpan: true };
-	if (typeof clientSpan === "boolean") return { ok: true, clientSpan };
+	if (clientSpan === undefined || clientSpan === true) return TRACED;
+	if (clientSpan === false) return TRACED_WITHOUT_CLIENT_SPAN;
 	return { ok: false, message: `${expected}, got { clientSpan: ${showValue(clientSpan)} }` };
 };
 

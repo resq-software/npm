@@ -30,6 +30,7 @@
  */
 
 import { Cause, Clock, Effect, Exit, Fiber, Option } from "effect";
+import { withCallerTracing } from "./tracing.js";
 
 //#region Types
 
@@ -196,8 +197,10 @@ export const runObserver = (
 	run: ObserverRun = {},
 ): Effect.Effect<void> => {
 	const { limitWait, record = true } = run;
+	// The hook itself runs with the caller's tracer setting; the failure is
+	// recorded on the call's own span, a no-op one under `tracing: false`.
 	const observed = isolate(
-		Effect.suspend(() => waitForResult(invoke())),
+		withCallerTracing(Effect.suspend(() => waitForResult(invoke()))),
 		record ? recordFailure(name) : Effect.void,
 	);
 	return Effect.uninterruptibleMask((restore) =>

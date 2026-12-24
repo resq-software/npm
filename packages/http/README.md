@@ -94,7 +94,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `maxRedirects` | `number` | `20` | Most redirects followed; outside browser pages the fetcher follows and checks every redirect itself (see [Redirects](#redirects)) |
 | `schema` | `Schema.Schema<T>` | -- | Effect Schema for response validation |
 | `validation` | `{ errors?: "first" \| "all" }` | `{ errors: "first" }` | `"all"` collects every schema issue instead of the first (see [Validation issues](#validation-issues)) |
-| `tracing` | `{ clientSpan?: boolean }` | `{ clientSpan: true }` | `clientSpan: false` turns off Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
+| `tracing` | `boolean \| { clientSpan?: boolean }` | `true` | `false` turns tracing off for the call: no package span, no Effect `HttpClient` span and no trace headers. `clientSpan: false` turns off only Effect's own `HttpClient` span, whose exit holds the raw response, and sends the trace headers from the package's span; a client that sets its own `TracerDisabledWhen` keeps it (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)) |
 | `future` | `FutureOptions` (each flag `true`) | -- | **Deprecated**, and changes nothing: 4.0 always applies the 3.x opt-ins. A flag set to `false` is refused (see [The deprecated `future` option](#the-deprecated-future-option)) |
 | `onError` | `(error: unknown) => void` | -- | Fires once per failed call, with the failure it ends with, pre-flight failures included (invalid option, base URL or URL, host filter rejection, body encoding). Follows the [hook rules](#retry-hooks): what it returns is waited for, and a throw is recorded and dropped (see [Error callback](#error-callback-onerror)) |
 | `onAttemptError` | `(error, { attempt, retriesLeft, willRetry }) => FetcherHookResult` | -- | Observes every attempt that fails (see [Retry hooks](#retry-hooks)) |
@@ -107,7 +107,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `allowedHosts` | `readonly HostPattern[]` | -- | SSRF allow-list. When set, requests (and, outside browsers, redirect hops) to any other host fail with `FetcherError` |
 | `blockedHosts` | `readonly HostPattern[]` | -- | SSRF block-list. Requests (and, outside browsers, redirect hops) to a matching host fail with `FetcherError` |
 
-Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`, `retries: Infinity` without a finite `deadline`, or an `onAttempt`, `onAttemptError`, `onRetry`, `onSettled`, `onError` or `retryOn` that is not a function. So does an `idempotencyKey` that is neither `true` nor a usable string, or that differs from an `Idempotency-Key` set by hand (see [Idempotency keys](#idempotency-keys)). So does a `validation` that is not an object whose `errors`, if set, is `"first"` or `"all"`, and a `tracing` that is not an object whose only key, `clientSpan`, is a boolean when set (an unknown key is refused, own or inherited, enumerable or not, so a misspelt `clientspan: false`, or a misspelt getter on a settings class, cannot leave Effect's span on; a settings class may hold nothing but `clientSpan`).
+Numeric options are validated when the effect runs. `NaN`, negative numbers, a fraction where a whole number is needed (`retries`, `maxErrorBodyChars`, `maxResponseBytes`, `maxErrorBodyBytes`, `maxRedirects`) and `Infinity` where it cannot work (`retryDelay`, `maxRedirects`) fail the call with a `FetcherError` naming the option, before anything is sent. So does a `retryJitter` other than `"none"` or `"full"`, `retries: Infinity` without a finite `deadline`, or an `onAttempt`, `onAttemptError`, `onRetry`, `onSettled`, `onError` or `retryOn` that is not a function. So does an `idempotencyKey` that is neither `true` nor a usable string, or that differs from an `Idempotency-Key` set by hand (see [Idempotency keys](#idempotency-keys)). So does a `validation` that is not an object whose `errors`, if set, is `"first"` or `"all"`, and a `tracing` that is neither a boolean nor an object whose only key, `clientSpan`, is a boolean when set (an unknown key is refused, own or inherited, enumerable or not, so a misspelt `clientspan: false`, or a misspelt getter on a settings class, cannot leave Effect's span on; a settings class may hold nothing but `clientSpan`).
 
 The exported `HostPattern` type (`` Lowercase<string> | `*.${string}` ``) documents the two supported shapes: an exact hostname (`"api.example.com"`) or a wildcard-subdomain pattern (`` `*.example.com` ``, which matches the apex and any subdomain). Matching is case-insensitive at runtime, ignores IPv6 brackets and treats a trailing-dot FQDN spelling (`localhost.`) the same as `localhost`. These filters apply to absolute URLs and to relative paths that resolve to another origin than the base (in a browser, `//evil.com/x`, `/\evil.com/x` or `" https://evil.com"` all do). A plain relative path on the base origin is not checked, so `fetcher("/api/...")` is never blocked. The check is repeated on the URL the client actually sends, so a custom client that rewrites requests (`prependUrl`, a gateway) cannot move one past the lists. Outside browsers, every redirect hop is checked too (see [Redirects](#redirects)).
 
@@ -554,6 +554,42 @@ Each option merges in its own way, and a call cannot take away a default's prote
 
 `headers` go to every host a call reaches, a redirect's target included: across origins only `Authorization`, `Proxy-Authorization` and `Cookie` are dropped (see [Redirects](#redirects)). Put credentials in `originHeaders`, keyed by the origin that should see them.
 
+### Hot paths
+
+For a call made thousands of times a second, most of the cost is setup that need not be repeated:
+
+```ts
+import { Agent } from "undici";
+import { Layer, ManagedRuntime } from "effect";
+import { FetchHttpClient } from "effect/http";
+import { makeFetcher } from "@resq-systems/http";
+
+// One runtime for the process, one connection pool for every call it runs.
+const runtime = ManagedRuntime.make(
+	Layer.mergeAll(
+		FetchHttpClient.layer,
+		Layer.succeed(
+			FetchHttpClient.RequestInit,
+			// The DOM `RequestInit` type has no `dispatcher`.
+			Object.assign({ keepalive: true }, { dispatcher: new Agent({ connections: 64 }) }),
+		),
+	),
+);
+
+const telemetry = makeFetcher({
+	baseUrl: "https://ingest.example.com",
+	tracing: false, // no spans and no trace headers for these calls
+	timeout: Number.POSITIVE_INFINITY, // no per-attempt timer; bound the call with `deadline` if it needs one
+});
+
+await runtime.runPromise(telemetry.post("/samples", batch));
+```
+
+- **One runtime.** `ManagedRuntime.make` builds the layer once; `Effect.runPromise(Effect.provide(call, FetchHttpClient.layer))` builds it on every call. Dispose of it on shutdown.
+- **One pool.** `FetchHttpClient.RequestInit` reaches `fetch` on every attempt and every redirect hop. The request sets `method`, `body` and `signal` itself; wherever the fetcher follows redirects, `redirect` becomes `"manual"` and `headers` move onto the request, under its own, so that the redirect rules apply to them. Every other field, a `dispatcher` included, is passed as it is, so connections stay open across calls. `dispatcher` is Node's (undici's); a `fetch` that does not know it ignores it.
+- **`tracing: false`** skips the package's span, Effect's `HttpClient` span and the trace headers (see [Observability & Redaction](#observability--redaction-resq-systemshttpobservability)).
+- **Timers.** `retries` is `0` by default, so a failure is not sent again, and a call with no `deadline` arms no deadline timer. `timeout` (10 s by default) arms one per attempt; `timeout: Infinity` arms none.
+
 ### Schema Helpers
 
 #### `createPaginatedSchema(itemSchema)`
@@ -730,6 +766,13 @@ program.pipe(
 - `tracing: { clientSpan: false }` turns that span off: the call is traced only by the package's span, whose exit holds nothing from the response. The fetcher then writes `traceparent` and `b3` from its own span onto every request it sends, each retry and each redirect hop it follows included, so the trace still reaches the server. It writes them when Effect would have written its own: not when the tracer is disabled, `Tracer.DisablePropagation` is set, `HttpClient.TracerPropagationEnabled` is `false`, or your `HttpClient.TracerDisabledWhen` skips the request (your predicate is still honoured per request and is back in place after the call). Like Effect, it replaces a `traceparent` or `b3` the request already carries. In a browser page or worker, where the browser follows the redirects, it forwards the headers to each hop.
   - The setting covers everything the client runs while it sends. An `HttpClient` request a custom client makes from inside its send step (fetching a token, say) also gets no Effect span and no trace headers, so a client that sends through another client cannot bring the span back. A fetcher call made there is its own call: it follows its own `tracing` option, and your `TracerDisabledWhen` still applies to it.
   - One case is the client's to decide: a client that provides `HttpClient.TracerDisabledWhen` itself, inside its own send step, replaces the fetcher's setting. Effect makes its span (and writes its headers over the fetcher's) for the requests that predicate does not skip. A request it skips still carries the fetcher's headers when the client provides the predicate after the request is prepared (as `HttpClient.transform` does), but not when it provides it around the whole send (as `HttpClient.transformResponse` does). Calls made inside that step follow the client's predicate as written: one built on the predicate it found there (the fetcher's, which skips every request) skips their spans and trace headers too.
+- `tracing: false` turns tracing off for the call, for a hot path where spans cost more than they tell you. The fetcher turns Effect's tracer off (`References.TracerEnabled`) for the call's own work, so no span is made for it at all:
+  - No package span, no Effect `HttpClient` span and no `traceparent` or `b3` written, on any attempt or redirect hop. A `traceparent` or `b3` you set in `headers` is sent as it is.
+  - The package records nothing on any span: no attributes, no `resq.http.hook_failed` events, and nothing on the span you made the call in.
+  - It covers everything the client runs while it sends, as `clientSpan: false` does: an `HttpClient` request a custom client makes from its send step gets no span or trace headers either.
+  - Your own code keeps your setting. Hooks (`onAttempt`, `onAttemptError`, `onRetry`, `onError`, `onSettled`) run with the tracer as you had it, so a span a hook makes is recorded, under the span the call was made in. A fetcher call made from a client's send step follows its own `tracing`: with the default it is traced as usual.
+  - Errors still carry `traceId`: the response's `traceparent` trace ID when it has one, otherwise the trace ID of the span the call was made in (never Effect's no-op `"noop"`, whatever turned the tracer off).
+  - `tracing: true` is the default spelled out. As a `makeFetcher` default, a call's own `tracing` replaces it.
 - **Default URL redaction** (error `url`/`message`, `url.full`, `httpRedactionLayer`) is case-insensitive and pattern-based, not a fixed name list. It covers any parameter whose name contains `token`, `secret`, `passw`, `pwd`, `apikey`/`api_key`/`api-key`, `auth` (`auth`, `authorization`, `oauth_*`), `credential`, `session`, `jwt`, `bearer`, `signature` or `private`, any name ending in `key` (`apiKey`, `licenseKey`, `signing_key`), plus the exact names `sig`, `code`, `sid`, `otp`, `state` and `challenge`. Only names are matched: a secret nested inside another value (a callback URL in `?next=`), a path parameter (`;jsessionid=`) or a pair with no name is not redacted, so add a pattern of your own for those. It is deliberately broad (an unrelated `?author=` is redacted too) because it only affects what is logged, traced or reported, never the request. Harmless parameters such as `page`, `sort` and `q` stay visible. Add your own with `redactedQueryParams` (strings match exactly, case-insensitively; `RegExp`s are tested against the name).
 - **Fragments**: `key=value` pairs in the URL fragment are redacted with the same rules (so an OAuth implicit-flow `#access_token=...` never leaks), including hash-routed `#/path?token=...`; a plain anchor such as `#section` is left as is. The fragment is never sent on the wire, so the fetcher leaves it out of the request it hands to the `HttpClient`, which also keeps it out of that client's own span. `redactAllUrlParams` redacts every fragment value as well.
 - **`responseData` and `bodyExcerpt` can contain the upstream response body.** `responseData` holds the parsed or raw body, and `bodyExcerpt` its first characters. Error messages and serialised errors never do (`HTTP 500`). These fields are not redacted; treat them as sensitive and avoid forwarding them to untrusted sinks. Log `error.toSafeJSON()` instead (see [Logging errors](#logging-errors)), and set `maxErrorBodyBytes` to bound how much of an error body is read at all. Error `url`s and transport-error messages are redacted.

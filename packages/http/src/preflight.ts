@@ -129,6 +129,8 @@ export type Preflight =
 			readonly bodyType: BodyType;
 			/** How a `2xx` body is read, read once from `responseType`. */
 			readonly responseType: ResponseType;
+			/** Whether the call is traced at all (`tracing` other than `false`), read once. */
+			readonly traced: boolean;
 			/** Whether Effect's own client span is made, read once from `tracing`. */
 			readonly clientSpan: boolean;
 			/**
@@ -388,6 +390,7 @@ const checkPreflight = (
 		validationErrors: validation.mode,
 		bodyType: body.bodyType,
 		responseType: reading.responseType,
+		traced: tracing.traced,
 		clientSpan: tracing.clientSpan,
 		numbers,
 		// `findInvalidJitter` accepted it above: "none", "full" or unset.

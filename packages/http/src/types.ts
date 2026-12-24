@@ -711,14 +711,31 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	validation?: ValidationOptions;
 	/**
-	 * How the call is traced. `{ clientSpan: false }` turns off Effect's own
-	 * `HttpClient` span, whose exit holds the raw response, and makes the package
-	 * write the trace headers from its own span instead. Checked and read once in
-	 * pre-flight: any other value, an unknown key (own or inherited, so a class
-	 * may hold nothing but `clientSpan`) or a getter that throws fails
-	 * with `invalid-option`. See {@link TracingOptions}.
+	 * How the call is traced.
+	 *
+	 * - Left out, `true` or `{}`: the package's span, with Effect's own
+	 *   `HttpClient` span for each request under it.
+	 * - `{ clientSpan: false }`: no Effect `HttpClient` span, whose exit holds
+	 *   the raw response; the package writes the trace headers from its own span
+	 *   instead. See {@link TracingOptions}.
+	 * - `false`: not traced. No package span, no Effect `HttpClient` span and no
+	 *   trace headers written, for the call and everything its client runs while
+	 *   it sends; the package records no attributes or events, on any span. It
+	 *   turns Effect's tracer off (`References.TracerEnabled`) for the call
+	 *   only, so the cost of making spans goes too. A `traceparent` or `b3` you
+	 *   set in `headers` is sent as it is. Errors still carry `traceId`: the
+	 *   upstream `traceparent`'s when the response has one, otherwise the
+	 *   enclosing span's. Your hooks run with your own setting, so the spans
+	 *   they make are recorded, under the span the call was made in, and so does
+	 *   a fetcher call made from a client's send step: it follows its own
+	 *   `tracing`.
+	 *
+	 * Checked and read once in pre-flight: any other value, an unknown key (own
+	 * or inherited, so a class may hold nothing but `clientSpan`) or a getter
+	 * that throws fails with `invalid-option`. As a `makeFetcher` default,
+	 * a call's own `tracing` replaces it.
 	 */
-	tracing?: TracingOptions;
+	tracing?: boolean | TracingOptions;
 	/**
 	 * The 3.x opt-ins to 4.0 behaviour. 4.0 always applies every flag, so the
 	 * option changes nothing. Code written for 3.x keeps working: it is still
