@@ -35,16 +35,16 @@ export const brand = {
 	/** Short brand name. */
 	name: "ResQ Systems",
 	/** Product name (marketing / app title). */
-	productName: "ResQ Tactical OS",
+	productName: "ResQ Systems",
 	/** Descriptor used by the shared company-first email lockup. */
-	emailDescriptor: "Autonomous Disaster Response",
+	emailDescriptor: "Disaster Response Coordination",
 	/** Registered legal entity. */
 	legalName: "ResQ Systems, Inc.",
 	/** One-line positioning tagline. */
-	tagline: "autonomous drone disaster response",
+	tagline: "coordination software for disaster response",
 	/** Long-form product description (metadata, manifest, store listings). */
 	description:
-		"The decentralized kinetic operating system for autonomous disaster response. Mesh-networked coordination when infrastructure fails.",
+		"ResQ Systems builds coordination software to help public-safety agencies manage several drones in one disaster response.",
 	/**
 	 * Absolute `https://` origins with no trailing slash, so a caller can append
 	 * a path directly (`` `${brand.domains.marketing}/pricing` ``). `marketing`
