@@ -39,10 +39,9 @@ import {
 	bodyFreeCopy,
 	type CopyRedaction,
 	createFetcherError,
-	type FetcherError,
+	FetcherError,
 	type FetcherErrorReason,
 	type FetcherFailure,
-	isFetcherError,
 } from "./errors.js";
 import type { KeyWitness } from "./idempotency.js";
 import { redactUrlWithPatterns } from "./observability.js";
@@ -450,8 +449,10 @@ const readClientFailure = (
 		// classifies it by its own `kind`: a nested `deadline` or `rejected`
 		// failure is final. Through `asHttpClient` it arrives inside the client's
 		// rejection. A copy, since the client's own object may quote the body, be
-		// frozen, or still be in use.
-		if (isFetcherError(error)) return { _tag: "passOn", error: passOn(error) };
+		// frozen, or still be in use. A plain `instanceof`, not `isFetcherError`,
+		// which reads a check that throws as "no": a read that throws must reach the
+		// `catch`, not let a later read that succeeds classify the value.
+		if (error instanceof FetcherError) return { _tag: "passOn", error: passOn(error) };
 		const rejection = clientRejectionOf(error);
 		if (rejection?.nested !== undefined) return { _tag: "passOn", error: passOn(rejection.nested) };
 		// A 3xx that is not a redirect, carried past the follower.

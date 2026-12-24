@@ -24,7 +24,7 @@ import { Cause, Effect, Exit, Layer, Option } from "effect";
 import {
 	FetchHttpClient,
 	HttpClient,
-	type HttpClientError,
+	HttpClientError,
 	HttpClientRequest,
 	HttpClientResponse,
 } from "effect/http";
@@ -1444,6 +1444,61 @@ describe("fetcher – a client failure it cannot read", () => {
 			expect(requests).toHaveLength(1);
 		},
 	);
+
+	/** `target` behind a proxy whose first prototype read throws, and later ones do not. */
+	const throwsOnFirstRead = <T extends object>(target: T): T => {
+		let reads = 0;
+		return new Proxy(target, {
+			getPrototypeOf: (inner) => {
+				reads += 1;
+				return reads === 1 ? throwing() : Reflect.getPrototypeOf(inner);
+			},
+		});
+	};
+
+	it("keeps the fixed message when only the first read throws", async () => {
+		const { requests, layer } = recordingClient(() =>
+			Effect.fail(
+				throwsOnFirstRead(new Error(SECRET)) as unknown as HttpClientError.HttpClientError,
+			),
+		);
+
+		const error = await failure(
+			fetcher("https://api.test/x", "GET", { retries: 2, retryDelay: 0 }),
+			layer,
+		);
+
+		expect(error).toMatchObject({
+			kind: "rejected",
+			reason: "client-error",
+			message: "The client failed with a value that could not be read",
+		});
+		expect(JSON.stringify(error)).not.toContain(SECRET);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("does not retry a transport failure whose first read throws", async () => {
+		const { requests, layer } = recordingClient((request) =>
+			Effect.fail(
+				throwsOnFirstRead(
+					new HttpClientError.HttpClientError({
+						reason: new HttpClientError.TransportError({
+							request,
+							cause: new Error("socket closed"),
+						}),
+					}),
+				),
+			),
+		);
+
+		const error = await failure(
+			fetcher("https://api.test/x", "GET", { retries: 2, retryDelay: 0 }),
+			layer,
+		);
+
+		expect(error).toMatchObject({ kind: "rejected", reason: "client-error" });
+		expect(requests).toHaveLength(1);
+	});
 
 	it("still reads a value it can read: a string is the message", async () => {
 		const { layer } = recordingClient(() =>
