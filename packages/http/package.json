@@ -30,7 +30,8 @@
 	"types": "lib/index.d.mts",
 	"files": [
 		"lib",
-		"README.md"
+		"README.md",
+		"MIGRATING.md"
 	],
 	"scripts": {
 		"build": "tsdown",
