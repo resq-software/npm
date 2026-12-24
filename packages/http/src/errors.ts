@@ -277,6 +277,12 @@ export interface FetcherValidationErrorMetadata {
 	readonly issues?: ReadonlyArray<ValidationIssue> | undefined;
 	/** Whether `issues` was cut at a limit; see {@link FetcherValidationError.issuesTruncated}. */
 	readonly issuesTruncated?: boolean | undefined;
+	/**
+	 * The status of the response whose body the schema rejected, when the
+	 * failure keeps it: an endpoint call's does (see `@resq-systems/http/endpoint`),
+	 * a verb's does not. Defaults to none.
+	 */
+	readonly status?: number | undefined;
 }
 
 /**
@@ -319,6 +325,8 @@ export interface FetcherValidationErrorSafeJSON {
 	readonly message: string;
 	/** The redacted request URL. */
 	readonly url: string;
+	/** The status whose body the schema rejected, when the error keeps it. */
+	readonly status?: number;
 	readonly attempt?: number;
 	readonly traceId?: string;
 	/**
@@ -438,8 +446,9 @@ export const asBodyFree = <E extends FetcherError>(error: E): E => {
  * or `lastFailure` copied the same way (one reached twice is copied once; a
  * chain that loops back is cut there), and serialising as its `toSafeJSON()`.
  * With `redaction`, the call handing the copy on redacts each copy's `url`,
- * `location` and message as it redacts its own, so a nested call that redacts
- * less cannot carry a value that call hides. Every other field is kept,
+ * `location`, message and the `location` and `link` in its `headers` as it
+ * redacts its own, so a nested call that redacts less cannot carry a value that
+ * call hides. Every other field is kept,
  * `responseData` and `bodyExcerpt` included; a `cause` that is not a
  * `FetcherError` is kept as it is.
  *
@@ -453,12 +462,14 @@ export const bodyFreeCopy = (error: FetcherError, redaction?: CopyRedaction): Fe
 
 /**
  * How the call handing a {@link bodyFreeCopy} on redacts it: `url` redacts a
- * URL (`url` and `location`), `text` the URLs a message quotes.
+ * URL (`url`, `location` and a `location` header), `link` a `link` header's
+ * value, `text` the URLs a message quotes.
  *
  * @internal
  */
 export interface CopyRedaction {
 	readonly url: (url: string) => string;
+	readonly link: (value: string) => string;
 	readonly text: (message: string) => string;
 }
 
@@ -477,6 +488,32 @@ interface CopyState {
 /** `url` as the copy reports it: redacted by `state.redaction`, when there is one. */
 const copiedUrl = (url: string, state: CopyState): string =>
 	state.redaction === undefined ? url : state.redaction.url(url);
+
+/**
+ * `headers` as the copy carries them: with a redaction, each name in
+ * {@link STATUS_ERROR_HEADERS} that is a string, read once in a guard as
+ * {@link copyErrorHeaders} reads it, with `location` and `link` redacted.
+ */
+const copiedHeaders = (
+	headers: FetcherErrorHeaders | undefined,
+	state: CopyState,
+): FetcherErrorHeaders | undefined => {
+	const { redaction } = state;
+	if (headers === undefined || redaction === undefined) return headers;
+	const copy: { [Name in StatusErrorHeaderName]?: string } = {};
+	for (const name of STATUS_ERROR_HEADERS) {
+		let value: unknown;
+		try {
+			value = headers[name];
+		} catch {
+			continue;
+		}
+		if (typeof value !== "string") continue;
+		copy[name] =
+			name === "location" ? redaction.url(value) : name === "link" ? redaction.link(value) : value;
+	}
+	return copy;
+};
 
 /** `value` when it is a `FetcherError`; a revoked `Proxy`, which throws on `instanceof`, is not. */
 const asFetcherError = (value: unknown): FetcherError | undefined =>
@@ -518,7 +555,12 @@ const buildBodyFreeCopy = (error: FetcherError, state: CopyState): FetcherFailur
 				error.problems,
 				error.responseData,
 				error.attempt,
-				{ traceId: error.traceId, issues: error.issues, issuesTruncated: error.issuesTruncated },
+				{
+					traceId: error.traceId,
+					issues: error.issues,
+					issuesTruncated: error.issuesTruncated,
+					status: error.status,
+				},
 			),
 		);
 	}
@@ -551,7 +593,7 @@ const buildBodyFreeCopy = (error: FetcherError, state: CopyState): FetcherFailur
 				received: error.received,
 				source: error.source,
 				location: location === undefined ? undefined : copiedUrl(location, state),
-				headers: error.headers,
+				headers: copiedHeaders(error.headers, state),
 			},
 		),
 	);
@@ -931,7 +973,7 @@ export class FetcherValidationError extends FetcherError {
 		super(
 			message,
 			url,
-			undefined,
+			metadata?.status,
 			responseData,
 			attempt,
 			metadata?.traceId === undefined ? undefined : { traceId: metadata.traceId },
@@ -971,6 +1013,7 @@ export class FetcherValidationError extends FetcherError {
 			kind: this.kind,
 			message: VALIDATION_FAILED_MESSAGE,
 			url: this.url,
+			...(this.status === undefined ? {} : { status: this.status }),
 			...(this.attempt === undefined ? {} : { attempt: this.attempt }),
 			...(this.traceId === undefined ? {} : { traceId: this.traceId }),
 			issues: this.issues,

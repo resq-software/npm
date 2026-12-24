@@ -248,7 +248,7 @@ const api = makeFetcher({ retries: 3, retryBudget: budget });
 ```
 
 - **A retry takes one token.** The budget is asked after the retry decision (`retryOn`, `maxRetryAfter` and the deadline check), before `onAttemptError`. With less than one token left, the retry is vetoed: `onAttemptError` sees `willRetry: false`, `onRetry` does not run, the call fails with that attempt's own error, and the span gets `resq.http.retry_budget_exhausted: true`. A budget only removes retries: `retries` still bounds every call, and `retryOn` cannot override a veto.
-- **A call earns `ratio` tokens**, up to `max`, when it succeeds or fails with an answer the service gave properly: a status the built-in rule does not retry (a `404`, say), or a `2xx` body that was not JSON or did not match the schema. A call that ends with a status in `DEFAULT_RETRY_STATUSES`, with no answer, refused (at a redirect hop, say), at the deadline, by the signal or by an interruption earns nothing. The earning is settled once the call has its outcome and its `onError` has run, before `onSettled`, so a call interrupted while that hook runs earns nothing. With the defaults, that allows one retry per ten such calls, on top of the 10 tokens a budget starts with. Fractions are kept exactly, and a count within a billionth of a whole token pays for a retry, so ten earnings of `0.1` make one.
+- **A call earns `ratio` tokens**, up to `max`, when it succeeds or fails with an answer the service gave properly: a status the built-in rule does not retry (a `404`, say), or a `2xx` body that was not JSON or did not match the schema (an endpoint's declared body that its schema rejects earns as its status does). A call that ends with a status in `DEFAULT_RETRY_STATUSES`, with no answer, refused (at a redirect hop, say), at the deadline, by the signal or by an interruption earns nothing. The earning is settled once the call has its outcome and its `onError` has run, before `onSettled`, so a call interrupted while that hook runs earns nothing. With the defaults, that allows one retry per ten such calls, on top of the 10 tokens a budget starts with. Fractions are kept exactly, and a count within a billionth of a whole token pays for a retry, so ten earnings of `0.1` make one.
 - **A token comes back when its retry never sends**: when the deadline or the signal ends the call, or the caller interrupts it, during the hooks or the wait before the retry or during the retry's own `onAttempt`, or when the hooks took so long that the wait no longer fits in the deadline. Once the retry's attempt starts its send, its token is spent.
 - In a test, 40 concurrent calls with `retries: 3` against a service that always answers `503` sent 160 requests without a budget, 45 with `retryBudget({ initial: 5, max: 10 })` and 50 with the defaults.
 - `budget.tokens` reads the tokens left, for metrics. A budget's state lives in this process, in an Effect `Ref`; separate processes do not share it.
@@ -821,6 +821,50 @@ program.pipe(
 - A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt`, `traceId`, `issues` and `issuesTruncated`.
 - Fields an error does not have are left out rather than set to `undefined`.
 - A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.
+
+### Typed endpoints (`@resq-systems/http/endpoint`)
+
+`endpoint()` declares a route once: its method, a path template, the schemas of its path parameters, query and body, and every status the caller handles, each with its own body schema. `call()` runs it. The input is typed from the declaration, and the result is a union with one member per declared status, so `response.status` narrows `response.data`.
+
+```ts
+import { call, empty, endpoint, json } from "@resq-systems/http/endpoint";
+import { Effect, Schema } from "effect";
+
+const getIncident = endpoint({
+	method: "GET",
+	path: "/incidents/:id",
+	params: { id: Schema.String },
+	query: { includeAssets: Schema.optionalKey(Schema.Boolean) },
+	responses: {
+		200: json(Incident),
+		304: empty(),
+		404: json(Schema.Struct({ error: Schema.String })),
+	},
+});
+
+const incident = call(
+	getIncident,
+	{ params: { id: "INC-7" } },
+	{ baseUrl: "https://api.example.com", headers: { "if-none-match": etag } },
+).pipe(
+	Effect.map((response) => {
+		switch (response.status) {
+			case 200: return response.data; // Incident
+			case 304: return cached; // data is null
+			case 404: return undefined; // data is { error: string }
+		}
+	}),
+);
+```
+
+- **A declared status is the result.** It resolves the call, a `404` or a `503` as much as a `200`: `onError` does not run, and `onSettled` reports `"success"` with that status. Its body is read in full, within `maxResponseBytes` (a declared non-2xx status is not cut to `maxErrorBodyBytes`), and decoded by its own schema: a body that is not JSON fails as `parse`, one the schema rejects as `validation` (its `status` the status whose schema rejected it, which a verb's `validation` failure does not carry), and a non-empty body on a status declared `empty()` as `parse`. Statuses may be keyed `200` or `"200"`.
+- **Everything else stays in the error channel**, as for the verbs: an undeclared status fails as a `status` failure (an undeclared `2xx` with the message "Response status N is not declared by the endpoint"), and transport, timeout, redirect and size failures keep their kinds.
+- **Declaring a status does not change retries.** A declared retryable status (a `503`, say, with `retries` set) is retried as the verbs retry it, and the response the last attempt gets is the result. `retryOn`, `retryBudget`, `Retry-After` and `deadline` decide as they do for the verbs: a retry whose wait cannot end before the `deadline` fails the call with the `deadline` failure (the status failure its `lastFailure`) at once, as for the verbs, rather than resolving with that response. The body of a response that is retried is read no further than `maxErrorBodyBytes`, and once no retry can follow, a declared status whose `Content-Length` is past `maxResponseBytes` fails as `too-large` before a byte is read. A declared status the built-in rule retries (a `503`, say) earns a retry budget nothing, its body rejected by the schema or not.
+- **Input.** Each path parameter is encoded by its schema, then percent-encoded. One that does not encode to a non-empty string, encodes to `.` or `..`, or holds `/`, `\` or a control character is refused before anything is sent, as `rejected` with reason `invalid-url`, the template as its `url` and never the value in the message. The query is encoded by its fields' schemas, each field to a string, number or boolean or an array of them (repeated in the URL); a field left out is not sent. The body is encoded by its schema and sent as JSON; one the schema rejects is refused as `body-encoding`. A query or body the endpoint does not declare is refused too (`invalid-option`, `body-encoding`), and so is input whose getters throw.
+- **Options.** `call()` takes the verbs' options, except those the endpoint sets: `method`, `params`, `body`, `bodyType`, `schema` and `responseType` are refused, at compile time and as `invalid-option` at run time. Pass `baseUrl` for an endpoint whose path is relative. `call()` runs only an endpoint `endpoint()` made, so every contract it runs was checked.
+- **Redaction.** Mark a parameter `{ schema, redact: true }` and its value is sent as it is but shown as `REDACTED` wherever the call reports a URL: the response's `url` and `finalUrl`, every error's `url`, `location` and message (a body reader's message and a `parse` failure's content type included), a status failure's `Location` and `Link` headers (on a failure a custom client raised too, and the failures nested in it), pre-flight refusals and the span's `url.full`. The value is masked wherever it appears as a whole token, whatever the server did to it: raw or percent-encoded (in part or in full, either case of hex, once or twice), `+` for a space, letters in any case, and in a relative `Location`, a query value such as a login redirect's `?next=` or before an extension. A token is bounded by anything but a letter, digit, `-`, `_` or `~`, so with a value of `1` the `1` in `/v1/` stays, but other text equal to the value is masked too: keep `redact` for values that are not short, common words. Effect's own client span, which would record the URL as sent, is skipped for such an endpoint.
+- **Spans.** The package span records the template as `http.route`.
+- **Definitions.** `endpoint()` throws a `TypeError` for a contract that cannot be right, and the types catch most of them first: a path that does not start with a single `/` or holds whitespace, a control character, `\`, `?` or `#`; an empty, `.` or `..` segment (a dot percent-encoded as `%2e` too); a parameter not named like an identifier, declared twice, missing from `params` or declared there without being in the path; a body on a `GET` or `HEAD`; no statuses; a status outside 100–599; a redirect status that is followed (`301`, `302`, `303`, `307`, `308`); and anything but `empty()` on a `HEAD` response. The endpoint it returns is frozen, and so is each parameter wrapper and status it keeps: they are copies, read once, so a later change to the definition's objects changes nothing.
 
 ### Observability & Redaction (`@resq-systems/http/observability`)
 

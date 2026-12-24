@@ -43,8 +43,9 @@ import {
 	type FetcherErrorReason,
 	type FetcherFailure,
 } from "./errors.js";
+import { type DeclaredBody, type DeclaredStatuses, readDeclared } from "./declared.js";
 import type { KeyWitness } from "./idempotency.js";
-import { redactUrlWithPatterns } from "./observability.js";
+import { redactLinkHeader, redactUrlWithPatterns } from "./observability.js";
 import type { ResponseType, ValidationMode } from "./options.js";
 import type { PreflightOptions } from "./preflight.js";
 import {
@@ -60,7 +61,12 @@ import {
 } from "./redirect.js";
 import { makePrepare, unfollowedRedirect, witnessingKeys } from "./redirect-policy.js";
 import { parseResponse, validateResponse } from "./response.js";
-import { type AttemptFailure, parseRetryAfterMs } from "./retry.js";
+import {
+	type AttemptFailure,
+	parseRetryAfterMs,
+	type RetryDecider,
+	type RetryVerdict,
+} from "./retry.js";
 import {
 	callerTracerDisabledWhen,
 	currentTraceId,
@@ -124,6 +130,18 @@ export interface AttemptPlan<T> {
 	 * `maxErrorBodyBytes`, and a failed attempt closes its child at once.
 	 */
 	readonly handover?: Scope.Scope | undefined;
+	/**
+	 * Set for an endpoint call: the statuses it declared, each read as its result
+	 * (see `readDeclared`) and validated by its own schema, `schema` unused.
+	 */
+	readonly declared?: DeclaredStatuses | undefined;
+	/**
+	 * Masks, in a URL the attempt reports (a redirect's `Location`, a status
+	 * failure's headers, a URL a client's error quotes), what the call keeps out
+	 * of every URL it reports beside its query values: an endpoint's redacted
+	 * path parameters. Applied after the query values are redacted.
+	 */
+	readonly maskUrl?: ((text: string) => string) | undefined;
 }
 
 /** What had arrived when an attempt timed out. */
@@ -153,6 +171,8 @@ export interface AttemptSuccess<T> {
 /** The parsed body of an attempt's response, with what the response says about where it came from. */
 interface ParsedAttempt {
 	readonly raw: unknown;
+	/** How an endpoint declared the status: its body is validated by its own schema. */
+	readonly declaredBody?: DeclaredBody | undefined;
 	readonly status: number;
 	readonly headers: HttpHeaders.Headers;
 	readonly finalUrl: string;
@@ -172,17 +192,33 @@ interface ParsedAttempt {
 export const runAttempt = <T>(
 	plan: AttemptPlan<T>,
 	attempt: number,
+	decide: RetryDecider = unasked,
 ): Effect.Effect<AttemptSuccess<T>, AttemptFailure> =>
 	// Every failure of the attempt serialises as its `toSafeJSON()`.
-	Effect.mapError(attemptOnce(plan, attempt), (error) => asBodyFree(error));
+	Effect.mapError(attemptOnce(plan, attempt, decide), (error) => asBodyFree(error));
+
+/**
+ * The {@link RetryDecider} of an attempt run outside a retry loop: nothing
+ * follows any failure.
+ */
+const unasked: RetryDecider = Object.assign(() => Effect.succeed<RetryVerdict>("final"), {
+	mayRetry: false,
+});
 
 /** {@link runAttempt}'s attempt, before its failures are made body-free. */
 const attemptOnce = <T>(
 	plan: AttemptPlan<T>,
 	attempt: number,
+	decide: RetryDecider,
 ): Effect.Effect<AttemptSuccess<T>, AttemptFailure> =>
 	Effect.gen(function* () {
 		const { maxRedirects, safeUrl } = plan;
+		const { maskUrl } = plan;
+		/** A URL the attempt reports, redacted as the call redacts its own. */
+		const redactUrl = (url: string): string => {
+			const redacted = redactUrlWithPatterns(url, plan.redactedQueryNames);
+			return maskUrl === undefined ? redacted : maskUrl(redacted);
+		};
 		// A `RequestInit` that asks fetch not to follow keeps its meaning (see
 		// `honouringRequestInit`).
 		const redirectMode = yield* honouringRequestInit(plan.redirectMode);
@@ -220,7 +256,11 @@ const attemptOnce = <T>(
 		 * redacted.
 		 */
 		const redaction: CopyRedaction = {
-			url: (url) => redactUrlWithPatterns(url, plan.redactedQueryNames),
+			url: redactUrl,
+			link: (value) => {
+				const redacted = redactLinkHeader(value, plan.redactedQueryNames);
+				return maskUrl === undefined ? redacted : maskUrl(redacted);
+			},
 			text: plan.scrub,
 		};
 		const passOn = (error: FetcherError): FetcherFailure => bodyFreeCopy(error, redaction);
@@ -321,9 +361,7 @@ const attemptOnce = <T>(
 									? undefined
 									: response.status,
 								response.headers,
-								unfollowed.location !== undefined
-									? redactUrlWithPatterns(unfollowed.location, plan.redactedQueryNames)
-									: undefined,
+								unfollowed.location !== undefined ? redactUrl(unfollowed.location) : undefined,
 							);
 						}
 						receivedHeaders = response.headers;
@@ -343,17 +381,42 @@ const attemptOnce = <T>(
 								...origin,
 							};
 						}
-						const raw = yield* parseResponse(response, safeUrl, attempt, retryAfterMs, {
+						const limits = {
 							maxBodyChars: plan.maxErrorBodyChars,
 							maxResponseBytes: plan.maxResponseBytes,
 							maxErrorBodyBytes: plan.maxErrorBodyBytes,
 							responseType: plan.responseType,
 							redactedQueryNames: plan.redactedQueryNames,
-						});
+							maskUrl,
+							scrub: plan.scrub,
+						};
+						// An endpoint call reads its declared statuses as its result.
+						const declaredRead =
+							plan.declared === undefined
+								? undefined
+								: yield* readDeclared(
+										response,
+										plan.declared,
+										safeUrl,
+										attempt,
+										retryAfterMs,
+										limits,
+										decide,
+									);
+						const raw =
+							declaredRead === undefined
+								? yield* parseResponse(response, safeUrl, attempt, retryAfterMs, limits)
+								: declaredRead.raw;
 						// Read once the body is: `toWeb` stops a collected wrapper from
 						// aborting its request, which the attempt's scope does anyway.
 						const origin = responseOrigin(response, seen);
-						return { raw, status: response.status, headers: response.headers, ...origin };
+						return {
+							raw,
+							declaredBody: declaredRead?.body,
+							status: response.status,
+							headers: response.headers,
+							...origin,
+						};
 					}),
 				),
 				// When the attempt ends (parsed, failed or timed out), every response it
@@ -367,14 +430,31 @@ const attemptOnce = <T>(
 
 		const traceId = yield* resolveTraceId(receivedHeaders);
 
-		const data = yield* validateResponse(
-			parsed.raw,
-			attempt,
-			safeUrl,
-			plan.schema,
-			traceId,
-			plan.validationErrors,
-		);
+		const { declaredBody } = parsed;
+		const data =
+			declaredBody === undefined
+				? yield* validateResponse(
+						parsed.raw,
+						attempt,
+						safeUrl,
+						plan.schema,
+						traceId,
+						plan.validationErrors,
+					)
+				: // A declared status's data is what its own schema decodes (`null`
+					// for one declared empty): the endpoint's result type, so `T`.
+					((declaredBody._tag === "empty"
+						? null
+						: // The failure keeps the status whose schema rejected the body.
+							yield* validateResponse(
+								parsed.raw,
+								attempt,
+								safeUrl,
+								declaredBody.schema,
+								traceId,
+								plan.validationErrors,
+								parsed.status,
+							)) as T);
 		return {
 			data,
 			status: parsed.status,
