@@ -153,6 +153,20 @@ interface RetryTokenClaim {
 }
 
 /**
+ * What a call `originLimit` refused fails with inside the retry loop: the
+ * loop unwraps it and fails with `error` as it is, without the attempt hooks or
+ * a retry decision, since nothing was sent.
+ *
+ * @internal
+ */
+export class OriginRefusal {
+	readonly error: AttemptFailure;
+	constructor(error: AttemptFailure) {
+		this.error = error;
+	}
+}
+
+/**
  * The hooks that observe the retry loop, taken from {@link FetcherOptions}.
  *
  * @internal
@@ -172,6 +186,15 @@ export interface RetryHooks {
 	 * once a retry is decided, before `onAttemptError` (see {@link RetryBudget}).
 	 */
 	readonly budget?: RetryBudget;
+	/**
+	 * Runs one attempt (its `onAttempt` and its send) under the call's
+	 * `originLimit` permit. Not a hook: it fails with an {@link OriginRefusal}
+	 * when the limit refuses the call, which the loop unwraps.
+	 */
+	readonly originPermit?: <A>(
+		attempt: number,
+		effect: Effect.Effect<A, AttemptFailure>,
+	) => Effect.Effect<A, AttemptFailure | OriginRefusal>;
 	/**
 	 * The call's `onError`, set only under `future.terminalOnError`: run once,
 	 * as a hook, with the failure the run ends with. Its wait counts against the
@@ -593,20 +616,28 @@ export const runWithRetries = <T extends { readonly status: number }>(
 					if (claim !== undefined) claim.spent = true;
 					return runAttempt(starting);
 				});
-				const { onAttempt } = hooks;
-				if (onAttempt === undefined) return send;
-				return Effect.andThen(
-					runObserver("onAttempt", () => onAttempt(starting)),
-					Effect.suspend(() =>
-						// A hook that fires the signal and returns would otherwise reach the
-						// send before the race's abort branch runs, though its listener has
-						// already fired. Waiting here leaves the outcome to that branch, which
-						// ends the run as aborted, with nothing sent.
-						abort?.signal.aborted === true ? Effect.never : send,
-					),
-				);
+				const { onAttempt, originPermit } = hooks;
+				const announced =
+					onAttempt === undefined
+						? send
+						: Effect.andThen(
+								runObserver("onAttempt", () => onAttempt(starting)),
+								Effect.suspend(() =>
+									// A hook that fires the signal and returns would otherwise reach
+									// the send before the race's abort branch runs, though its
+									// listener has already fired. Waiting here leaves the outcome to
+									// that branch, which ends the run as aborted, with nothing sent.
+									abort?.signal.aborted === true ? Effect.never : send,
+								),
+							);
+				// The permit comes first, then `onAttempt`, then the send; it is held
+				// until the attempt ends, so it is released before the backoff sleep.
+				return originPermit === undefined ? announced : originPermit(starting, announced);
 			}).pipe(
 				Effect.catch((error) => {
+					// A call `originLimit` refused never sent: it fires no attempt hook,
+					// takes no retry decision, and fails with the refusal as it is.
+					if (error instanceof OriginRefusal) return Effect.fail(error.error);
 					lastFailure = error;
 					return Effect.withFiber((fiber) => {
 						const failedAttempt = retriesDone + 1;

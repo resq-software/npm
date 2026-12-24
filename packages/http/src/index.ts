@@ -68,6 +68,12 @@ export {
 	postResponse,
 	putResponse,
 } from "./response-verbs.js";
+export {
+	type OriginLimit,
+	type OriginLimitFields,
+	type OriginLimitOptions,
+	originLimit,
+} from "./origin-limit.js";
 export { DEFAULT_RETRY_STATUSES } from "./retry.js";
 export {
 	type RetryBudget,

@@ -29,6 +29,7 @@ import type { FetcherError, FetcherValidationError } from "./errors.js";
 // Type-only, for the {@link} targets in the docs below; erased at runtime.
 import type { fetcher } from "./fetcher.js";
 import type { DEFAULT_REDACTED_QUERY_PARAMS } from "./observability.js";
+import type { OriginLimit, originLimit } from "./origin-limit.js";
 import type { RetryBudget, retryBudget } from "./retry-budget.js";
 import type { BaseUrl, HostPattern, OriginHeaders } from "./url.js";
 
@@ -516,6 +517,17 @@ export interface FetcherOptions<T = unknown> {
 	 * as `invalid-option`. No budget by default.
 	 */
 	retryBudget?: RetryBudget;
+	/**
+	 * A per-origin limit from {@link originLimit}, shared by every call given
+	 * it: at most its `concurrency` attempts in flight to one origin at a time.
+	 * A permit covers one attempt, its redirect hops and the body read included,
+	 * and is released before the backoff sleep; it is keyed by the first
+	 * request's origin. Waiting for one counts against {@link deadline}, not
+	 * {@link timeout}. Past its `maxQueue` waiting calls, a call fails at once as
+	 * `rejected` with reason `concurrency-limited`. Anything else fails
+	 * pre-flight as `invalid-option`. No limit by default.
+	 */
+	originLimit?: OriginLimit;
 	/**
 	 * Decides whether a failed attempt is retried, replacing the built-in rule
 	 * (whose verdict it receives as `retryableByDefault`, so it can narrow or widen

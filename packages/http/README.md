@@ -77,6 +77,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `maxRetryDelay` | `number` | `Infinity` (`30000` under `future.boundedDefaults`) | Most milliseconds the computed backoff may reach; never applied to `Retry-After` |
 | `retryJitter` | `"none" \| "full"` | `"none"` (`"full"` under `future.boundedDefaults`) | `"full"` waits a random share of the capped backoff, drawn from Effect's `Random` |
 | `retryBudget` | `RetryBudget` | -- | A token bucket from `retryBudget()`, shared by every call given it: each retry takes a token, and a retry with none left is vetoed (see [Retry budget](#retry-budget)) |
+| `originLimit` | `OriginLimit` | -- | A limit from `originLimit()`, shared by every call given it: at most its `concurrency` attempts in flight to one origin, and at most `maxQueue` calls waiting for a permit (see [Per-origin limit](#per-origin-limit)) |
 | `retryOn` | `(context: RetryContext) => boolean` | -- | Replaces the built-in retry rule; receives its verdict as `retryableByDefault` (see [Retry Behavior](#retry-behavior)) |
 | `timeout` | `number` | `10000` | Per-attempt timeout in ms, covering response headers, body and redirects; `Infinity` for none |
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
@@ -221,6 +222,25 @@ const api = makeFetcher({ retries: 3, retryBudget: budget });
 - In a test, 40 concurrent calls with `retries: 3` against a service that always answers `503` sent 160 requests without a budget, 45 with `retryBudget({ initial: 5, max: 10 })` and 50 with the defaults.
 - `budget.tokens` reads the tokens left, for metrics. A budget's state lives in this process, in an Effect `Ref`; separate processes do not share it.
 - `retryBudget()` throws a `TypeError` naming the field for a field it does not know, a value that cannot be read or is not a finite, non-negative number, or an `initial` above `max`. As an option, anything but a budget `retryBudget()` made fails pre-flight as `rejected` with reason `invalid-option`, a copy such as `{ ...budget }` included, and `makeFetcher` refuses it as a default.
+
+### Per-origin limit
+
+A per-origin limit caps how many attempts the calls that share it have in flight to each origin, so a burst of calls cannot open more connections to a service than it can take. It keeps one `Semaphore` per origin.
+
+```typescript
+import { makeFetcher, originLimit } from "@resq-systems/http";
+
+const limit = originLimit({ concurrency: 8 }); // maxQueue defaults to 1,000
+const api = makeFetcher({ originLimit: limit });
+```
+
+- **A permit covers one attempt.** It is taken before `onAttempt` and held through the send, every redirect hop and the body read, so a slow body holds it too. It is released when the attempt ends, before `onAttemptError`, `onRetry` and the backoff sleep, so a call waiting to retry holds nothing. Each retry takes a permit again.
+- **It is keyed by the first request's origin**, as the fetcher resolves it: a relative URL by the base URL's origin, or the page's in a browser. The key is taken before a custom client's request step (`prependUrl`, a rewrite) runs, so a client that changes the host is keyed by the URL it was given. A relative URL nothing resolves, left for a custom client to complete, is keyed by one shared placeholder origin. Redirect hops to other origins are not limited: the hop runs under the first origin's permit.
+- **Waiting counts against `deadline`, not `timeout`.** `timeout` starts with the send. The signal and an interruption end a wait like the rest of the call, and the call leaves the queue.
+- **Waiting is bounded.** Once `concurrency + maxQueue` calls hold or wait for a permit to one origin, the next call to it fails at once as `rejected` with reason `concurrency-limited`, without sending. That refusal is final and is never retried. It fires only `onError` and `onSettled`, with the attempt that was about to start (`1` for a first attempt), and a retry it refuses gives back its `retryBudget` token. `maxQueue: 0` refuses rather than waits; `maxQueue: Infinity` waits without bound.
+- Waiters are woken as permits free up, roughly in the order they arrived; Effect's `Semaphore` does not promise strict FIFO.
+- A limit's state lives in this process; separate processes do not share it. An origin is forgotten once no call holds or waits for its permit, so a limit used with many origins does not grow without bound.
+- `originLimit()` throws a `TypeError` naming the field for a field it does not know, a value that cannot be read, a `concurrency` that is not a positive integer, or a `maxQueue` that is neither a non-negative integer nor `Infinity`. As an option, anything but a limit `originLimit()` made fails pre-flight as `rejected` with reason `invalid-option`, a copy such as `{ ...limit }` included, and `makeFetcher` refuses it as a default.
 
 ### Call hooks
 
@@ -579,7 +599,7 @@ Each option merges in its own way, and a call cannot take away a default's prote
 | `future` | Per flag: either side turns a flag on, and a call cannot turn one off |
 | `signal` | Either one aborts the call, with its own reason |
 | `idempotencyKey` | A default can only be `true`, which makes a new key for every call. A call can still pass its own key |
-| Everything else, `retryOn` and `retryBudget` included | The call's value replaces the default's; leaving it unset or `undefined` keeps the default |
+| Everything else, `retryOn`, `retryBudget` and `originLimit` included | The call's value replaces the default's; leaving it unset or `undefined` keeps the default |
 
 `schema`, `responseType` and `bodyType` type one call's result or body, and `url`, `method`, `params` and `body` are one call's request, so they are set on the call: `makeFetcher` refuses them as defaults, at compile time and at run time. It also refuses every other mistake in the defaults when the client is made: an unknown or misspelt option, a value of the wrong type, a header name that is not a token, a header value with a line break, an `Idempotency-Key` header (every call would share it), or a header name set twice in different cases. It throws a `TypeError` that names the option and never quotes a header value. The defaults are copied when the client is made, so changing the object afterwards changes nothing.
 
@@ -622,7 +642,7 @@ Thrown for every failure other than a schema rejection. Tell them apart by `kind
 | `parse` | a `2xx` body arrived and is not valid JSON | -- | yes |
 | `too-large` | a `2xx` body went over `maxResponseBytes`; see `limit`, `received` and `source` | -- | never, and `retryOn` is not asked |
 | `aborted` | the call's `signal` fired; the signal's `reason` is on `abortReason` | -- | never, and `retryOn` is not asked |
-| `rejected` | refused before a send, or at a redirect hop, or by the client itself under `future.strictRetry` | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit`; under `future.strictRetry` also `client-error`, `circuit-open` and `rate-limited`, and under `future.strictBody` also `body-not-allowed` | never, and `retryOn` is not asked |
+| `rejected` | refused before a send, while waiting to send, or at a redirect hop, or by the client itself under `future.strictRetry` | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `concurrency-limited` (see [Per-origin limit](#per-origin-limit)), `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit`; under `future.strictRetry` also `client-error`, `circuit-open` and `rate-limited`, and under `future.strictBody` also `body-not-allowed` | never, and `retryOn` is not asked |
 
 More reasons may be added in minor releases. The last column is today's rule; [`future.strictRetry`](#opting-into-40) applies 4.0's.
 
