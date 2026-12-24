@@ -745,30 +745,30 @@ export const runWithRetries = <T extends { readonly status: number }>(
 			return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
 		})();
 
-		// The call's earnings, once it has its outcome: an interruption earns nothing.
-		const { budget } = hooks;
-		const earned =
-			budget === undefined
+		const { onError } = hooks;
+		const reported =
+			onError === undefined
 				? ended
-				: ended.pipe(
-						Effect.tap((success) =>
-							statusEarns(success.status, policy.strictRetry)
-								? earnRetryTokens(budget)
-								: Effect.void,
-						),
-						Effect.tapError((error) =>
-							failureEarns(error, policy.strictRetry) ? earnRetryTokens(budget) : Effect.void,
+				: Effect.catch(ended, (error) =>
+						Effect.andThen(
+							runObserver("onError", () => onError(error), {
+								limitWait: withinCall(deadlineAt, abort?.signal),
+							}),
+							Effect.fail(error),
 						),
 					);
 
-		const { onError } = hooks;
-		if (onError === undefined) return earned;
-		return Effect.catch(earned, (error) =>
-			Effect.andThen(
-				runObserver("onError", () => onError(error), {
-					limitWait: withinCall(deadlineAt, abort?.signal),
-				}),
-				Effect.fail(error),
+		// The call's earnings, once it has its outcome and (under
+		// `future.terminalOnError`) its `onError` has run: an interruption, even
+		// one while that hook runs, earns nothing.
+		const { budget } = hooks;
+		if (budget === undefined) return reported;
+		return reported.pipe(
+			Effect.tap((success) =>
+				statusEarns(success.status, policy.strictRetry) ? earnRetryTokens(budget) : Effect.void,
+			),
+			Effect.tapError((error) =>
+				failureEarns(error, policy.strictRetry) ? earnRetryTokens(budget) : Effect.void,
 			),
 		);
 	});

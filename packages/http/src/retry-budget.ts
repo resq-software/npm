@@ -64,7 +64,11 @@ export interface RetryBudgetFields {
 	readonly initial: number;
 	/** The most tokens the budget holds. */
 	readonly max: number;
-	/** The tokens available now, for metrics. */
+	/**
+	 * The tokens available now, for metrics. Kept exactly, so it can show
+	 * floating-point error (ten earnings of `0.1` read `0.9999999999999999`,
+	 * which pays for a retry).
+	 */
 	readonly tokens: number;
 }
 
@@ -84,10 +88,11 @@ export interface RetryBudgetFields {
  * - **A token comes back when its retry never sends**: when the deadline, the
  *   signal or an interruption ends the call during the hooks or the wait
  *   before it, or the wait no longer fits in the deadline after the hooks.
- * - **A call earns `ratio` tokens**, up to `max`, when it succeeds or fails
- *   with an answer the service gave properly: a status the built-in retry rule
- *   does not retry (a `404`, say), or a `2xx` body that was not JSON or did not
- *   match the schema. One that ends with a `429` or a `5xx` (under
+ * - **A call earns `ratio` tokens**, up to `max`, once it has its outcome (and,
+ *   under `future.terminalOnError`, its `onError` has run; always before
+ *   `onSettled`), when it succeeds or fails with an answer the service gave
+ *   properly: a status the built-in retry rule does not retry (a `404`, say),
+ *   or a `2xx` body that was not JSON or did not match the schema. One that ends with a `429` or a `5xx` (under
  *   `future.strictRetry`, a status in its retry list), with no answer at all,
  *   refused, at the deadline, by the signal or by an interruption earns
  *   nothing: those are the failures a struggling service gives, or ones that
@@ -113,23 +118,42 @@ const MAX_SHOWN_NAME = 64;
 const STATE = new WeakMap<object, Ref.Ref<number>>();
 
 /**
- * Keeps a token count exact enough to compare with 1: ten deposits of `0.1`
- * make `1`, not `0.9999999999999999`. A count too large to scale is kept as it
- * is.
+ * How close to a whole token a count must come to pay for a retry. Counts are
+ * kept exactly, so no fraction is lost however small (a `ratio` of `1e-10`
+ * still adds up); this only absorbs floating-point error at the boundary, so
+ * ten earnings of `0.1` (`0.9999999999999999`) pay for a retry.
  */
-const rounded = (tokens: number): number => {
-	const scaled = Math.round(tokens * 1e9);
-	return Number.isSafeInteger(scaled) ? scaled / 1e9 : tokens;
+const WHOLE_TOKEN_TOLERANCE = 1e-9;
+
+/** `Array.isArray`, without the throw a revoked `Proxy` gives. */
+const isArraySafely = (value: unknown): boolean => {
+	try {
+		return Array.isArray(value);
+	} catch {
+		return false;
+	}
 };
 
+/** What `value` is, for an error message; never throws, whatever it is given. */
 const describe = (value: unknown): string =>
 	typeof value === "number"
 		? String(value)
 		: value === null
 			? "null"
-			: Array.isArray(value)
+			: isArraySafely(value)
 				? "array"
 				: typeof value;
+
+/** `options`' own keys, or a `TypeError` when they cannot be read (a revoked `Proxy`, say). */
+const keysOf = (options: object): ReadonlyArray<string> => {
+	try {
+		return Object.keys(options);
+	} catch (error) {
+		throw new TypeError("retryBudget: expected an options object, got one that cannot be read", {
+			cause: error,
+		});
+	}
+};
 
 /**
  * Makes a retry budget: a token bucket that calls share to limit how many
@@ -143,15 +167,16 @@ const describe = (value: unknown): string =>
  *
  * @param options - The budget's `ratio`, `initial` and `max`; each defaults as
  *   {@link RetryBudgetOptions} says.
- * @throws A `TypeError` naming the field when `options` is not an object, names
- *   a field it does not know, or holds one that is not a finite, non-negative
- *   number, or when `initial` exceeds `max`.
+ * @throws A `TypeError` naming the field when `options` is not an object (or
+ *   one that cannot be read), names a field it does not know, or holds one that
+ *   cannot be read or is not a finite, non-negative number, or when `initial`
+ *   exceeds `max`. A field that could not be read is kept as the `cause`.
  */
 export const retryBudget = (options: RetryBudgetOptions = {}): RetryBudget => {
-	if (typeof options !== "object" || options === null || Array.isArray(options)) {
+	if (typeof options !== "object" || options === null || isArraySafely(options)) {
 		throw new TypeError(`retryBudget: expected an options object, got ${describe(options)}`);
 	}
-	for (const key of Object.keys(options)) {
+	for (const key of keysOf(options)) {
 		if (!FIELDS.includes(key)) {
 			const shown = `${JSON.stringify(key.slice(0, MAX_SHOWN_NAME))}${key.length > MAX_SHOWN_NAME ? "..." : ""}`;
 			throw new TypeError(
@@ -160,7 +185,14 @@ export const retryBudget = (options: RetryBudgetOptions = {}): RetryBudget => {
 		}
 	}
 	const read = (name: keyof typeof DEFAULTS): number => {
-		const value: unknown = options[name];
+		let value: unknown;
+		try {
+			value = options[name];
+		} catch (error) {
+			throw new TypeError(`retryBudget: invalid option "${name}": its value cannot be read`, {
+				cause: error,
+			});
+		}
 		if (value === undefined) return DEFAULTS[name];
 		if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
 			throw new TypeError(
@@ -223,15 +255,16 @@ const stateOf = (budget: RetryBudget): Ref.Ref<number> => {
 };
 
 /**
- * Takes one token for a retry: `true` when there was one, `false` when the
- * retry is vetoed. One step, so concurrent calls cannot both take the last
- * token.
+ * Takes one token for a retry: `true` when there was one (within
+ * {@link WHOLE_TOKEN_TOLERANCE}), `false` when the retry is vetoed. One step, so
+ * concurrent calls cannot both take the last token. A count never drops below
+ * zero.
  *
  * @internal
  */
 export const takeRetryToken = (budget: RetryBudget): Effect.Effect<boolean> =>
 	Ref.modify(stateOf(budget), (tokens) =>
-		tokens >= 1 ? [true, rounded(tokens - 1)] : [false, tokens],
+		tokens + WHOLE_TOKEN_TOLERANCE >= 1 ? [true, Math.max(0, tokens - 1)] : [false, tokens],
 	);
 
 /**
@@ -240,7 +273,7 @@ export const takeRetryToken = (budget: RetryBudget): Effect.Effect<boolean> =>
  * @internal
  */
 export const returnRetryToken = (budget: RetryBudget): Effect.Effect<void> =>
-	Ref.update(stateOf(budget), (tokens) => Math.min(budget.max, rounded(tokens + 1)));
+	Ref.update(stateOf(budget), (tokens) => Math.min(budget.max, tokens + 1));
 
 /**
  * Gives a call's earnings to the budget: `ratio` tokens, up to `max`.
@@ -248,6 +281,6 @@ export const returnRetryToken = (budget: RetryBudget): Effect.Effect<void> =>
  * @internal
  */
 export const earnRetryTokens = (budget: RetryBudget): Effect.Effect<void> =>
-	Ref.update(stateOf(budget), (tokens) => Math.min(budget.max, rounded(tokens + budget.ratio)));
+	Ref.update(stateOf(budget), (tokens) => Math.min(budget.max, tokens + budget.ratio));
 
 //#endregion

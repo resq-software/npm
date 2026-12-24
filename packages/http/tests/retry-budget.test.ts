@@ -249,6 +249,37 @@ describe("retryBudget()", () => {
 		}
 	});
 
+	it("refuses options it cannot read, keeping the reason as the cause", () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		let refusal: unknown;
+		try {
+			retryBudget(proxy);
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(TypeError);
+		expect(refusal).toMatchObject({
+			message: "retryBudget: expected an options object, got one that cannot be read",
+			cause: expect.any(TypeError),
+		});
+
+		const reason = new Error("no ratio today");
+		const throwing = {
+			get ratio(): number {
+				throw reason;
+			},
+		};
+		expect(() => retryBudget(throwing)).toThrow(
+			new TypeError('retryBudget: invalid option "ratio": its value cannot be read'),
+		);
+		try {
+			retryBudget(throwing);
+		} catch (error) {
+			expect((error as TypeError).cause).toBe(reason);
+		}
+	});
+
 	it("refuses more initial tokens than its maximum", () => {
 		expect(() => retryBudget({ initial: 11, max: 10 })).toThrow(
 			new TypeError('retryBudget: invalid option "initial": expected at most "max" (10), got 11'),
@@ -404,6 +435,33 @@ describe("the retryBudget option", () => {
 		);
 	});
 
+	it("refuses a revoked Proxy as a budget like any other value, onError included", async () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const service = answering(ok);
+		const reported: Array<unknown> = [];
+		const exit = await run(
+			get(TARGET, {
+				retryBudget: proxy as never,
+				onError: (error) => {
+					reported.push(error);
+				},
+			}),
+			service.layer,
+		);
+		const error = failureOf(exit);
+		expect(error).toMatchObject({
+			kind: "rejected",
+			reason: "invalid-option",
+			message: 'Invalid option "retryBudget": expected a budget made by retryBudget(), got object',
+		});
+		expect(reported).toEqual([error]);
+		expect(service.state.sent).toBe(0);
+		expect(() => makeFetcher({ retryBudget: proxy as never })).toThrow(
+			'makeFetcher: Invalid option "retryBudget": expected a budget made by retryBudget(), got object',
+		);
+	});
+
 	it("works as a makeFetcher default, and a call's own budget replaces it", async () => {
 		const shared = retryBudget({ initial: 1, max: 1, ratio: 0 });
 		const own = retryBudget({ initial: 2, max: 2, ratio: 0 });
@@ -482,15 +540,41 @@ describe("earning tokens", () => {
 		expect(budget.tokens).toBe(0.5);
 	});
 
-	it("keeps counts exact: ten earnings of 0.1 make a whole token", async () => {
+	it("lets ten earnings of 0.1 pay for a retry, floating-point error and all", async () => {
 		const budget = retryBudget({ initial: 0, max: 100 });
 		for (let index = 0; index < 10; index += 1) {
 			await run(get(TARGET, { retryBudget: budget }), answering(ok).layer);
 		}
-		expect(budget.tokens).toBe(1);
+		expect(budget.tokens).toBeCloseTo(1, 12);
 		const service = answering(status(503));
 		await run(get(TARGET, { retries: 3, retryDelay: 0, retryBudget: budget }), service.layer);
 		expect(service.state.sent).toBe(2);
+		expect(budget.tokens).toBe(0);
+	});
+
+	it("keeps every fraction: three earnings of a third pay for a retry", async () => {
+		const budget = retryBudget({ initial: 0, max: 10, ratio: 1 / 3 });
+		for (let index = 0; index < 3; index += 1) {
+			await run(get(TARGET, { retryBudget: budget }), answering(ok).layer);
+		}
+		const service = answering(status(503));
+		await run(get(TARGET, { retries: 3, retryDelay: 0, retryBudget: budget }), service.layer);
+		expect(service.state.sent).toBe(2);
+	});
+
+	it("keeps an earning far smaller than the tolerance", async () => {
+		const budget = retryBudget({ initial: 0, max: 10, ratio: 1e-10 });
+		await run(get(TARGET, { retryBudget: budget }), answering(ok).layer);
+		await run(get(TARGET, { retryBudget: budget }), answering(ok).layer);
+		expect(budget.tokens).toBe(2e-10);
+	});
+
+	it("does not let a count clearly short of a token pay for a retry", async () => {
+		const budget = retryBudget({ initial: 0.999_999, max: 10, ratio: 0 });
+		const service = answering(status(503));
+		await run(get(TARGET, { retries: 3, retryDelay: 0, retryBudget: budget }), service.layer);
+		expect(service.state.sent).toBe(1);
+		expect(budget.tokens).toBe(0.999_999);
 	});
 
 	it("earns for a status the built-in rule does not retry", async () => {
@@ -575,6 +659,45 @@ describe("earning tokens", () => {
 		});
 		expect(interrupted(exit)).toBe(true);
 		expect(budget.tokens).toBe(0);
+	});
+
+	it("earns nothing when the call is interrupted while its terminal onError runs", async () => {
+		const budget = retryBudget({ initial: 0, max: 10, ratio: 0.5 });
+		let errorsSeen = 0;
+		const { exit } = await runTimed(
+			get(TARGET, {
+				retryBudget: budget,
+				future: { terminalOnError: true },
+				onError: () => {
+					errorsSeen += 1;
+					return Effect.sleep(Duration.millis(1_000));
+				},
+			}),
+			answering(status(404)).layer,
+			{ at: 500, run: (fiber) => Fiber.interrupt(fiber) },
+		);
+		expect(errorsSeen).toBe(1);
+		expect(interrupted(exit)).toBe(true);
+		expect(budget.tokens).toBe(0);
+	});
+
+	it("earns once its terminal onError has run, for a status it does not retry", async () => {
+		const budget = retryBudget({ initial: 0, max: 10, ratio: 0.5 });
+		let tokensDuringOnError: number | undefined;
+		const { exit } = await runTimed(
+			get(TARGET, {
+				retryBudget: budget,
+				future: { terminalOnError: true },
+				onError: () => {
+					tokensDuringOnError = budget.tokens;
+					return Effect.sleep(Duration.millis(100));
+				},
+			}),
+			answering(status(404)).layer,
+		);
+		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 404 });
+		expect(tokensDuringOnError).toBe(0);
+		expect(budget.tokens).toBe(0.5);
 	});
 });
 
