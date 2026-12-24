@@ -16,6 +16,12 @@
   limitations under the License.
 -->
 
+## 4.0.1
+
+### Patch Changes
+
+- [#488](https://github.com/resq-software/npm/pull/488) [`dad827d`](https://github.com/resq-software/npm/commit/dad827d1f217c1bc3068b0c9c71f093e406fbcbe) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Fail a custom client's unreadable failure value as a client-error rejection instead of crashing the call with a defect
+
 ## 4.0.0
 
 ### Major Changes
