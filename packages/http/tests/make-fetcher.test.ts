@@ -16,9 +16,9 @@
 
 // `makeFetcher(defaults)` returns the verbs with `defaults` merged into each call's
 // options before pre-flight. The merge is per option, and a call cannot remove a
-// default's protection: host lists and redaction names combine, `future` flags only
-// turn on, observer hooks compose, signals combine. Every other option is the
-// call's when it sets one.
+// default's protection: host lists and redaction names combine, observer hooks
+// (and `onError`) compose, signals combine. Every other option is the call's when
+// it sets one.
 
 import { getEventListeners } from "node:events";
 import { Effect, Exit, Layer, Tracer } from "effect";
@@ -472,7 +472,6 @@ describe("makeFetcher: host lists", () => {
 	it("checks every redirect hop against the default's lists", async () => {
 		const client = makeFetcher({
 			blockedHosts: ["blocked.test"],
-			future: { checkedRedirects: true },
 		});
 		const { sent, layer } = recording(() =>
 			json(302, {}, { location: "https://blocked.test/landing" }),
@@ -509,7 +508,7 @@ describe("makeFetcher: redaction", () => {
 });
 
 /**
- * A `GET` with a body, which `future.strictBody` refuses. The verb's overloads
+ * A `GET` with a body, which pre-flight refuses. The verb's overloads
  * refuse it at the type level, so it is called through a looser signature.
  */
 const fetcherWithBody = (client: ReturnType<typeof makeFetcher>, call: FetcherOptions<unknown>) =>
@@ -523,25 +522,45 @@ const fetcherWithBody = (client: ReturnType<typeof makeFetcher>, call: FetcherOp
 		) => Effect.Effect<unknown, unknown, HttpClient.HttpClient>
 	)(`${API}/x`, "GET", call, undefined, { secret: "PRIVATE-BODY" });
 
-describe("makeFetcher: future", () => {
-	it("turns on a flag either side sets", async () => {
-		const client = makeFetcher({ future: { bodyFreeMessages: true } });
+describe("makeFetcher: the deprecated future option", () => {
+	it("accepts a default's flags set to true, which change nothing", async () => {
+		const client = makeFetcher({ future: { bodyFreeMessages: true, strictBody: true } });
 		const { layer } = recording();
-		const error = await failure(fetcherWithBody(client, { future: { strictBody: true } }), layer);
+		const error = await failure(fetcherWithBody(client, { future: { strictRetry: true } }), layer);
 
 		expect(error.reason).toBe("body-not-allowed");
 		expect(error.message).not.toContain("PRIVATE-BODY");
 	});
 
-	it("does not let a call turn a default's flag off", async () => {
-		const client = makeFetcher({ future: { bodyFreeMessages: true } });
+	it("applies 4.0's rules to a client made without it", async () => {
+		const client = makeFetcher({});
 		const { layer } = recording(() => json(500, { detail: "PRIVATE-BODY" }));
+		const error = await failure(client.get(`${API}/x`, { retries: 0 }), layer);
+
+		expect(error.message).toBe("HTTP 500");
+	});
+
+	it("refuses a default's flag set to false when the client is made", () => {
+		expect(() => makeFetcher({ future: { bodyFreeMessages: false } as never })).toThrow(
+			new TypeError(
+				'makeFetcher: Invalid option "future": future.bodyFreeMessages cannot be turned off; 4.0 always applies it, so remove the option',
+			),
+		);
+	});
+
+	it("refuses a call's flag set to false before sending", async () => {
+		const client = makeFetcher({ future: { bodyFreeMessages: true } });
+		const { sent, layer } = recording(() => json(500, { detail: "PRIVATE-BODY" }));
 		const error = await failure(
-			client.get(`${API}/x`, { retries: 0, future: { bodyFreeMessages: false } }),
+			client.get(`${API}/x`, { retries: 0, future: { bodyFreeMessages: false } as never }),
 			layer,
 		);
 
-		expect(error.message).toBe("HTTP 500");
+		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
+		expect(error.message).toBe(
+			'Invalid option "future": future.bodyFreeMessages cannot be turned off; 4.0 always applies it, so remove the option',
+		);
+		expect(sent).toHaveLength(0);
 	});
 
 	it("still refuses a call's invalid future", async () => {
@@ -643,28 +662,23 @@ describe("makeFetcher: hooks", () => {
 		expect(seen).toEqual(["default start", "call", "default end"]);
 	});
 
-	it("replaces onError until future.terminalOnError", async () => {
+	it("runs both onError hooks, the default's first", async () => {
 		const seen: string[] = [];
 		const client = makeFetcher({ onError: () => seen.push("default") });
 		const { layer } = recording(() => json(404, {}));
 		await failure(client.get(`${API}/x`, { onError: () => seen.push("call") }), layer);
 
-		expect(seen).toEqual(["call"]);
+		expect(seen).toEqual(["default", "call"]);
 	});
 
-	it.each([
-		["the default", { future: { terminalOnError: true } }, {}],
-		["the call", {}, { future: { terminalOnError: true } }],
-	])("runs both onError hooks once %s turns on terminalOnError", async (_who, extra, callExtra) => {
+	it("runs the default's onError once when the call passes the same function", async () => {
 		const seen: string[] = [];
-		const client = makeFetcher({ ...extra, onError: () => seen.push("default") });
+		const onError = () => seen.push("shared");
+		const client = makeFetcher({ onError });
 		const { layer } = recording(() => json(404, {}));
-		await failure(
-			client.get(`${API}/x`, { ...callExtra, onError: () => seen.push("call") }),
-			layer,
-		);
+		await failure(client.get(`${API}/x`, { onError }), layer);
 
-		expect(seen).toEqual(["default", "call"]);
+		expect(seen).toEqual(["shared"]);
 	});
 
 	it("runs a default's onError on a pre-flight rejection", async () => {
@@ -703,7 +717,12 @@ describe("makeFetcher: signals", () => {
 
 	it("is aborted by the default's signal mid-call when the call has its own", async () => {
 		const shutdown = new AbortController();
-		const client = makeFetcher({ signal: shutdown.signal, retries: 3, retryDelay: 60_000 });
+		const client = makeFetcher({
+			signal: shutdown.signal,
+			retries: 3,
+			retryDelay: 60_000,
+			retryJitter: "none",
+		});
 		const call = new AbortController();
 		const { layer } = recording((_request, sent) => {
 			if (sent === 1) setTimeout(() => shutdown.abort("shutting down"), 5);
@@ -924,10 +943,9 @@ describe("makeFetcher: hardening", () => {
 		expect(seen).toEqual(["effect"]);
 	});
 
-	it("still runs the call's onError hook when the default's throws, under terminalOnError", async () => {
+	it("still runs the call's onError hook when the default's throws", async () => {
 		const seen: string[] = [];
 		const client = makeFetcher({
-			future: { terminalOnError: true },
 			onError: () => {
 				throw new Error("PRIVATE-DEFAULT");
 			},
@@ -964,8 +982,8 @@ describe("makeFetcher: hardening", () => {
 		expect(sent).toHaveLength(0);
 	});
 
-	it("applies a default future.boundedDefaults to the call's retries", async () => {
-		const client = makeFetcher({ future: { boundedDefaults: true } });
+	it("refuses a call's infinite retries without a deadline, as the plain verb does", async () => {
+		const client = makeFetcher({});
 		const { sent, layer } = recording();
 		const error = await failure(
 			client.get(`${API}/x`, { retries: Number.POSITIVE_INFINITY }),
@@ -1125,7 +1143,7 @@ describe("makeFetcher: what the mutation run asked for", () => {
 				future: {
 					get terminalOnError() {
 						reads++;
-						return true;
+						return true as const;
 					},
 				},
 				onError: () => undefined,

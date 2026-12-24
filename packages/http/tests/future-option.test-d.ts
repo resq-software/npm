@@ -17,9 +17,10 @@
  */
 
 /**
- * Compile-time checks for the `future` option: it takes the 4.0 opt-ins as
- * booleans on every verb, refuses anything else, and `FutureOptions` is
- * exported. Checked by `vitest run` (typecheck mode); never executed.
+ * Compile-time checks for the deprecated `future` option: it still takes the
+ * 3.x flags on every verb, but only as `true` (which changes nothing), and
+ * refuses `false` and anything else. Checked by `vitest run` (typecheck mode);
+ * never executed.
  */
 
 import { describe, expectTypeOf, it } from "vitest";
@@ -28,19 +29,12 @@ import { type FetcherOptions, type FutureOptions, fetcher, get, post } from "../
 const URL = "https://api.test/orders";
 
 describe("future option type", () => {
-	it("accepts strictRetry as a boolean, or left out, on every verb", () => {
+	it("accepts every flag as true, an empty object or no option, on every verb", () => {
 		get(URL, { future: { strictRetry: true } });
-		get(URL, { future: { strictRetry: false } });
 		get(URL, { future: {} });
+		get(URL, {});
 		post(URL, { id: 1 }, { future: { strictRetry: true }, idempotencyKey: true });
-		fetcher(URL, "DELETE", { future: { strictRetry: true } });
-		const flags: FutureOptions = { strictRetry: true };
-		get(URL, { future: flags });
-	});
-
-	it("accepts strictUrls as a boolean, alone or with the other flags", () => {
-		get(URL, { future: { strictUrls: true } });
-		get(URL, { future: { strictUrls: false } });
+		fetcher(URL, "DELETE", { future: { strictBody: true } });
 		get(URL, {
 			future: {
 				strictRetry: true,
@@ -52,105 +46,51 @@ describe("future option type", () => {
 				strictUrls: true,
 			},
 		});
-		const flags: FutureOptions = { strictUrls: true };
+		const flags: FutureOptions = { strictUrls: true, checkedRedirects: true };
 		get(URL, { future: flags });
 	});
 
-	it("accepts checkedRedirects as a boolean, alone or with the other flags", () => {
-		get(URL, { future: { checkedRedirects: true } });
-		get(URL, { future: { checkedRedirects: false } });
-		get(URL, {
-			future: {
-				strictRetry: true,
-				terminalOnError: true,
-				bodyFreeMessages: true,
-				strictBody: true,
-				boundedDefaults: true,
-				checkedRedirects: true,
-			},
-		});
-		const flags: FutureOptions = { checkedRedirects: true };
-		get(URL, { future: flags });
-	});
-
-	it("accepts boundedDefaults as a boolean, alone or with the other flags", () => {
-		get(URL, { future: { boundedDefaults: true } });
-		get(URL, { future: { boundedDefaults: false } });
-		get(URL, {
-			future: {
-				strictRetry: true,
-				terminalOnError: true,
-				bodyFreeMessages: true,
-				strictBody: true,
-				boundedDefaults: true,
-			},
-		});
-		const flags: FutureOptions = { boundedDefaults: true };
-		get(URL, { future: flags });
-	});
-
-	it("accepts strictBody as a boolean, alone or with the other flags", () => {
-		get(URL, { future: { strictBody: true } });
-		get(URL, { future: { strictBody: false } });
-		get(URL, {
-			future: {
-				strictRetry: true,
-				terminalOnError: true,
-				bodyFreeMessages: true,
-				strictBody: true,
-			},
-		});
-		const flags: FutureOptions = { strictBody: true };
-		get(URL, { future: flags });
-	});
-
-	it("accepts bodyFreeMessages as a boolean, alone or with the other flags", () => {
-		get(URL, { future: { bodyFreeMessages: true } });
-		get(URL, { future: { bodyFreeMessages: false } });
-		get(URL, { future: { strictRetry: true, terminalOnError: true, bodyFreeMessages: true } });
-		const flags: FutureOptions = { bodyFreeMessages: true };
-		get(URL, { future: flags });
-	});
-
-	it("accepts terminalOnError as a boolean, alone or with strictRetry", () => {
-		get(URL, { future: { terminalOnError: true } });
+	it("refuses a flag turned off, as the call does at run time", () => {
+		// @ts-expect-error: 4.0 always applies strictRetry.
+		get(URL, { future: { strictRetry: false } });
+		// @ts-expect-error: 4.0 always applies terminalOnError.
 		get(URL, { future: { terminalOnError: false } });
-		post(URL, { id: 1 }, { future: { strictRetry: true, terminalOnError: true } });
-		const flags: FutureOptions = { terminalOnError: true };
-		get(URL, { future: flags });
+		// @ts-expect-error: 4.0 always applies bodyFreeMessages.
+		get(URL, { future: { bodyFreeMessages: false } });
+		// @ts-expect-error: 4.0 always applies strictBody.
+		get(URL, { future: { strictBody: false } });
+		// @ts-expect-error: 4.0 always applies boundedDefaults.
+		get(URL, { future: { boundedDefaults: false } });
+		// @ts-expect-error: 4.0 always applies checkedRedirects.
+		get(URL, { future: { checkedRedirects: false } });
+		// @ts-expect-error: 4.0 always applies strictUrls.
+		get(URL, { future: { strictUrls: false } });
+		const on: boolean = Math.random() > 0.5;
+		// @ts-expect-error: a boolean may be false.
+		get(URL, { future: { strictRetry: on } });
 	});
 
-	it("refuses anything but known boolean flags", () => {
-		// @ts-expect-error: strictRetry is a boolean.
+	it("refuses anything but known flags set to true", () => {
+		// @ts-expect-error: strictRetry is true or absent.
 		get(URL, { future: { strictRetry: "true" } });
-		// @ts-expect-error: terminalOnError is a boolean.
+		// @ts-expect-error: terminalOnError is true or absent.
 		get(URL, { future: { terminalOnError: 1 } });
-		// @ts-expect-error: bodyFreeMessages is a boolean.
-		get(URL, { future: { bodyFreeMessages: "yes" } });
-		// @ts-expect-error: strictBody is a boolean.
-		get(URL, { future: { strictBody: 1 } });
-		// @ts-expect-error: boundedDefaults is a boolean.
-		get(URL, { future: { boundedDefaults: "on" } });
-		// @ts-expect-error: checkedRedirects is a boolean.
-		get(URL, { future: { checkedRedirects: 1 } });
-		// @ts-expect-error: strictUrls is a boolean.
-		get(URL, { future: { strictUrls: "on" } });
 		// @ts-expect-error: the option is an object, not a boolean.
 		get(URL, { future: true });
 		// @ts-expect-error: an unknown flag is refused (and at run time too).
 		get(URL, { future: { strictRetries: true } });
 	});
 
-	it("exposes FutureOptions as the option's type, read-only", () => {
+	it("exposes FutureOptions as the option's type, read-only and true-only", () => {
 		expectTypeOf<FetcherOptions["future"]>().toEqualTypeOf<FutureOptions | undefined>();
 		expectTypeOf<FutureOptions>().toEqualTypeOf<{
-			readonly strictRetry?: boolean;
-			readonly terminalOnError?: boolean;
-			readonly bodyFreeMessages?: boolean;
-			readonly strictBody?: boolean;
-			readonly boundedDefaults?: boolean;
-			readonly checkedRedirects?: boolean;
-			readonly strictUrls?: boolean;
+			readonly strictRetry?: true;
+			readonly terminalOnError?: true;
+			readonly bodyFreeMessages?: true;
+			readonly strictBody?: true;
+			readonly boundedDefaults?: true;
+			readonly checkedRedirects?: true;
+			readonly strictUrls?: true;
 		}>();
 	});
 });

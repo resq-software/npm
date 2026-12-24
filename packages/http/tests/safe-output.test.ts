@@ -108,11 +108,11 @@ const expectSafe = (safe: object, secret: string = SECRET): void => {
 //#endregion
 
 describe("bodyExcerpt", () => {
-	it("holds a non-2xx body cleaned of control characters, as the message embeds it", async () => {
+	it("holds a non-2xx body cleaned of control characters, which the message leaves out", async () => {
 		const error = await fetcherFailure(respond("boom\u0007\nnext\u202eline", { status: 500 }));
 
 		expect(error.bodyExcerpt).toBe("boom  next line");
-		expect(error.message).toBe(`HTTP 500: ${error.bodyExcerpt}`);
+		expect(error.message).toBe("HTTP 500");
 	});
 
 	it("holds a JSON error body as text, next to the parsed responseData", async () => {
@@ -145,7 +145,7 @@ describe("bodyExcerpt", () => {
 		expect(error.bodyExcerpt).toBe(expected);
 	});
 
-	it("holds a 2xx body that is not JSON, capped at maxErrorBodyChars rather than the message's 200", async () => {
+	it("holds a 2xx body that is not JSON, capped at maxErrorBodyChars, which the message leaves out", async () => {
 		const body = `<html>\u0000${"a".repeat(500)}`;
 		const error = await fetcherFailure(
 			respond(body, { status: 200, headers: { "content-type": "text/html" } }),
@@ -153,7 +153,7 @@ describe("bodyExcerpt", () => {
 
 		expect(error.kind).toBe("parse");
 		expect(error.bodyExcerpt).toBe(`<html> ${"a".repeat(500)}`);
-		expect(error.message).toContain(`Body: <html> ${"a".repeat(193)}...`);
+		expect(error.message).toBe("Response is not valid JSON (status 200, content-type text/html)");
 	});
 
 	it("is absent when a non-2xx body could not be read", async () => {
@@ -161,7 +161,7 @@ describe("bodyExcerpt", () => {
 
 		expect(error.kind).toBe("status");
 		expect(error.bodyExcerpt).toBeUndefined();
-		expect(error.message).toBe("HTTP 500: Request failed");
+		expect(error.message).toBe("HTTP 500");
 	});
 
 	it.each([
@@ -188,6 +188,7 @@ describe("bodyExcerpt", () => {
 		const error = await fetcherFailure(respond(`busy ${SECRET}`, { status: 503 }), {
 			retries: 3,
 			retryDelay: 1_000,
+			retryJitter: "none",
 			deadline: 500,
 		});
 
@@ -207,11 +208,11 @@ describe("bodyExcerpt", () => {
 		expect(safe).toMatchObject({ message: "Request timed out", status: 500, timeoutMs: 30 });
 	});
 
-	it("is only the cut marker with maxErrorBodyChars 0, as in the message", async () => {
+	it("is only the cut marker with maxErrorBodyChars 0", async () => {
 		const error = await fetcherFailure(respond(SECRET, { status: 500 }), { maxErrorBodyChars: 0 });
 
 		expect(error.bodyExcerpt).toBe("...");
-		expect(error.message).toBe("HTTP 500: ...");
+		expect(error.message).toBe("HTTP 500");
 	});
 });
 
@@ -288,6 +289,7 @@ describe("toSafeJSON", () => {
 			const error = await fetcherFailure(respond(`busy ${SECRET}`, { status: 503 }), {
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				deadline: 500,
 			});
 

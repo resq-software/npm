@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-// `future.bodyFreeMessages` applies 4.0's error text early. The message of a
-// status or parse failure names only what happened, as `toSafeJSON()`'s does,
-// and every error the call produces, the ones handed to hooks included,
-// serialises (`JSON.stringify`) as its `toSafeJSON()`. The body stays on the
+// Body-free errors: the message of a status or parse failure names only what
+// happened, as `toSafeJSON()`'s does, where 3.x quoted the body, and every error
+// the call produces, the ones handed to hooks included, serialises
+// (`JSON.stringify`) as its `toSafeJSON()`. The body stays on the
 // fields callers read on purpose: `bodyExcerpt`, `responseData` and a validation
 // error's `problems`. A `FetcherError` a custom client raises passes on as a
 // body-free copy, leaving the client's own object as it was.
@@ -39,7 +39,6 @@ import {
 
 const TARGET = "https://api.test/resource";
 const SECRET = "SECRET-BODY-TEXT";
-const ON = { bodyFreeMessages: true } as const;
 const JSON_HEADERS = { "content-type": "application/json" };
 const NAMED = Schema.Struct({ name: Schema.String });
 
@@ -216,7 +215,7 @@ const KINDS: ReadonlyArray<
 	[
 		"deadline",
 		respond(`oops ${SECRET}`, { status: 503 }),
-		{ retries: 3, retryDelay: 1_000, deadline: 500 },
+		{ retries: 3, retryDelay: 1_000, retryJitter: "none", deadline: 500 },
 		{},
 		"deadline",
 	],
@@ -235,21 +234,17 @@ const KINDS: ReadonlyArray<
 
 //#region Messages
 
-describe("future.bodyFreeMessages: messages", () => {
+describe("body-free errors: messages", () => {
 	it("names only the status of a non-2xx response", async () => {
-		const on = await fetcherFailure(respond(`oops ${SECRET}`, { status: 503 }), { future: ON });
-		const off = await fetcherFailure(respond(`oops ${SECRET}`, { status: 503 }), {});
+		const error = await fetcherFailure(respond(`oops ${SECRET}`, { status: 503 }), {});
 
-		expect(on.message).toBe("HTTP 503");
-		expect(off.message).toBe(`HTTP 503: oops ${SECRET}`);
+		expect(error.message).toBe("HTTP 503");
 	});
 
 	it("names only the status of a 429, as toSafeJSON() does", async () => {
-		const on = await fetcherFailure(respond(SECRET, { status: 429 }), { future: ON });
-		const off = await fetcherFailure(respond(SECRET, { status: 429 }), {});
+		const error = await fetcherFailure(respond(SECRET, { status: 429 }), {});
 
-		expect(on.message).toBe("HTTP 429");
-		expect(off.message).toBe(`Rate limit exceeded (429). Please slow down requests to ${TARGET}`);
+		expect(error.message).toBe("HTTP 429");
 	});
 
 	it("names the status and content type of a 2xx body that is not JSON", async () => {
@@ -258,18 +253,15 @@ describe("future.bodyFreeMessages: messages", () => {
 			headers: { "content-type": "text/html" },
 		});
 
-		const on = await fetcherFailure(reply, { future: ON });
-		const off = await fetcherFailure(reply, {});
+		const error = await fetcherFailure(reply, {});
 
-		expect(on.message).toBe("Response is not valid JSON (status 200, content-type text/html)");
-		expect(off.message).toContain("Failed to parse JSON response.");
-		expect(off.message).toContain(SECRET);
+		expect(error.message).toBe("Response is not valid JSON (status 200, content-type text/html)");
 	});
 
 	it("names only the status when the body has no content type", async () => {
 		const error = await fetcherFailure(
 			respond(new TextEncoder().encode(`not json ${SECRET}`), { status: 200 }),
-			{ future: ON },
+			{},
 		);
 
 		expect(error.message).toBe("Response is not valid JSON (status 200)");
@@ -280,7 +272,7 @@ describe("future.bodyFreeMessages: messages", () => {
 
 		const error = await fetcherFailure(
 			respond(`not json ${SECRET}`, { status: 200, headers: { "content-type": contentType } }),
-			{ future: ON },
+			{},
 		);
 
 		expect(error.contentType).not.toBe(contentType);
@@ -293,7 +285,7 @@ describe("future.bodyFreeMessages: messages", () => {
 	it("names only the status when the content type is blank", async () => {
 		const error = await fetcherFailure(
 			respond(`not json ${SECRET}`, { status: 200, headers: { "content-type": "   " } }),
-			{ future: ON },
+			{},
 		);
 
 		expect(error.message).toBe("Response is not valid JSON (status 200)");
@@ -303,7 +295,7 @@ describe("future.bodyFreeMessages: messages", () => {
 	it.each(KINDS)(
 		"matches toSafeJSON() for a %s failure",
 		async (_label, reply, options, send, kind) => {
-			const error = await failure(reply, { ...options, future: ON }, send);
+			const error = await failure(reply, { ...options }, send);
 
 			expect(error.kind).toBe(kind);
 			expect(error.message).toBe(error.toSafeJSON().message);
@@ -312,19 +304,17 @@ describe("future.bodyFreeMessages: messages", () => {
 	);
 
 	it("keeps the body off String(error), the stack and Cause.pretty, causes included", async () => {
-		const options = { retries: 3, retryDelay: 1_000, deadline: 500 };
+		const options = { retries: 3, retryDelay: 1_000, retryJitter: "none", deadline: 500 } as const;
 		const reply = respond(`oops ${SECRET}`, { status: 503 });
 
-		const on = await exitOf(reply, { ...options, future: ON });
-		const off = await exitOf(reply, options);
+		const exit = await exitOf(reply, options);
 
 		// A deadline error keeps the last attempt's error as its cause.
-		const onError = failureOf(on);
-		expect(onError.kind).toBe("deadline");
-		expect(onError instanceof FetcherError && onError.cause).toBeInstanceOf(FetcherError);
-		expect(Exit.isFailure(on) && Cause.pretty(on.cause)).not.toContain(SECRET);
-		expect(String(onError)).not.toContain(SECRET);
-		expect(Exit.isFailure(off) && Cause.pretty(off.cause)).toContain(SECRET);
+		const error = failureOf(exit);
+		expect(error.kind).toBe("deadline");
+		expect(error instanceof FetcherError && error.cause).toBeInstanceOf(FetcherError);
+		expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).not.toContain(SECRET);
+		expect(String(error)).not.toContain(SECRET);
 	});
 });
 
@@ -332,53 +322,21 @@ describe("future.bodyFreeMessages: messages", () => {
 
 //#region Serialisation
 
-describe("future.bodyFreeMessages: serialisation", () => {
+describe("body-free errors: serialisation", () => {
 	it.each(KINDS)(
 		"serialises a %s failure as its toSafeJSON()",
 		async (_label, reply, options, send, kind) => {
-			const error = await failure(reply, { ...options, future: ON }, send);
+			const error = await failure(reply, { ...options }, send);
 
 			expect(error.kind).toBe(kind);
 			expectBodyFree(error);
 		},
 	);
 
-	it.each(KINDS)(
-		"leaves a %s failure as it is without the flag",
-		async (_label, reply, options, send) => {
-			const error = await failure(reply, options, send);
-
-			expect("toJSON" in error).toBe(false);
-		},
-	);
-
-	it.each([
-		["status", respond(`oops ${SECRET}`, { status: 503 }), {}],
-		[
-			"parse",
-			respond(`<html>${SECRET}</html>`, { status: 200, headers: { "content-type": "text/html" } }),
-			{},
-		],
-		[
-			"validation",
-			respond(JSON.stringify({ name: 5, note: SECRET }), { status: 200, headers: JSON_HEADERS }),
-			{ schema: NAMED },
-		],
-	] as const)(
-		"still serialises the body of a %s failure without the flag",
-		async (_label, reply, options) => {
-			const error = await failure(reply, options);
-
-			expect(JSON.stringify(error)).toContain(SECRET);
-		},
-	);
-
 	it("keeps the body on bodyExcerpt and responseData", async () => {
 		const body = JSON.stringify({ error: SECRET });
 
-		const error = await fetcherFailure(respond(body, { status: 400, headers: JSON_HEADERS }), {
-			future: ON,
-		});
+		const error = await fetcherFailure(respond(body, { status: 400, headers: JSON_HEADERS }), {});
 
 		expect(error.bodyExcerpt).toBe(body);
 		expect(error.responseData).toEqual({ error: SECRET });
@@ -387,7 +345,7 @@ describe("future.bodyFreeMessages: serialisation", () => {
 	it("keeps the decoded body on a validation failure's responseData", async () => {
 		const error = await failure(
 			respond(JSON.stringify({ name: 5, note: SECRET }), { status: 200, headers: JSON_HEADERS }),
-			{ schema: NAMED, future: ON },
+			{ schema: NAMED },
 		);
 
 		expect(error).toBeInstanceOf(FetcherValidationError);
@@ -444,14 +402,14 @@ const expectSeenBodyFree = (seen: ReadonlyArray<Seen>): void => {
 	}
 };
 
-describe("future.bodyFreeMessages: errors handed to hooks", () => {
+describe("body-free errors: errors handed to hooks", () => {
 	it("hands body-free errors to onAttemptError, onRetry and onError", async () => {
 		const seen: Seen[] = [];
 
 		const exit = await exitOf(respond(`oops ${SECRET}`, { status: 503 }), {
 			retries: 1,
 			retryDelay: 10,
-			future: ON,
+			retryJitter: "none",
 			onAttemptError: observe("onAttemptError", seen),
 			onRetry: ({ error }) => observe("onRetry", seen)(error),
 			onError: observe("onError", seen),
@@ -467,37 +425,13 @@ describe("future.bodyFreeMessages: errors handed to hooks", () => {
 		expectSeenBodyFree(seen);
 	});
 
-	it("hands body-free schema failures to onError inside the retry cycle", async () => {
-		const seen: Seen[] = [];
-		const wrong = respond(JSON.stringify({ name: 5, note: SECRET }), {
-			status: 200,
-			headers: JSON_HEADERS,
-		});
-
-		const exit = await exitOf(wrong, {
-			schema: NAMED,
-			retries: 1,
-			retryDelay: 10,
-			retryOn: () => true,
-			future: ON,
-			onError: observe("onError", seen),
-		});
-
-		// Without terminalOnError, once per schema failure (inside the attempt,
-		// before anything else sees the error) and once more at the end.
-		expect(seen).toHaveLength(3);
-		expect(seen.at(-1)?.error).toBe(failureOf(exit));
-		for (const { error } of seen) expect(error).toBeInstanceOf(FetcherValidationError);
-		expectSeenBodyFree(seen);
-	});
-
-	it("hands a body-free error to onError once under terminalOnError too", async () => {
+	it("hands a body-free error to onError once, after the last attempt", async () => {
 		const seen: Seen[] = [];
 
 		const exit = await exitOf(inTurn(respond(`oops ${SECRET}`, { status: 503 })), {
 			retries: 2,
 			retryDelay: 10,
-			future: { ...ON, terminalOnError: true },
+			retryJitter: "none",
 			onError: observe("onError", seen),
 		});
 
@@ -505,14 +439,13 @@ describe("future.bodyFreeMessages: errors handed to hooks", () => {
 		expectSeenBodyFree(seen);
 	});
 
-	it("hands a body-free schema failure to onError once under terminalOnError", async () => {
+	it("hands a body-free schema failure to onError once", async () => {
 		const seen: Seen[] = [];
 
 		const exit = await exitOf(
 			respond(JSON.stringify({ name: 5, note: SECRET }), { status: 200, headers: JSON_HEADERS }),
 			{
 				schema: NAMED,
-				future: { ...ON, terminalOnError: true },
 				onError: observe("onError", seen),
 			},
 		);
@@ -531,7 +464,7 @@ describe("future.bodyFreeMessages: errors handed to hooks", () => {
 	] as const)("hands %s to onError body-free", async (_label, options, send) => {
 		const seen: Seen[] = [];
 
-		await exitOf(never, { ...options, future: ON, onError: observe("onError", seen) }, send);
+		await exitOf(never, { ...options, onError: observe("onError", seen) }, send);
 
 		expect(seen).toHaveLength(1);
 		expectSeenBodyFree(seen);
@@ -545,7 +478,7 @@ describe("future.bodyFreeMessages: errors handed to hooks", () => {
 			timeout: 1_000,
 			retries: 1,
 			retryDelay: 10,
-			future: ON,
+			retryJitter: "none",
 			onAttemptError: observe("onAttemptError", seen),
 			onRetry: ({ error }) => observe("onRetry", seen)(error),
 			onError: observe("onError", seen),
@@ -553,13 +486,11 @@ describe("future.bodyFreeMessages: errors handed to hooks", () => {
 		await exitOf(never, {
 			timeout: 1_000,
 			deadline: 500,
-			future: ON,
 			onError: observe("onError", seen),
 		});
 		controller.abort("stop");
 		await exitOf(never, {
 			signal: controller.signal,
-			future: ON,
 			onError: observe("onError", seen),
 		});
 
@@ -579,7 +510,7 @@ describe("future.bodyFreeMessages: errors handed to hooks", () => {
 
 //#region Errors a custom client raises
 
-/** A status failure as a call made without the flag builds it, quoting the body. */
+/** A status failure as 3.x built it, quoting the body, as a custom client still may. */
 const quoting = (): FetcherError =>
 	new FetcherError(`HTTP 503: oops ${SECRET}`, "https://inner.test/", 503, { note: SECRET }, 2, {
 		kind: "status",
@@ -595,13 +526,12 @@ const expectUntouched = (error: FetcherError, message: string): void => {
 	expect(JSON.stringify(error)).toContain(SECRET);
 };
 
-describe("future.bodyFreeMessages: errors a custom client raises", () => {
+describe("body-free errors: errors a custom client raises", () => {
 	it("hands on a body-free copy, keeping every field and leaving the client's error as it was", async () => {
 		const inner = quoting();
 		const seen: Seen[] = [];
 
 		const error = await fetcherFailure(raising(inner), {
-			future: ON,
 			onAttemptError: observe("onAttemptError", seen),
 			onError: observe("onError", seen),
 		});
@@ -625,15 +555,6 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 		expectUntouched(inner, `HTTP 503: oops ${SECRET}`);
 	});
 
-	it("hands the client's error on as it is without the flag", async () => {
-		const inner = quoting();
-
-		const error = await fetcherFailure(raising(inner), {});
-
-		expect(error).toBe(inner);
-		expectUntouched(inner, `HTTP 503: oops ${SECRET}`);
-	});
-
 	it("hands on a copy of a nested call's error through asHttpClient", async () => {
 		const upstream = HttpClient.make((req) => respond(`oops ${SECRET}`, { status: 503 })(req));
 		let nested: unknown;
@@ -651,7 +572,7 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 			),
 		);
 
-		const exit = await exitOn(client, { future: ON });
+		const exit = await exitOn(client, {});
 
 		const error = failureOf(exit);
 		expect(nested).toBeInstanceOf(FetcherError);
@@ -659,13 +580,15 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 		expect(error).toMatchObject({ kind: "status", status: 503, message: "HTTP 503" });
 		expectBodyFree(error);
 		expect(Exit.isFailure(exit) && Cause.pretty(exit.cause)).not.toContain(SECRET);
-		if (nested instanceof FetcherError) expectUntouched(nested, `HTTP 503: oops ${SECRET}`);
+		// The nested call's own error is body-free already, and left as it was.
+		expect(nested instanceof FetcherError && nested.message).toBe("HTTP 503");
+		expect(nested instanceof FetcherError && nested.toSafeJSON().message).toBe("HTTP 503");
 	});
 
 	it("hands on a frozen error as a typed failure, not a defect", async () => {
 		const inner = Object.freeze(quoting());
 
-		const error = await fetcherFailure(raising(inner), { future: ON });
+		const error = await fetcherFailure(raising(inner), {});
 
 		expect(error.message).toBe("HTTP 503");
 		expectBodyFree(error);
@@ -688,7 +611,7 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 			},
 		);
 
-		const exit = await exitOf(raising(inner), { future: ON });
+		const exit = await exitOf(raising(inner), {});
 
 		const error = failureOf(exit);
 		expect(error).toMatchObject({
@@ -723,7 +646,7 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 			},
 		);
 
-		const error = await fetcherFailure(raising(inner), { retries: 0, future: ON });
+		const error = await fetcherFailure(raising(inner), { retries: 0 });
 
 		expect(error).not.toBe(inner);
 		expect(error.cause).toBe(cause);
@@ -740,72 +663,13 @@ describe("future.bodyFreeMessages: errors a custom client raises", () => {
 		});
 		Object.defineProperty(first, "cause", { value: second, configurable: true, writable: true });
 
-		const error = await fetcherFailure(raising(second), { future: ON });
+		const error = await fetcherFailure(raising(second), {});
 
 		expect(error.message).toBe("Request exceeded deadline");
 		const copied = error.cause;
 		expect(copied).toBeInstanceOf(FetcherError);
 		expect(copied instanceof FetcherError && copied.message).toBe("HTTP 503");
 		expect(copied instanceof FetcherError && copied.cause).toBeUndefined();
-	});
-});
-
-//#endregion
-
-//#region Option validation
-
-describe("future.bodyFreeMessages: option validation", () => {
-	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }';
-
-	it.each([
-		["yes", "string"],
-		[1, "number"],
-		[null, "null"],
-		[[], "array"],
-		[{}, "object"],
-	] as const)("refuses bodyFreeMessages: %o as %s", async (value, got) => {
-		const error = await fetcherFailure(never, {
-			future: { bodyFreeMessages: value } as unknown as FetcherOptions<unknown>["future"],
-		});
-
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
-		expect(error.message).toBe(`${expected}, got { bodyFreeMessages: ${got} }`);
-	});
-
-	it("accepts false and undefined, which leave the messages as they are", async () => {
-		const off = await fetcherFailure(respond(`oops ${SECRET}`, { status: 503 }), {
-			future: { bodyFreeMessages: false },
-		});
-		const unset = await fetcherFailure(respond(`oops ${SECRET}`, { status: 503 }), {
-			future: { bodyFreeMessages: undefined },
-		});
-
-		expect(off.message).toBe(`HTTP 503: oops ${SECRET}`);
-		expect(unset.message).toBe(`HTTP 503: oops ${SECRET}`);
-	});
-
-	it("leaves errors as they are when future itself is invalid", async () => {
-		const error = await fetcherFailure(never, {
-			future: {
-				bodyFreeMessages: true,
-				bogus: true,
-			} as unknown as FetcherOptions<unknown>["future"],
-		});
-
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
-		expect("toJSON" in error).toBe(false);
-	});
-
-	it("combines with the other flags", async () => {
-		const error = await fetcherFailure(respond(`oops ${SECRET}`, { status: 501 }), {
-			retries: 2,
-			future: { ...ON, strictRetry: true, terminalOnError: true },
-		});
-
-		// strictRetry does not retry a 501; the message has no body.
-		expect(error.attempt).toBe(1);
-		expect(error.message).toBe("HTTP 501");
 	});
 });
 

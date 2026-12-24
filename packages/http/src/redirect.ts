@@ -16,13 +16,14 @@
  */
 
 /**
- * @fileoverview Redirect handling for requests that carry origin-scoped headers
- * or host allow/block lists. `fetch` follows redirects on its own and forwards
- * every custom header to the new host, so such requests ask the transport not to
- * follow (`redirect: "manual"`) and let Effect's `HttpClient.followRedirects`
- * walk the hops instead. Every hop, the first included, passes through a
- * `prepare` step just before it is sent, which can refuse it or add the headers
- * scoped to its origin.
+ * @fileoverview Redirect handling. `fetch` follows redirects on its own and
+ * forwards every custom header to the new host, so outside browser pages and
+ * workers every request asks the transport not to follow (`redirect: "manual"`)
+ * and Effect's `HttpClient.followRedirects` walks the hops instead. Every hop,
+ * the first included, passes through a `prepare` step just before it is sent,
+ * which can refuse it or add the headers scoped to its origin. In a page or
+ * worker the browser follows them, unless origin-scoped headers are set, which
+ * refuses them.
  *
  * @module @resq-systems/http/redirect
  */
@@ -236,7 +237,7 @@ export const clientForMode = (
 };
 
 /**
- * The mode an attempt under `future.checkedRedirects` uses: `follow` gives way to
+ * The mode an attempt outside a page uses: `follow` gives way to
  * `transport` when the caller's `FetchHttpClient.RequestInit` asks `fetch` not to
  * follow (`redirect: "error"` or `"manual"`), so that choice keeps its meaning
  * and no hop is followed by anyone. A `RequestInit` whose `redirect` cannot be

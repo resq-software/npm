@@ -705,7 +705,7 @@ describe("DEFAULT_RETRY_STATUSES", () => {
 	it.each([
 		["a listed status", 503, 2],
 		["a status added to the list", 521, 2],
-		["a 5xx left out of the list, which 3.x would retry", 501, 1],
+		["a 5xx left out of the list, which 3.x retried", 501, 1],
 	])("retries %s in the documented retryOn and nothing else", async (_label, status, sent) => {
 		const { requests, layer } = failsOnceWith(status);
 
@@ -714,13 +714,13 @@ describe("DEFAULT_RETRY_STATUSES", () => {
 		expect(requests).toHaveLength(sent);
 	});
 
-	it("keeps retrying an unreadable 2xx body in the documented retryOn, as 4.0 will", async () => {
+	it("leaves a 2xx body that is not JSON unretried in the documented retryOn, as the built-in rule does", async () => {
 		const { requests, layer } = failsOnceWith(200, "{not json");
 
 		const exit = await runExit(post({ retries: 1, retryOn }), layer);
 
-		expect(Exit.isSuccess(exit)).toBe(true);
-		expect(requests).toHaveLength(2);
+		expect(Exit.isFailure(exit)).toBe(true);
+		expect(requests).toHaveLength(1);
 	});
 });
 

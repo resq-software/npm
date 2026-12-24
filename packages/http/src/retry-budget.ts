@@ -91,12 +91,11 @@ export interface RetryBudgetFields {
  *   before it or during the retry's own `onAttempt`, or the wait no longer
  *   fits in the deadline after the hooks. Once the retry's attempt starts its
  *   send, the token is spent.
- * - **A call earns `ratio` tokens**, up to `max`, once it has its outcome (and,
- *   under `future.terminalOnError`, its `onError` has run; always before
- *   `onSettled`), when it succeeds or fails with an answer the service gave
+ * - **A call earns `ratio` tokens**, up to `max`, once it has its outcome and
+ *   its `onError` has run (always before `onSettled`), when it succeeds or fails with an answer the service gave
  *   properly: a status the built-in retry rule does not retry (a `404`, say),
- *   or a `2xx` body that was not JSON or did not match the schema. One that ends with a `429` or a `5xx` (under
- *   `future.strictRetry`, a status in its retry list), with no answer at all,
+ *   or a `2xx` body that was not JSON or did not match the schema. One that
+ *   ends with a status in `DEFAULT_RETRY_STATUSES`, with no answer at all,
  *   refused, at the deadline, by the signal or by an interruption earns
  *   nothing: those are the failures a struggling service gives, or ones that
  *   say nothing about it.

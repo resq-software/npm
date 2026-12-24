@@ -62,8 +62,7 @@ export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
  * runs the verbs' path, so it resolves and fails as the verb for its method
  * does, with the same checks, retries, redirects and hooks.
  *
- * Its body follows 4.0's rules whatever `future.strictBody` says, as a new entry
- * point can: only `undefined` means "no body" (`null` is sent as the JSON
+ * Its body follows the same rules as every verb's: only `undefined` means "no body" (`null` is sent as the JSON
  * document `null`), a `GET` or `HEAD` body fails before anything is sent
  * (`body-not-allowed`), a `DELETE` or `OPTIONS` body is sent, and `"json"` and
  * `"text"` refuse a body they would not send as written (`body-type-mismatch`).

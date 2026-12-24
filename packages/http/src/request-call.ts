@@ -94,12 +94,11 @@ export const isRequestInit = (init: unknown): init is object => {
  * Refuses a `request()` given something other than an options object it can
  * read. The URL is unknown, so the error reports `""`.
  *
- * @param options - The run's options: the client's defaults alone, when it has some.
+ * @param init - What `request()` was given.
  * @internal
  */
-export const rejectRequestInit = (init: unknown, options: PreflightOptions): Rejected =>
+export const rejectRequestInit = (init: unknown): Rejected =>
 	rejectCall(
-		options,
 		`Invalid request: expected an options object, got ${
 			showKind(init) === "object" ? "an object that cannot be read" : showKind(init)
 		}`,
@@ -110,7 +109,7 @@ export const rejectRequestInit = (init: unknown, options: PreflightOptions): Rej
 /**
  * Reads `url`, `method`, `params` and `body` from a `request()` object, once
  * each and in that order, and checks the first three; the body is checked
- * when it is encoded, under 4.0's rules.
+ * when it is encoded.
  *
  * @param init - The run's options, as `readOnce` (and a client's merge) wrap
  *   them: the object `request()` was given.
@@ -122,10 +121,9 @@ export const readRequestCall = (
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): RequestCall | Rejected => {
 	const url = readField(init, "url");
-	if (!url.ok) return rejectCall(init, unreadable("url"), "", "invalid-url");
+	if (!url.ok) return rejectCall(unreadable("url"), "", "invalid-url");
 	if (!isString(url.value)) {
 		return rejectCall(
-			init,
 			`Invalid request option "url": expected a string, got ${showKind(url.value)}`,
 			"",
 			"invalid-url",
@@ -134,10 +132,9 @@ export const readRequestCall = (
 	const safeUrl = redactUrlWithPatterns(url.value, redactedQueryNames);
 
 	const method = readField(init, "method");
-	if (!method.ok) return rejectCall(init, unreadable("method"), safeUrl, "invalid-option");
+	if (!method.ok) return rejectCall(unreadable("method"), safeUrl, "invalid-option");
 	if (method.value !== undefined && !isHttpMethod(method.value)) {
 		return rejectCall(
-			init,
 			`Invalid request option "method": expected ${METHODS_SHOWN}, got ${showMethod(method.value)}`,
 			safeUrl,
 			"invalid-option",
@@ -145,10 +142,9 @@ export const readRequestCall = (
 	}
 
 	const params = readField(init, "params");
-	if (!params.ok) return rejectCall(init, unreadable("params"), safeUrl, "invalid-option");
+	if (!params.ok) return rejectCall(unreadable("params"), safeUrl, "invalid-option");
 	if (params.value != null && showKind(params.value) !== "object") {
 		return rejectCall(
-			init,
 			`Invalid request option "params": expected an object of query parameters, got ${showKind(params.value)}`,
 			safeUrl,
 			"invalid-option",
@@ -156,7 +152,7 @@ export const readRequestCall = (
 	}
 
 	const body = readField(init, "body");
-	if (!body.ok) return rejectCall(init, unreadable("body"), safeUrl, "invalid-option");
+	if (!body.ok) return rejectCall(unreadable("body"), safeUrl, "invalid-option");
 
 	return {
 		_tag: "Call",
@@ -164,14 +160,13 @@ export const readRequestCall = (
 		method: method.value ?? "GET",
 		// A non-array object; its values are serialised as the verbs' `params` are.
 		params: (params.value ?? undefined) as QueryParams | undefined,
-		// Any value: the encoder checks it under 4.0's rules.
-		body: { value: body.value as EncodableBody | undefined, strict: true },
+		// Any value: the encoder checks it.
+		body: { value: body.value as EncodableBody | undefined },
 	};
 };
 
 /**
- * Reads `options.body` once, for `del()` and `options()`, which send it under
- * 4.0's rules.
+ * Reads `options.body` once, for `del()` and `options()`.
  *
  * @param input - The call's URL, redacted before a refusal reports it.
  * @internal
@@ -182,9 +177,8 @@ export const readBodyOption = (
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ): CallBody | Rejected => {
 	const body = readField(options, "body");
-	if (body.ok) return { value: body.value as EncodableBody | undefined, strict: true };
+	if (body.ok) return { value: body.value as EncodableBody | undefined };
 	return rejectCall(
-		options,
 		'Invalid option "body": got a value that cannot be read',
 		redactUrlWithPatterns(input, redactedQueryNames),
 		"invalid-option",

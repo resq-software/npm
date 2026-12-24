@@ -60,13 +60,12 @@ export interface RetryContext {
 	/** The attempt that just failed, counting from `1`. */
 	readonly attempt: number;
 	/**
-	 * The built-in decision: `true` for network errors, timeouts, `429`, `5xx` and
-	 * unparseable `2xx` bodies; `false` for `3xx`, other `4xx` and schema failures.
-	 * Under `future.strictRetry` it is 4.0's decision instead (see
-	 * {@link FutureOptions.strictRetry}): `true` only for the statuses in
-	 * `DEFAULT_RETRY_STATUSES`, network errors and timeouts, and `false` for a
-	 * `POST` or `PATCH` (or any request the client sent with a method that is not
-	 * idempotent) sent without an idempotency key.
+	 * The built-in decision (see {@link FetcherOptions.retryOn}): `true` only for
+	 * the statuses in `DEFAULT_RETRY_STATUSES`, transport failures (a `2xx` body
+	 * that could not be read included) and timeouts with no status or one of
+	 * those; `false` for any other status, a `2xx` body that is not JSON, a schema
+	 * failure, and a `POST` or `PATCH` (or any request the client sent with a
+	 * method that is not idempotent) sent without an idempotency key.
 	 */
 	readonly retryableByDefault: boolean;
 	/** Whether the request runs in a browser (a `window` global exists). */
@@ -168,8 +167,8 @@ export interface SettledEvent {
 	readonly status?: number;
 	/**
 	 * The failure the call ended with, for `"failure"`. Absent only when the call
-	 * died of a defect rather than a typed failure (in legacy mode, an
-	 * {@link FetcherOptions.onError} that throws), which is never passed on.
+	 * died of a defect rather than a typed failure (a defect in a custom client,
+	 * say), which is never passed on.
 	 */
 	readonly error?: FetcherError | FetcherValidationError;
 }
@@ -178,10 +177,9 @@ export interface SettledEvent {
  * What {@link FetcherOptions.onAttemptError}, {@link FetcherOptions.onRetry},
  * {@link FetcherOptions.onAttempt} and {@link FetcherOptions.onSettled}
  * may return: nothing, a promise, or an Effect that needs no services. The
- * fetcher waits for a promise or an Effect before it goes on, unlike
- * {@link FetcherOptions.onError}, which is never awaited (except under
- * {@link FutureOptions.terminalOnError}). What either resolves
- * to is ignored, and a rejection or failure is handled like a throw.
+ * fetcher waits for a promise or an Effect before it goes on, as it does for
+ * whatever {@link FetcherOptions.onError} returns. What either resolves to
+ * is ignored, and a rejection or failure is handled like a throw.
  *
  * Any other value is refused by the type, so an Effect that still needs a
  * service cannot slip through. A one-expression hook whose expression has a
@@ -235,228 +233,27 @@ export interface TracingOptions {
 }
 
 /**
- * Opt-ins to behaviour that becomes the default in 4.0; see
- * {@link FetcherOptions.future}. Each flag is `false` by default, which keeps
- * today's behaviour. The option is removed in 4.0, which behaves as if every
- * flag were on.
+ * The flags of the deprecated {@link FetcherOptions.future}. Each was a 3.x
+ * opt-in to what 4.0 always does, so a flag may only be `true`, which changes
+ * nothing; `false` is refused before anything is sent.
+ *
+ * @deprecated Remove the `future` option: 4.0 always applies every flag.
  */
 export interface FutureOptions {
-	/**
-	 * Applies 4.0's retry rule. By default only failures that can recover are
-	 * retried: transport failures (a `2xx` body that could not be read included),
-	 * timeouts that carry no status or one of the statuses below, and the
-	 * statuses in `DEFAULT_RETRY_STATUSES` (`408`, `429`, `500`, `502`, `503`,
-	 * `504`). Any other status (`501`, `505`, a `3xx`, another `4xx`), a `2xx`
-	 * body that is not valid JSON and a schema failure fail on the first attempt
-	 * unless {@link FetcherOptions.retryOn} retries them.
-	 *
-	 * `POST` and `PATCH` are retried by default only when every request the
-	 * failed attempt sent with them carried a usable `Idempotency-Key` (printable
-	 * ASCII, no space at either end), judged on the request as it is sent: from
-	 * {@link FetcherOptions.idempotencyKey}, `headers`, the target's
-	 * `originHeaders` or the client's own request step. A redirect hop to another
-	 * origin, which drops the key, counts against it; a hop that becomes a `GET`
-	 * needs none. The method judged is the one each request is sent with: a
-	 * `GET` a client's request step sends as a `POST` is held to the key, and a
-	 * `POST` it sends as a `GET` is not. An attempt that failed before preparing
-	 * any request is judged by the call's own method. Without a key, `retryOn`
-	 * is told `retryableByDefault: false`
-	 * and decides; not even a connection failure is retried, since it does not
-	 * say whether the request arrived. `GET`, `HEAD`, `OPTIONS`, `PUT` and
-	 * `DELETE` keep the rule above.
-	 *
-	 * With {@link FetcherOptions.respectRetryAfter}, a `Retry-After` is read on
-	 * every status above rather than only on `429` and `503`. One on a status
-	 * that only `retryOn` retries is not read.
-	 *
-	 * A failure of the client itself is final, with `kind: "rejected"` and the
-	 * reason it had (`circuit-open`, `rate-limited` or `client-error`), and
-	 * `retryOn` is not asked: an open circuit or an exhausted limit fails the
-	 * same way at once, and a client's own error (a combinator's error from a
-	 * client provided with a cast, an `HttpClientError` other than a transport
-	 * failure, such as `filterStatusOk`'s) is not a network failure. A
-	 * combinator's refusal that reaches the fetcher as Effect's transport failure
-	 * (`withRateLimiter` under `failsWith: "HttpClientError"`, on a client
-	 * provided with a cast) cannot be told apart from one and stays a retried
-	 * `network` failure; provide such a client through `asHttpClient`.
-	 */
-	readonly strictRetry?: boolean;
-	/**
-	 * Applies 4.0's {@link FetcherOptions.onError}: it fires exactly once for a
-	 * call that fails with a `FetcherError` or `FetcherValidationError`, with the
-	 * failure the call ends with (a pre-flight rejection included), after the
-	 * last {@link FetcherOptions.onAttemptError}, and never for a call that
-	 * succeeds. A call that ends as a defect (a custom client's, say) or is
-	 * interrupted gets no terminal `onError` notification, as today, though
-	 * `onError` may already have started for the failure it was reporting. Today it also fires for each schema
-	 * failure inside the retry cycle, so a final schema failure is reported
-	 * twice; a failure of each attempt is `onAttemptError`'s to see.
-	 *
-	 * `onError` then follows the hook rules of `onAttemptError` and `onRetry`. A
-	 * promise it returns is awaited and an Effect run, within the call and inside
-	 * the package's span. A throw, rejection, failure or defect of it is
-	 * recorded on that span by the hook's name only (`resq.http.hook_failed`)
-	 * and dropped, so the call still fails with its own error. Like the other
-	 * hooks' Effects, one it returns must need no services: one that needs a
-	 * service dies for the missing service, which is recorded and dropped the
-	 * same way. Its wait counts against the {@link FetcherOptions.deadline} and
-	 * ends with the {@link FetcherOptions.signal}: the call never outlives the
-	 * deadline for it, so a `deadline` failure decided early (the next wait
-	 * would not fit) leaves it the time up to the deadline. Once the deadline
-	 * passes or the signal fires (at once, if either already has), the call
-	 * stops waiting, interrupts the hook's Effect in the background and fails
-	 * with its own error; the hook's synchronous part has always run by then. A call rejected before its first attempt (in
-	 * pre-flight, or for a body that cannot be encoded) has no deadline or
-	 * signal running yet, so it waits for `onError` however long that takes. One
-	 * rejected in pre-flight has no span of its own either: a failure of
-	 * `onError` there is dropped without a record, rather than marked on a span
-	 * of the caller's.
-	 *
-	 * A throw from {@link FetcherOptions.retryOn} is isolated the same way: the
-	 * attempt is not retried, the call fails with that attempt's own error, and
-	 * the span records `retryOn`. `onError` and `retryOn`, when set, must then be
-	 * functions, as the other hooks must: anything else fails pre-flight with
-	 * `invalid-option` instead of failing when the call first reaches it.
-	 */
-	readonly terminalOnError?: boolean;
-	/**
-	 * Applies 4.0's error text: the `message`, `String(error)`, stack,
-	 * `Cause.pretty` and `JSON.stringify` of every error the call produces hold
-	 * no upstream body text.
-	 *
-	 * The message of a non-2xx response names only its status (`HTTP 503`, a
-	 * `429` included), and that of a `2xx` body that is not JSON only its status
-	 * and content type (`Response is not valid JSON (status 200, content-type
-	 * text/html)`), instead of quoting the body. Every error's message is then
-	 * the one its `toSafeJSON()` reports, so `String(error)`, the stack and
-	 * `Cause.pretty` hold no body text either.
-	 *
-	 * Every error the call produces, the call's own failure and every error
-	 * handed to a hook, also serialises as its `toSafeJSON()`: `JSON.stringify`
-	 * then leaves out `responseData`, `bodyExcerpt`, a validation error's
-	 * `problems` and anything else `toSafeJSON()` does. The `toJSON` that does
-	 * this is an own property that is not enumerable, so `Object.keys` and
-	 * spreads do not see it, and it is not part of the class's type.
-	 *
-	 * The body stays on the fields callers read on purpose: `responseData` (the
-	 * parsed body, or the decoded value a schema rejected), `bodyExcerpt`, and a
-	 * validation error's `problems` (Effect's text, which can quote values).
-	 * Anything that lists an error's fields rather than calling `toJSON`, such as
-	 * Node's `util.inspect` (which `console` printing uses), still shows them: log
-	 * `JSON.stringify(error)` or `toSafeJSON()`.
-	 *
-	 * A `FetcherError` a custom client raises (from a nested call made without
-	 * the flag, say) is handed on as a body-free copy built the same way, a
-	 * `FetcherError` in its `cause` chain included, rather than as the client's
-	 * own object, which is left as it was. Any other `cause` such an error
-	 * carries is kept as it is. Errors built outside the fetcher are never
-	 * changed.
-	 */
-	readonly bodyFreeMessages?: boolean;
-	/**
-	 * Applies 4.0's request-body rules: a body is sent as written, or the call
-	 * fails before anything is sent (`rejected`, attempt 1, passed to `onError`,
-	 * never retried).
-	 *
-	 * - Only `undefined` means "no body". `null` is sent as the JSON document
-	 *   `null` (the text `null` with `bodyType: "text"`; `"form"`, `"raw"` and
-	 *   `"urlencoded"` refuse it as `body-type-mismatch`).
-	 * - A body with `GET` or `HEAD`, `null` included, fails with
-	 *   `body-not-allowed`: `fetch` itself refuses one.
-	 * - A body with `DELETE` or `OPTIONS` is sent, encoded as for any other
-	 *   method. Without the flag it is dropped.
-	 * - Under `bodyType` `"json"` or `"text"`, a body that would not be sent as
-	 *   written fails with `body-type-mismatch`: a function or a symbol, or an
-	 *   object that is not a plain object (of any realm whose
-	 *   `Object.prototype.constructor` is intact, or of this one, or with no
-	 *   prototype),
-	 *   an array or a `FormData` of this realm. That covers a `Blob`,
-	 *   `ArrayBuffer`, typed array, `URLSearchParams`, `ReadableStream`, `Date`,
-	 *   `Map` or class instance, which JSON would silently turn into something
-	 *   else (`{}`, a date string, its own fields), and a `FormData` from another
-	 *   realm or a polyfill. Send those with `bodyType: "raw"` or `"urlencoded"`,
-	 *   or convert them first. Only the body itself is checked, not the values
-	 *   inside it. A body whose prototype cannot be read (a revoked `Proxy`, or a
-	 *   throwing `getPrototypeOf` trap) fails with `body-encoding`.
-	 *
-	 * The positional overloads already keep a body off `GET`, `HEAD`, `DELETE`
-	 * and `OPTIONS`; this is for JavaScript callers and methods chosen at run
-	 * time. A body `request()` sends, or `del()` and `options()` take as
-	 * `options.body`, follows these rules without the flag.
-	 */
-	readonly strictBody?: boolean;
-	/**
-	 * Applies 4.0's defaults, so a call is bounded unless a bound is lifted on
-	 * purpose. Each applies only to an option left unset; any value set,
-	 * `Infinity` included, is used as it is.
-	 *
-	 * - `maxResponseBytes` defaults to 10 MiB (10 485 760 bytes), so a larger
-	 *   `2xx` body fails as `too-large`. Raise it, or set `Infinity`, to read
-	 *   larger bodies.
-	 * - `maxErrorBodyBytes` defaults to 64 KiB (65 536 bytes). It only cuts the
-	 *   error body short: a longer one keeps its `bodyExcerpt` but has no
-	 *   parsed `responseData`.
-	 * - `retryJitter` defaults to `"full"` and `maxRetryDelay` to 30 seconds.
-	 *   Both apply to the computed backoff only; a server's `Retry-After` is
-	 *   still honoured up to `maxRetryAfter`.
-	 * - `retries: Infinity` without a finite `deadline` fails pre-flight with
-	 *   `invalid-option`; `deadline: Infinity` does not count.
-	 */
-	readonly boundedDefaults?: boolean;
-	/**
-	 * Applies 4.0's redirect handling. Outside browser pages and workers (where
-	 * neither `window` nor `location` exists) the fetcher follows every redirect
-	 * itself, as it already does when host lists, origin-scoped headers or an
-	 * idempotency key are set:
-	 *
-	 * - `maxRedirects` applies to every call, and one redirect more fails the call
-	 *   as a final `redirect-limit` failure (`rejected`, never retried, `retryOn`
-	 *   not asked) instead of the transport's own error, which was retried.
-	 * - A client that never followed redirects (a Node `http` client, a test mock)
-	 *   now follows them. `maxRedirects: 0` keeps redirects for handling by hand.
-	 * - A `redirect-limit` failure carries {@link FetcherError.location}: where the
-	 *   redirect it did not follow pointed, redacted like the request URL. A
-	 *   redirect whose target a hop could not go to (another scheme, a host the
-	 *   host lists refuse) fails as `redirect-refused` instead, without one.
-	 * - A hop to a scheme other than `http` or `https` fails as `redirect-refused`
-	 *   before it is sent.
-	 * - A `FetchHttpClient.RequestInit` with `redirect: "error"` or `"manual"`
-	 *   keeps its meaning on every call: the request is left to the transport,
-	 *   and no hop is followed (the first request is still checked and
-	 *   prepared). `"manual"` ends as a `status` failure for the 3xx; `"error"`
-	 *   as the transport's failure, which is retried. This holds with host lists,
-	 *   origin-scoped headers or an idempotency key too, where without the flag
-	 *   the fetcher replaces that `redirect` and follows.
-	 * - A client that fails on non-2xx responses (`HttpClient.filterStatusOk`)
-	 *   now fails on every redirect, which reaches it before the fetcher can
-	 *   follow it.
-	 * - A cross-origin hop drops `Authorization`, `Proxy-Authorization`, `Cookie`
-	 *   and `baggage`, as Effect's redirect follower does; other headers go to
-	 *   every hop. A `fetch` that follows drops only `Authorization`.
-	 * - Effect opens one client span per hop.
-	 *
-	 * In a page the browser's own following is kept: a manual redirect is opaque
-	 * there, and the browser sets the limit.
-	 */
-	readonly checkedRedirects?: boolean;
-	/**
-	 * Applies 4.0's input rule: an input that names a scheme other than `http` or
-	 * `https` (`file:`, `data:`, `blob:`, `javascript:`, ...) fails pre-flight as
-	 * `scheme-not-allowed`, before anything is sent, on every runtime. Without
-	 * the flag a server joins it onto the base URL as a relative path
-	 * (`<base>/file:///etc/passwd`), and a page sends it as it is.
-	 *
-	 * The scheme is read as the URL parser reads it: leading and trailing
-	 * spaces and control characters, and any tab or newline, are ignored, and
-	 * letters are matched in any case. So `users:search` and `localhost:8080`
-	 * name a scheme; write a relative path with a colon in its first segment as
-	 * `./users:search` or `/users:search`. An http(s) URL with whitespace or a
-	 * control character before or inside its scheme (`" https://x.test/"`)
-	 * fails as `invalid-url`: the URL parser reads it as absolute, but without
-	 * the flag a server joins it onto the base as a path. The options are
-	 * checked first.
-	 */
-	readonly strictUrls?: boolean;
+	/** @deprecated Always applied: the built-in retry rule (see {@link FetcherOptions.retryOn}). */
+	readonly strictRetry?: true;
+	/** @deprecated Always applied: `onError` runs once per failed call, as a hook (see {@link FetcherOptions.onError}). */
+	readonly terminalOnError?: true;
+	/** @deprecated Always applied: no error quotes the response body in its message or serialised form. */
+	readonly bodyFreeMessages?: true;
+	/** @deprecated Always applied: a body is sent as written, or refused (see {@link BodyOptions}). */
+	readonly strictBody?: true;
+	/** @deprecated Always applied: size limits, jittered and capped backoff, and no endless retries without a deadline. */
+	readonly boundedDefaults?: true;
+	/** @deprecated Always applied: outside browser pages every redirect is followed and checked (see {@link FetcherOptions.maxRedirects}). */
+	readonly checkedRedirects?: true;
+	/** @deprecated Always applied: an input naming a scheme other than http(s) is refused. */
+	readonly strictUrls?: true;
 }
 
 /**
@@ -471,12 +268,10 @@ export interface FetcherOptions<T = unknown> {
 	/**
 	 * Number of **additional** attempts after the first; total attempts are
 	 * `retries + 1`. A non-negative integer, or `Infinity` (stopped only by
-	 * {@link deadline}, which `future.boundedDefaults` then requires to be
-	 * finite); defaults to `0` (no retry). Retries are filtered: by
-	 * default a `429` is retried while `3xx`, other `4xx` responses and
-	 * {@link FetcherValidationError} are not; `future.strictRetry` narrows that
-	 * to 4.0's rule (see {@link FutureOptions.strictRetry}), and {@link retryOn}
-	 * replaces either.
+	 * {@link deadline}, which must then be finite: without one the call fails
+	 * pre-flight as `invalid-option`); defaults to `0` (no retry). Retries are
+	 * filtered by the built-in rule (see {@link retryOn}), which {@link retryOn}
+	 * replaces.
 	 */
 	retries?: number;
 	/**
@@ -487,10 +282,10 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	retryDelay?: number;
 	/**
-	 * How much of the computed backoff to wait. `"none"` (the default, except
-	 * under `future.boundedDefaults`, where it is `"full"`) waits all of it. `"full"` waits a random share of it, from `0` up to the capped
-	 * backoff ("full jitter"), so clients that failed together do not retry
-	 * together. The share comes from Effect's `Random` service, so a test can
+	 * How much of the computed backoff to wait. `"full"` (the default) waits a
+	 * random share of it, from `0` up to the capped backoff ("full jitter"), so
+	 * clients that failed together do not retry together; `"none"` waits all of
+	 * it. The share comes from Effect's `Random` service, so a test can
 	 * seed it with `Random.withSeed` or provide its own; a share outside `[0, 1]`
 	 * is clamped into it, and one that is not a finite number counts as `1`.
 	 *
@@ -502,8 +297,8 @@ export interface FetcherOptions<T = unknown> {
 	 * {@link retryDelay} is capped first and then jittered (see
 	 * {@link retryJitter}), so late retries stay spread out below the cap. A
 	 * server's `Retry-After` is never capped; {@link maxRetryAfter} still decides
-	 * whether it is waited out. A non-negative number, or `Infinity` (the
-	 * default, or `30000` under `future.boundedDefaults`) for no cap.
+	 * whether it is waited out. A non-negative number, or `Infinity` for no cap;
+	 * defaults to `30000`.
 	 */
 	maxRetryDelay?: number;
 	/**
@@ -536,16 +331,49 @@ export interface FetcherOptions<T = unknown> {
 	 * it). For example, to stop retrying `429` in the browser:
 	 * `retryOn: (c) => c.retryableByDefault && !(c.isBrowser && c.status === 429)`.
 	 *
+	 * The built-in rule retries only failures that can recover: transport
+	 * failures (a `2xx` body that could not be read included), timeouts that
+	 * carry no status or one of the statuses below, and the statuses in
+	 * `DEFAULT_RETRY_STATUSES` (`408`, `429`, `500`, `502`, `503`, `504`). Any
+	 * other status (`501`, `505`, a `3xx`, another `4xx`), a `2xx` body that is
+	 * not valid JSON and a schema failure fail on the first attempt unless
+	 * `retryOn` retries them.
+	 *
+	 * `POST` and `PATCH` are retried by default only when every request the
+	 * failed attempt sent with them carried a usable `Idempotency-Key` (printable
+	 * ASCII, no space at either end), judged on the request as it is sent: from
+	 * {@link idempotencyKey}, `headers`, the target's
+	 * `originHeaders` or the client's own request step. A redirect hop to another
+	 * origin, which drops the key, counts against it; a hop that becomes a `GET`
+	 * needs none. The method judged is the one each request is sent with: a
+	 * `GET` a client's request step sends as a `POST` is held to the key, and a
+	 * `POST` it sends as a `GET` is not. An attempt that failed before preparing
+	 * any request is judged by the call's own method. Without a key, `retryOn`
+	 * is told `retryableByDefault: false`
+	 * and decides; not even a connection failure is retried, since it does not
+	 * say whether the request arrived. `GET`, `HEAD`, `OPTIONS`, `PUT` and
+	 * `DELETE` keep the rule above.
+	 *
+	 * A failure of the client itself is final, with `kind: "rejected"` and the
+	 * reason it had (`circuit-open`, `rate-limited` or `client-error`), and
+	 * `retryOn` is not asked: an open circuit or an exhausted limit fails the
+	 * same way at once, and a client's own error (a combinator's error from a
+	 * client provided with a cast, an `HttpClientError` other than a transport
+	 * failure, such as `filterStatusOk`'s) is not a network failure. A
+	 * combinator's refusal that reaches the fetcher as Effect's transport failure
+	 * (`withRateLimiter` under `failsWith: "HttpClientError"`, on a client
+	 * provided with a cast) cannot be told apart from one and stays a retried
+	 * `network` failure; provide such a client through `asHttpClient`.
+	 *
 	 * It is consulted only while retries remain, and it cannot override the limits
-	 * around it: {@link retries}, {@link deadline}, a `Retry-After` beyond
-	 * {@link maxRetryAfter}, and failures that are final by nature (a refused
-	 * redirect). It runs synchronously; if it throws, the call ends with that
-	 * exception as a defect, as for {@link onError}. The package's span records
-	 * only a fixed phrase for it, so an exception that quotes the upstream body
-	 * never reaches a tracer. Under `future.terminalOnError` a throw is isolated
-	 * instead: the attempt is not retried, the call fails with that attempt's own
-	 * error, and the span records the hook's name only (see
-	 * {@link FutureOptions.terminalOnError}).
+	 * around it: {@link retries}, {@link deadline}, {@link retryBudget}, a
+	 * `Retry-After` beyond {@link maxRetryAfter}, and failures that are final by
+	 * nature (a refusal before sending or at a redirect, an abort, a body over
+	 * {@link maxResponseBytes}). It runs synchronously. If it throws, the attempt
+	 * is not retried, the call fails with that attempt's own error, and the
+	 * package's span records the hook's name only (`resq.http.hook_failed`), so an
+	 * exception that quotes the upstream body never reaches a tracer. Anything
+	 * but a function fails pre-flight as `invalid-option`.
 	 *
 	 * A `3xx` that reaches it (a `304` or another `3xx` that is not a redirect, a
 	 * redirect with no `Location`, or any `3xx` from a client that does not follow
@@ -553,32 +381,41 @@ export interface FetcherOptions<T = unknown> {
 	 * answer. A redirect the fetcher refuses or cannot follow (past
 	 * {@link maxRedirects}, an invalid `Location`, a refused host) is final and
 	 * never reaches it.
-	 *
-	 * Under `future.strictRetry` it is told 4.0's verdict instead: `false` for a
-	 * `POST` or `PATCH` without an idempotency key, and for failures that cannot
-	 * recover. A failure of the client itself is then final and never reaches it
-	 * (see {@link FutureOptions.strictRetry}).
 	 */
 	retryOn?: (context: RetryContext) => boolean;
 	/**
-	 * Callback fired with the failing error. May be invoked **more than once** for
-	 * a single call: once per rejected schema decode inside the retry cycle (see
-	 * {@link schema}) and once again when the effect ultimately fails. "Ultimately
-	 * fails" includes pre-flight rejections that never reach the network: an
-	 * invalid option, base URL or URL, an {@link FetcherOptions.allowedHosts} /
-	 * {@link FetcherOptions.blockedHosts} rejection, a `bodyType: "form"` mismatch
-	 * and a request-body serialisation failure. Runs
-	 * synchronously for its side effects; its return value is discarded and it is
-	 * never awaited, so a rejection from an `async` callback goes unhandled: catch
-	 * inside it. Throwing from it propagates out of the fetch as a defect; the
-	 * package's span records only a fixed phrase for it.
+	 * Called once for a call that fails with a `FetcherError` or
+	 * `FetcherValidationError`, with the failure the call ends with, after the
+	 * last {@link onAttemptError}, and never for a call that succeeds. That
+	 * includes pre-flight rejections that never reach the network: an invalid
+	 * option, base URL or URL, an {@link allowedHosts} / {@link blockedHosts}
+	 * rejection, and a body that cannot be sent. A failure of each attempt is
+	 * `onAttemptError`'s to see. A call that ends as a defect (a custom client's,
+	 * say) or is interrupted gets no `onError` call, though one may already have
+	 * started for the failure it was reporting. A `makeFetcher` client's
+	 * `onError` runs first, then the call's.
 	 *
-	 * Under `future.terminalOnError` it fires exactly once for a call that fails
-	 * with a typed error, with the failure the call ends with, and follows the
-	 * hook rules of
-	 * {@link onAttemptError}: what it returns is waited for within the call, and
-	 * a failure of it is recorded by name and dropped (see
-	 * {@link FutureOptions.terminalOnError}).
+	 * It follows the hook rules of {@link onAttemptError} and {@link onRetry}. A
+	 * promise it returns is awaited and an Effect run, within the call and inside
+	 * the package's span. A throw, rejection, failure or defect of it is
+	 * recorded on that span by the hook's name only (`resq.http.hook_failed`)
+	 * and dropped, so the call still fails with its own error. Like the other
+	 * hooks' Effects, one it returns must need no services: one that needs a
+	 * service dies for the missing service, which is recorded and dropped the
+	 * same way. Its wait counts against the {@link deadline} and
+	 * ends with the {@link signal}: the call never outlives the
+	 * deadline for it, so a `deadline` failure decided early (the next wait
+	 * would not fit) leaves it the time up to the deadline. Once the deadline
+	 * passes or the signal fires (at once, if either already has), the call
+	 * stops waiting, interrupts the hook's Effect in the background and fails
+	 * with its own error; the hook's synchronous part has always run by then. A call rejected before its first attempt (in
+	 * pre-flight, or for a body that cannot be encoded) has no deadline or
+	 * signal running yet, so it waits for `onError` however long that takes. One
+	 * rejected in pre-flight has no span of its own either: a failure of
+	 * `onError` there is dropped without a record, rather than marked on a span
+	 * of the caller's.
+	 *
+	 * Anything but a function fails pre-flight as `invalid-option`.
 	 */
 	onError?: (error: unknown) => void;
 	/**
@@ -610,11 +447,9 @@ export interface FetcherOptions<T = unknown> {
 	 * the hook's name under `resq.http.hook_failed` and in a span event, never
 	 * the failure itself. An interruption inside it still ends the call.
 	 *
-	 * The errors it receives have redacted URLs, but until 4.0 their messages and
-	 * `responseData` can still quote the response body, as {@link onError}'s do,
-	 * unless {@link FutureOptions.bodyFreeMessages} is set: their messages and
-	 * serialised form then hold none, and only `responseData`, `bodyExcerpt` and
-	 * a validation error's `problems` keep it.
+	 * The errors it receives have redacted URLs, and their messages and
+	 * serialised form hold no response body: only `responseData`, `bodyExcerpt`
+	 * and a validation error's `problems` keep it.
 	 */
 	onAttemptError?: (
 		error: FetcherError | FetcherValidationError,
@@ -676,8 +511,8 @@ export interface FetcherOptions<T = unknown> {
 	 * number, or `Infinity` for none; defaults to `10000`. Elapsing it fails the
 	 * attempt with a {@link FetcherError}. `status` is absent unless headers had
 	 * already arrived with a non-2xx status, which is kept (with its `Retry-After`)
-	 * so a stalled non-429 `4xx` body is not retried and a stalled `429`/`503` body
-	 * still waits as the server asked.
+	 * so a stalled body is retried only when its status is in
+	 * `DEFAULT_RETRY_STATUSES`, and then waits as the server asked.
 	 */
 	timeout?: number;
 	/**
@@ -693,8 +528,8 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	deadline?: number;
 	/**
-	 * When `true` (default), retries on `429` and `503` responses (on every status
-	 * the rule retries under `future.strictRetry`) wait at least the
+	 * When `true` (default), retries on every status in `DEFAULT_RETRY_STATUSES`
+	 * wait at least the
 	 * duration requested by the server's `Retry-After` header (delta-seconds or HTTP
 	 * date), i.e. `max(backoff, Retry-After)`. A `Retry-After` longer than
 	 * {@link maxRetryAfter} is **not** waited out or truncated: retrying stops
@@ -713,8 +548,9 @@ export interface FetcherOptions<T = unknown> {
 	maxRetryAfter?: number;
 	/**
 	 * Most characters of an upstream response body kept on a {@link FetcherError}:
-	 * in a non-2xx error's `message`, and as `responseData.responseText` when a
-	 * 2xx body is not valid JSON. Longer text is cut and ends with `...`. A
+	 * in `bodyExcerpt`, and as `responseData.responseText` when a 2xx body is not
+	 * valid JSON. No `message` holds body text. Longer text is cut and ends with
+	 * `...`. A
 	 * non-negative integer, or `Infinity` to keep everything; defaults to `2000`.
 	 * Parsed JSON in `responseData` is never cut.
 	 */
@@ -729,19 +565,19 @@ export interface FetcherOptions<T = unknown> {
 	 * does. A `Content-Length` above the limit fails before a byte is read, unless
 	 * the body is compressed (the header then counts encoded bytes). A response
 	 * with no body (`HEAD`, `204`, `205`) reads as empty under any limit. A
-	 * non-negative integer, or `Infinity` (the default, or 10 MiB under
-	 * `future.boundedDefaults`) for no limit.
+	 * non-negative integer, or `Infinity` for no limit; defaults to 10 MiB
+	 * (10 485 760 bytes).
 	 */
 	maxResponseBytes?: number;
 	/**
 	 * Most bytes of a non-2xx body the fetcher reads for the error. The reader
 	 * stops there and cancels the rest; the call still fails as the status
 	 * failure, with its status, `Retry-After` and retry rules unchanged.
-	 * `bodyExcerpt` and the message hold the text read, ending in `...`, and a
+	 * `bodyExcerpt` holds the text read, ending in `...`, and a
 	 * body cut short is not parsed, so `responseData` is absent. Bytes are counted
-	 * as for `maxResponseBytes`. A non-negative integer, or `Infinity` (the
-	 * default, or 64 KiB under `future.boundedDefaults`) to read the whole body; `maxErrorBodyChars` still caps the text
-	 * kept.
+	 * as for `maxResponseBytes`. A non-negative integer, or `Infinity` to read the
+	 * whole body; defaults to 64 KiB (65 536 bytes). `maxErrorBodyChars` still
+	 * caps the text kept.
 	 */
 	maxErrorBodyBytes?: number;
 	/**
@@ -798,11 +634,12 @@ export interface FetcherOptions<T = unknown> {
 	 * {@link originHeaders} (`true` always would). A matching key in {@link headers}
 	 * is sent once, scoped like the option's; a matching one in {@link originHeaders}
 	 * still goes to the origin it names. A key set only in {@link headers}, without
-	 * this option, is sent as it is today, to every hop. A same-origin hop keeps
+	 * this option, is sent as it is, to every hop. A same-origin hop keeps
 	 * the key whatever its method (a `GET` after a `303` included).
 	 *
-	 * The key alone does not change which requests are retried: in 3.x a `POST`
-	 * is retried like any method once {@link retries} is set. Servers that follow
+	 * With a key on every request it sent, a failed `POST` or `PATCH` is retried
+	 * by the built-in rule as any other method is (see {@link retryOn}). Servers
+	 * that follow
 	 * the IETF draft (`draft-ietf-httpapi-idempotency-key-header`) expect a
 	 * structured-field string: the key in double quotes, with `\` and `"` inside
 	 * escaped. A string key is sent exactly as given, so it can carry that form;
@@ -821,12 +658,38 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	baseUrl?: BaseUrl;
 	/**
-	 * Most redirects followed when the fetcher follows them itself (see
-	 * {@link originHeaders}, {@link allowedHosts}, and
-	 * {@link FutureOptions.checkedRedirects}, under which it follows every
-	 * redirect outside browser pages); one more fails the call. A
-	 * non-negative integer; defaults to `20`, the Fetch standard's limit. `0`
-	 * fails on any redirect.
+	 * Most redirects followed. Outside browser pages and workers (where neither
+	 * `window` nor `location` exists) the fetcher follows every redirect itself
+	 * and checks each hop: one redirect more fails the call as a final
+	 * `redirect-limit` failure (`rejected`, never retried, `retryOn` not asked).
+	 * A non-negative integer;
+	 * defaults to `20`, the Fetch standard's limit. `0` keeps every redirect for
+	 * handling by hand.
+	 *
+	 * - Redirects are followed whatever the client: one that does not follow them
+	 *   itself (a Node `http` client, a test mock) has them followed too.
+	 * - A `redirect-limit` failure carries {@link FetcherError.location}: where the
+	 *   redirect it did not follow pointed, redacted like the request URL. A
+	 *   redirect whose target a hop could not go to (another scheme, a host the
+	 *   host lists refuse) fails as `redirect-refused` instead, without one.
+	 * - A hop to a scheme other than `http` or `https` fails as `redirect-refused`
+	 *   before it is sent.
+	 * - A `FetchHttpClient.RequestInit` with `redirect: "error"` or `"manual"`
+	 *   keeps its meaning on every call: the request is left to the transport,
+	 *   and no hop is followed (the first request is still checked and
+	 *   prepared). `"manual"` ends as a `status` failure for the 3xx; `"error"`
+	 *   as the transport's failure, which is retried. This holds with host lists,
+	 *   origin-scoped headers or an idempotency key too.
+	 * - A client that fails on non-2xx responses (`HttpClient.filterStatusOk`)
+	 *   fails on every redirect, which reaches it before the fetcher can
+	 *   follow it.
+	 * - A cross-origin hop drops `Authorization`, `Proxy-Authorization`, `Cookie`
+	 *   and `baggage`, as Effect's redirect follower does; other headers go to
+	 *   every hop. A `fetch` that follows drops only `Authorization`.
+	 * - Effect opens one client span per hop.
+	 *
+	 * In a page the browser's own following is kept: a manual redirect is opaque
+	 * there, and the browser sets the limit.
 	 */
 	maxRedirects?: number;
 	/**
@@ -857,20 +720,14 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	tracing?: TracingOptions;
 	/**
-	 * Opt-ins to 4.0 behaviour, each `false` by default. `strictRetry` applies
-	 * 4.0's retry rule, `terminalOnError` 4.0's `onError` (once per failed
-	 * call, following the hook rules), `bodyFreeMessages` 4.0's error text
-	 * (no upstream body in messages or serialised errors), `strictBody`
-	 * 4.0's request-body rules (sent as written, or refused), `boundedDefaults`
-	 * 4.0's defaults (size limits, jittered and capped backoff, no endless
-	 * retries), `checkedRedirects` 4.0's redirect handling (every redirect
-	 * followed and checked outside browser pages), and `strictUrls` 4.0's input
-	 * rule (no scheme but http(s)); see {@link FutureOptions}. Checked and read once in
-	 * pre-flight: any other value, an unknown flag (own or inherited, so a class
-	 * may hold nothing but flags) or a getter that throws fails with
-	 * `invalid-option`, so a misspelt flag cannot leave today's behaviour in
-	 * place unnoticed. A flag added in a later 3.x release is unknown to this
-	 * one. The option is removed in 4.0.
+	 * The 3.x opt-ins to 4.0 behaviour. 4.0 always applies every flag, so the
+	 * option changes nothing. Code written for 3.x keeps working: it is still
+	 * checked and read once in pre-flight, and `{}` and flags set to `true` or
+	 * `undefined` are accepted. A flag set to `false` asks for behaviour that is
+	 * gone and fails with `invalid-option`, as do any other value, an unknown flag
+	 * (own or inherited) and a getter that throws.
+	 *
+	 * @deprecated Remove it: 4.0 always applies every flag (see {@link FutureOptions}).
 	 */
 	future?: FutureOptions;
 	/**
@@ -885,10 +742,11 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * Encoding for a request body on `POST`/`PUT`/`PATCH` (and on
-	 * `DELETE`/`OPTIONS` under {@link FutureOptions.strictBody}). Without that
-	 * flag, a `null` or `undefined` body means no body; with it, only
-	 * `undefined` does.
+	 * Encoding for a request body. Only `undefined` means no body: `null` is
+	 * sent as the JSON document `null` (the text `null` under `"text"`), and
+	 * `"form"`, `"raw"` and `"urlencoded"` refuse it (`body-type-mismatch`). A
+	 * body is sent with any method but `GET` and `HEAD`, which refuse one
+	 * (`body-not-allowed`).
 	 *
 	 * - `"json"` (default) sends `JSON.stringify` of the body as `application/json`.
 	 * - `"text"` sends `JSON.stringify` of objects or `String(...)` of primitives
@@ -1101,10 +959,34 @@ export type UrlEncodedBody = URLSearchParams | QueryParams;
  * a {@link RequestBody} for `"json"` (the default), `"text"` and `"form"`, a
  * {@link RawBody} for `"raw"` and an {@link UrlEncodedBody} for `"urlencoded"`.
  *
- * A body given this way is sent under 4.0's rules, whatever `future.strictBody`
- * says (see {@link FutureOptions.strictBody}): only `undefined` means "no body",
- * `null` is sent as the JSON document `null`, and `"json"` and `"text"` refuse a
- * body they would not send as written.
+ * Every body, given this way or positionally, is sent as written, or the call
+ * fails before anything is sent (`rejected`, attempt 1, passed to `onError`,
+ * never retried):
+ *
+ * - Only `undefined` means "no body". `null` is sent as the JSON document
+ *   `null` (the text `null` with `bodyType: "text"`; `"form"`, `"raw"` and
+ *   `"urlencoded"` refuse it as `body-type-mismatch`).
+ * - A body with `GET` or `HEAD`, `null` included, fails with
+ *   `body-not-allowed`: `fetch` itself refuses one.
+ * - A body with `DELETE` or `OPTIONS` is sent, encoded as for any other
+ *   method.
+ * - Under `bodyType` `"json"` or `"text"`, a body that would not be sent as
+ *   written fails with `body-type-mismatch`: a function or a symbol, or an
+ *   object that is not a plain object (of any realm whose
+ *   `Object.prototype.constructor` is intact, or of this one, or with no
+ *   prototype),
+ *   an array or a `FormData` of this realm. That covers a `Blob`,
+ *   `ArrayBuffer`, typed array, `URLSearchParams`, `ReadableStream`, `Date`,
+ *   `Map` or class instance, which JSON would silently turn into something
+ *   else (`{}`, a date string, its own fields), and a `FormData` from another
+ *   realm or a polyfill. Send those with `bodyType: "raw"` or `"urlencoded"`,
+ *   or convert them first. Only the body itself is checked, not the values
+ *   inside it. A body whose prototype cannot be read (a revoked `Proxy`, or a
+ *   throwing `getPrototypeOf` trap) fails with `body-encoding`.
+ *
+ * The positional overloads already keep a body off `GET`, `HEAD`, `DELETE`
+ * and `OPTIONS`; these rules are for JavaScript callers and methods chosen at
+ * run time.
  */
 export type BodyOptions =
 	| {
@@ -1121,8 +1003,8 @@ export type BodyOptions =
  *   its query string.
  * - `method` defaults to `"GET"`, and is upper case.
  * - A `GET` or `HEAD` request takes no body, and a `HEAD` no `schema`. Any other
- *   method takes one, typed by its `bodyType` (see {@link BodyOptions}), and sends
- *   it under 4.0's rules: a `DELETE` or `OPTIONS` body is sent too.
+ *   method takes one, typed by its `bodyType` (see {@link BodyOptions}): a
+ *   `DELETE` or `OPTIONS` body is sent too.
  */
 export type FetcherRequest<T = unknown> = FetcherOptions<T> & {
 	readonly url: string;

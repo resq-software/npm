@@ -37,13 +37,12 @@ import {
 	findInvalidJitter,
 	type NumericOptions,
 	findInvalidSignal,
-	type ResolvedFuture,
 	type ResponseType,
 	resolveBodyType,
 	resolveResponseType,
 	findUnboundedRetries,
 	readNumericOptions,
-	resolveFuture,
+	checkFuture,
 	resolveTracing,
 	resolveValidationMode,
 	type ValidationMode,
@@ -132,8 +131,6 @@ export type Preflight =
 			readonly responseType: ResponseType;
 			/** Whether Effect's own client span is made, read once from `tracing`. */
 			readonly clientSpan: boolean;
-			/** The 4.0 opt-ins, each read once from `future`. */
-			readonly future: ResolvedFuture;
 			/**
 			 * The numeric options (`retries`, `deadline`, `timeout`, ...), each read
 			 * once and validated here; execution uses these, not `options`, so what
@@ -149,17 +146,7 @@ export type Preflight =
 	| {
 			readonly _tag: "Rejected";
 			readonly error: FetcherError;
-			/**
-			 * Whether `future.terminalOnError` is on, so `onError` runs as a hook for
-			 * the rejection. `false` when `future` itself is invalid.
-			 */
-			readonly terminalOnError: boolean;
 	  };
-
-/** What the checks find, before the rejection learns the `onError` mode. */
-type Checked =
-	| Extract<Preflight, { readonly _tag: "Ready" }>
-	| { readonly _tag: "Rejected"; readonly error: FetcherError };
 
 //#endregion
 
@@ -214,49 +201,34 @@ export const runPreflight = (
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 	readAll: () => void,
 ): Preflight => {
-	// Read first, so that every rejection knows whether `onError` follows the hook
-	// rules, and whether the hooks that flag governs must be functions. An invalid
-	// `future` keeps today's `onError`, and is still reported in its place below,
-	// after the options checked before it.
-	const future = resolveFuture(options);
-	const checked = checkPreflight(input, options, params, redactedQueryNames, future, readAll);
-	return checked._tag === "Ready" ? checked : asRejection(checked.error, future);
+	const checked = checkPreflight(input, options, params, redactedQueryNames, readAll);
+	return checked._tag === "Ready" ? checked : asRejection(checked.error);
 };
 
 /**
  * Rejects a call whose own arguments cannot be used before pre-flight checks
  * its options: what `request()` takes beside them (`url`, `method`, `params`,
  * `body`), or `options.body`. The rejection is pre-flight's: `rejected`, the
- * first attempt, nothing sent, and `onError` runs as `future` says.
+ * first attempt, nothing sent, and `onError` runs as a hook.
  *
  * @param url - The redacted URL to report, or `""` when there is none.
  * @internal
  */
 export const rejectCall = (
-	options: PreflightOptions,
 	message: string,
 	url: string,
 	reason: Extract<PreflightReason, "invalid-option" | "invalid-url">,
 ): Extract<Preflight, { readonly _tag: "Rejected" }> =>
-	asRejection(rejectPreflight(message, url, reason).error, resolveFuture(options));
+	asRejection(rejectPreflight(message, url, reason).error);
 
 /**
- * A rejection as pre-flight reports it, once `future` is read. Under
- * `future.bodyFreeMessages` the error serialises as its `toSafeJSON()`, before
- * `onError` sees it. An invalid `future` leaves it as it is, like every other
- * flag, and keeps today's `onError`.
+ * A rejection as pre-flight reports it: the error serialises as its
+ * `toSafeJSON()`, before `onError` sees it.
  */
-const asRejection = (
-	error: FetcherError,
-	future: ReturnType<typeof resolveFuture>,
-): Extract<Preflight, { readonly _tag: "Rejected" }> => {
-	const flags = future.ok ? future.future : undefined;
-	return {
-		_tag: "Rejected",
-		error: flags?.bodyFreeMessages === true ? asBodyFree(error) : error,
-		terminalOnError: flags?.terminalOnError === true,
-	};
-};
+const asRejection = (error: FetcherError): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
+	_tag: "Rejected",
+	error: asBodyFree(error),
+});
 
 /** {@link runPreflight}'s checks, in the order they report. */
 const checkPreflight = (
@@ -264,10 +236,8 @@ const checkPreflight = (
 	options: PreflightOptions,
 	params: QueryParams | undefined,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
-	future: ReturnType<typeof resolveFuture>,
 	readAll: () => void,
-): Checked => {
-	const terminalOnError = future.ok && future.future.terminalOnError;
+): Preflight => {
 	const { allowedHosts, blockedHosts } = options;
 	const redact = (url: string): string => redactUrlWithPatterns(url, redactedQueryNames);
 	const safeInput = redact(input);
@@ -289,10 +259,8 @@ const checkPreflight = (
 		findInvalidHook("onRetry", options.onRetry) ??
 		findInvalidHook("onAttempt", options.onAttempt) ??
 		findInvalidHook("onSettled", options.onSettled) ??
-		// Under `future.terminalOnError` these follow the hook rules too.
-		(terminalOnError
-			? (findInvalidHook("onError", options.onError) ?? findInvalidHook("retryOn", options.retryOn))
-			: undefined) ??
+		findInvalidHook("onError", options.onError) ??
+		findInvalidHook("retryOn", options.retryOn) ??
 		findInvalidIdempotencyKey(options.idempotencyKey, options.headers, options.originHeaders);
 	if (invalidOption !== undefined) {
 		return rejectPreflight(invalidOption, safeInput, "invalid-option");
@@ -313,10 +281,11 @@ const checkPreflight = (
 	if (!tracing.ok) {
 		return rejectPreflight(tracing.message, safeInput, "invalid-option");
 	}
+	const future = checkFuture(options);
 	if (!future.ok) {
 		return rejectPreflight(future.message, safeInput, "invalid-option");
 	}
-	const unbounded = future.future.boundedDefaults ? findUnboundedRetries(numbers) : undefined;
+	const unbounded = findUnboundedRetries(numbers);
 	if (unbounded !== undefined) {
 		return rejectPreflight(unbounded, safeInput, "invalid-option");
 	}
@@ -343,12 +312,11 @@ const checkPreflight = (
 		return rejectPreflight(`Invalid baseUrl: ${base.reason}`, safeInput, "invalid-base-url");
 	}
 
-	// Under `future.strictUrls`, an input naming another scheme is refused wherever
-	// the call runs, before it could be joined onto the base as a path. So is an
+	// An input naming another scheme is refused wherever the call runs, before it could be joined onto the base as a path. So is an
 	// http(s) URL with whitespace or a control character before or inside its
 	// scheme: the URL parser (and so a page's transport) reads it as absolute, but
 	// `isAbsoluteHttpUrl` does not, so it would be joined onto the base as a path.
-	const scheme = future.future.strictUrls ? namedScheme(input) : undefined;
+	const scheme = namedScheme(input);
 	const foreign = scheme === undefined ? undefined : foreignScheme(scheme);
 	if (foreign !== undefined) {
 		return rejectPreflight(
@@ -421,7 +389,6 @@ const checkPreflight = (
 		bodyType: body.bodyType,
 		responseType: reading.responseType,
 		clientSpan: tracing.clientSpan,
-		future: future.future,
 		numbers,
 		// `findInvalidJitter` accepted it above: "none", "full" or unset.
 		retryJitter,
@@ -488,26 +455,19 @@ export const checkHostPolicies = (
  * therefore surfaces from the running effect (as a defect, like the other
  * `onError` call sites) instead of escaping `fetcher()` synchronously.
  *
- * Under `future.terminalOnError` (`asHook` given), `onError` runs as a hook
- * instead: what it returns is waited for, without a bound (no deadline or
- * signal has started yet), and a failure of it is dropped, recorded on the
- * current span only when `asHook.record` says the call has a span of its own.
- * One that is not a function (pre-flight refuses that under the flag) is
+ * `onError` runs as a hook: what it returns is waited for, without a bound (no
+ * deadline or signal has started yet), and a failure of it is dropped,
+ * recorded on the current span only when `asHook.record` says the call has a
+ * span of its own. One that is not a function (pre-flight refuses that) is
  * skipped rather than called.
  *
  * @internal
  */
 export const failPreflight = (
 	error: FetcherError,
-	onError?: (error: unknown) => void,
-	asHook?: { readonly record: boolean },
+	onError: ((error: unknown) => void) | undefined,
+	asHook: { readonly record: boolean },
 ): Effect.Effect<never, FetcherError> => {
-	if (asHook === undefined) {
-		return Effect.suspend(() => {
-			if (onError) onError(error);
-			return Effect.fail(error);
-		});
-	}
 	const notify =
 		typeof onError === "function"
 			? runObserver("onError", () => onError(error), { record: asHook.record })
@@ -524,7 +484,7 @@ const rejectPreflight = (
 	url: string,
 	reason: PreflightReason,
 	cause?: unknown,
-): Extract<Checked, { readonly _tag: "Rejected" }> => ({
+): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
 	_tag: "Rejected",
 	error: new FetcherError(message, url, undefined, undefined, 1, {
 		kind: "rejected",

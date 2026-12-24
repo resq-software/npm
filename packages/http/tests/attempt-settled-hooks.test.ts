@@ -93,6 +93,13 @@ const unavailable = (): Response => new Response(null, { status: 503 });
 const notFound = (): Response => new Response(null, { status: 404 });
 
 /** Runs a call on the real clock, for tests that do not depend on time. */
+/** A client whose every send dies with `defect`. */
+const dying = (defect: unknown) =>
+	Layer.succeed(
+		HttpClient.HttpClient,
+		HttpClient.make(() => Effect.die(defect)),
+	);
+
 const run = (effect: AnyEffect, layer: Layer.Layer<HttpClient.HttpClient>) =>
 	Effect.runPromise(Effect.exit(effect.pipe(Effect.provide(layer))));
 
@@ -245,7 +252,7 @@ describe("onAttempt", () => {
 		const attempts: AttemptEvent[] = [];
 		const moved = () => new Response(null, { status: 302, headers: { location: "/next" } });
 		const exit = await run(
-			get(TARGET, { future: { checkedRedirects: true }, ...logging(log, [], attempts) }),
+			get(TARGET, { ...logging(log, [], attempts) }),
 			scripted([moved, ok], log),
 		);
 		expect(Exit.isSuccess(exit)).toBe(true);
@@ -354,29 +361,26 @@ describe("onSettled", () => {
 		expect(settled.map((event) => event.durationMs)).toEqual([30]);
 	});
 
-	it("reports a failure after onError, in both modes, with its error and status", async () => {
-		for (const future of [undefined, { terminalOnError: true }]) {
-			const log: string[] = [];
-			const settled: SettledEvent[] = [];
-			const exit = await run(
-				get(TARGET, {
-					future,
-					onError: () => {
-						log.push("error");
-					},
-					onSettled: (event) => {
-						settled.push(event);
-						log.push("settled");
-					},
-				}),
-				scripted([notFound], log),
-			);
-			const error = failureOf(exit);
-			expect(log).toEqual(["send 1", "error", "settled"]);
-			expect(settled).toEqual([
-				{ outcome: "failure", attempts: 1, durationMs: settled[0]?.durationMs, status: 404, error },
-			]);
-		}
+	it("reports a failure after onError, with its error and status", async () => {
+		const log: string[] = [];
+		const settled: SettledEvent[] = [];
+		const exit = await run(
+			get(TARGET, {
+				onError: () => {
+					log.push("error");
+				},
+				onSettled: (event) => {
+					settled.push(event);
+					log.push("settled");
+				},
+			}),
+			scripted([notFound], log),
+		);
+		const error = failureOf(exit);
+		expect(log).toEqual(["send 1", "error", "settled"]);
+		expect(settled).toEqual([
+			{ outcome: "failure", attempts: 1, durationMs: settled[0]?.durationMs, status: 404, error },
+		]);
 	});
 
 	it("reports a pre-flight rejection as a failure of attempt 1, with no status", async () => {
@@ -610,13 +614,8 @@ describe("onSettled", () => {
 	it("reports a defect as a failure, without passing it on", async () => {
 		const settled: SettledEvent[] = [];
 		const exit = await run(
-			get(TARGET, {
-				onError: () => {
-					throw new Error("legacy onError");
-				},
-				onSettled: keeping(settled),
-			}),
-			scripted([notFound], []),
+			get(TARGET, { onSettled: keeping(settled) }),
+			dying(new Error("the client broke")),
 		);
 		expect(Exit.isFailure(exit) && exit.cause.reasons.some((reason) => reason._tag === "Die")).toBe(
 			true,
@@ -626,16 +625,22 @@ describe("onSettled", () => {
 
 	it("counts the attempt a defect ended", async () => {
 		const settled: SettledEvent[] = [];
-		await run(
-			get(TARGET, {
-				retries: 1,
-				retryDelay: 0,
-				onError: () => {
-					throw new Error("legacy onError");
-				},
-				onSettled: keeping(settled),
+		let sent = 0;
+		const layer = Layer.succeed(
+			HttpClient.HttpClient,
+			HttpClient.make((request) => {
+				sent += 1;
+				return sent === 1
+					? Effect.succeed(HttpClientResponse.fromWeb(request, unavailable()))
+					: Effect.die(new Error("the client broke"));
 			}),
-			scripted([unavailable], []),
+		);
+		const exit = await run(
+			get(TARGET, { retries: 1, retryDelay: 0, onSettled: keeping(settled) }),
+			layer,
+		);
+		expect(Exit.isFailure(exit) && exit.cause.reasons.some((reason) => reason._tag === "Die")).toBe(
+			true,
 		);
 		expect(settled.map((event) => [event.outcome, event.attempts])).toEqual([["failure", 2]]);
 	});

@@ -17,12 +17,12 @@
 
 /**
  * Runs the hooks that only observe a call (`onAttempt`, `onAttemptError`,
- * `onRetry`, `onSettled`, and `onError` under `future.terminalOnError`) so that nothing they do changes its
+ * `onRetry`, `onSettled` and `onError`) so that nothing they do changes its
  * outcome: a throw, a rejected promise, a failed Effect and a defect are all
  * caught and recorded on the current span by the hook's name alone, since the
  * failure itself can quote a response body. An interruption is never caught:
  * the deadline, the signal and the caller can always end a hook. A throw from
- * `retryOn` under the same flag is recorded the same way
+ * `retryOn` is recorded the same way
  * ({@link recordHookFailure}).
  *
  * @module
@@ -42,7 +42,7 @@ export type ObserverName = "onAttempt" | "onAttemptError" | "onRetry" | "onSettl
 
 /**
  * Every name a hook failure is recorded under: the observers, and `retryOn`,
- * whose throw is isolated under `future.terminalOnError`.
+ * whose throw is isolated too.
  *
  * @internal
  */

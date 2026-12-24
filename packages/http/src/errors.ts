@@ -35,9 +35,8 @@ import { copyValidationIssues, type ValidationIssue } from "./validation-issues.
  * - `deadline`: the call's `deadline` elapsed.
  * - `transport`: the request or its body did not complete; see `reason`.
  * - `parse`: a 2xx body arrived and is not valid JSON.
- * - `rejected`: refused before anything was sent, or at a redirect hop, or,
- *   under `future.strictRetry`, by the client itself; never retried. See
- *   `reason`.
+ * - `rejected`: refused before anything was sent, at a redirect hop, or by the
+ *   client itself; never retried. See `reason`.
  * - `aborted`: the caller's `signal` fired; never retried. See `abortReason`.
  * - `too-large`: a `2xx` body went over `maxResponseBytes`; never retried. See
  *   `limit`, `received` and `source`.
@@ -59,10 +58,10 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * minor releases, so treat an unknown one like its kind.
  *
  * Rejected before a send:
- * - `invalid-option`: a numeric option, `retryJitter`, a retry hook (and
- *   `onError` or `retryOn` under `future.terminalOnError`), `idempotencyKey`,
+ * - `invalid-option`: a numeric option, `retryJitter`, a hook (`onError` and
+ *   `retryOn` included), `idempotencyKey`,
  *   an `originHeaders` key, `redactedQueryParams`, the `signal`, `bodyType`,
- *   `validation`, `tracing` or `future` is invalid; or `request()` was given something other than an
+ *   `validation`, `tracing` or the deprecated `future` is invalid; or `request()` was given something other than an
  *   options object, a `method` the package does not send or `params` that are
  *   not an object, or a `body` it cannot read.
  * - `invalid-url`, `invalid-base-url`: the URL (`request()`'s `url` included)
@@ -72,15 +71,10 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * - `body-encoding`: the body has no JSON form (a cycle, a `BigInt`), or its
  *   bytes or fields cannot be read (a detached buffer, a getter that throws).
  * - `body-type-mismatch`: the body is not one `bodyType` sends (`"form"`
- *   without a `FormData`; `"raw"` or `"urlencoded"` with anything else; under
- *   4.0's body rules, `null` for those three, or a function, a symbol or an
- *   object that is not a plain object, an array or a `FormData` for `"json"`
- *   and `"text"`).
- * - `body-not-allowed`: under 4.0's body rules, a `GET` or `HEAD` call was
- *   given a body.
- *
- * 4.0's body rules apply under `future.strictBody`, and always to a body
- * `request()` sends or `del()` and `options()` take as `options.body`.
+ *   without a `FormData`; `"raw"` or `"urlencoded"` with anything else; `null`
+ *   for those three; or a function, a symbol or an object that is not a plain
+ *   object, an array or a `FormData` for `"json"` and `"text"`).
+ * - `body-not-allowed`: a `GET` or `HEAD` call was given a body.
  *
  * Rejected at a redirect:
  * - `redirect-refused`: the hop's scheme or host was refused.
@@ -89,25 +83,22 @@ export type FetcherErrorSizeSource = "content-length" | "stream";
  * - `redirect-invalid-location`: the `Location` header cannot be resolved.
  * - `redirect-limit`: `maxRedirects` was reached.
  *
- * Transport, or rejected by the client under `future.strictRetry` (all but
- * `network` and `body-read`, which stay transport failures):
+ * Transport (`network` and `body-read`), or rejected by the client itself (the
+ * other three):
  * - `network`: the HttpClient's transport failed (Effect's `TransportError`,
  *   which does not say whether DNS, the connection or TLS failed).
  * - `body-read`: a 2xx body could not be read.
  * - `client-error`: the HttpClient failed with anything else, such as the
  *   error of a client built with a circuit breaker or a rate limiter that is not
- *   provided through `asHttpClient`, or a combinator's store failure. Retried
- *   like any transport failure unless `retryOn` refuses it; final under
- *   `future.strictRetry`.
+ *   provided through `asHttpClient`, or a combinator's store failure. Final:
+ *   `retryOn` is not asked.
  * - `circuit-open`: a client provided through `asHttpClient` or
  *   `provideHttpClient` refused to send because its circuit breaker is open, or
- *   half open with its probe in flight. Retried like any transport failure
- *   unless `retryOn` refuses it, which against an open circuit only waits;
- *   final under `future.strictRetry`.
+ *   half open with its probe in flight. Final: `retryOn` is not asked, since
+ *   against an open circuit a retry only waits.
  * - `rate-limited`: such a client refused to send because its rate limiter's
  *   limit was exceeded (a limiter consumed with `onExceeded: "fail"`; Effect's
- *   `withRateLimiter` waits instead). Retried the same way, and final under
- *   `future.strictRetry`.
+ *   `withRateLimiter` waits instead). Final: `retryOn` is not asked.
  *
  * Rejected while waiting to send:
  * - `concurrency-limited`: the call's `originLimit` already had `concurrency`
@@ -202,8 +193,8 @@ export interface FetcherErrorMetadata {
 	/** On a `too-large` failure, where `received` came from. */
 	readonly source?: FetcherErrorSizeSource | undefined;
 	/**
-	 * Under `future.checkedRedirects`, on a `redirect-limit` failure: where the
-	 * redirect not followed pointed, absolute and redacted like the request URL.
+	 * On a `redirect-limit` failure the fetcher reached following redirects
+	 * itself: where the redirect not followed pointed, absolute and redacted like the request URL.
 	 */
 	readonly location?: string | undefined;
 	/**
@@ -272,7 +263,7 @@ export interface FetcherValidationErrorSafeJSON {
 	/**
 	 * The structured issues, which carry no part of the body. `toSafeJSON()`
 	 * always sets this and {@link issuesTruncated}; both are optional in this type
-	 * so 3.x code that builds the object itself keeps compiling.
+	 * so code that builds the object itself keeps compiling.
 	 */
 	readonly issues?: ReadonlyArray<ValidationIssue>;
 	/** Whether {@link issues} was cut at a limit. Always set by `toSafeJSON()`. */
@@ -355,8 +346,8 @@ const safeMessage = (error: FetcherError): string => {
 };
 
 /**
- * Makes `error` serialise as its `toSafeJSON()`, as every error does in 4.0,
- * for a call made with `future.bodyFreeMessages`. The `toJSON` it adds is an own
+ * Makes `error` serialise as its `toSafeJSON()`, as every error the fetcher
+ * reports does. The `toJSON` it adds is an own
  * property that is not enumerable, so it is no field of the error: `Object.keys`
  * and spreads leave it out. Called on an error the fetcher has just built,
  * before anything else can see it. Calling it again changes nothing.
@@ -378,8 +369,8 @@ export const asBodyFree = <E extends FetcherError | FetcherValidationError>(erro
 
 /**
  * A copy of `error`, a `FetcherError` the fetcher did not build (one a custom
- * client raised, from a nested call made without the flag, say), as a call made
- * with `future.bodyFreeMessages` would have built it: its message is the one
+ * client raised, or built by hand, say), as the fetcher would have built it:
+ * its message is the one
  * `toSafeJSON()` reports, a `FetcherError` in its `cause` chain is copied the same
  * way (a chain that loops back is cut there), and it serialises as its
  * `toSafeJSON()`. Every other field is kept, `responseData` and `bodyExcerpt`
@@ -532,7 +523,7 @@ export class FetcherValidationError extends Error {
 	 * (`responseData`) or the schema's problem text (`problems`), either of which
 	 * can quote response data. The message is the fixed phrase the fetcher uses;
 	 * {@link issues} and {@link issuesTruncated} say what the schema rejected.
-	 * Under `future.bodyFreeMessages`, `JSON.stringify(error)` gives this object.
+	 * `JSON.stringify(error)` gives this object for an error the fetcher reports.
 	 *
 	 * @returns A new object on each call; fields the error does not have are left out.
 	 */
@@ -576,15 +567,15 @@ export class FetcherValidationError extends Error {
  *   failure.
  * @property responseData - Best-effort capture of the response body
  *   (parsed when possible, otherwise the raw text). **May contain sensitive
- *   upstream data**: it is not redacted, so do not log or forward it blindly. For
- *   non-2xx responses the `message` also embeds the upstream body text, unless
- *   the call set `future.bodyFreeMessages`.
+ *   upstream data**: it is not redacted, so do not log or forward it blindly.
+ *   The fetcher's `message` never quotes it (`HTTP 503`, say).
  * @property cause - On a deadline error, the last attempt's failure; on a
  *   request-body serialisation failure, the serialisation error.
  * @property attempt - Attempt number (1-indexed) at which the failure
  *   occurred. Pre-flight and body-encoding failures report `1`.
  * @property traceId - Active trace ID or upstream `traceparent` trace ID when available.
- * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds on `429`/`503` responses.
+ * @property retryAfterMs - Parsed `Retry-After` delay in milliseconds, on a response whose
+ *   status is in `DEFAULT_RETRY_STATUSES`.
  * @property kind - What kind of failure this is (see {@link FetcherErrorKind}).
  * @property reason - Why a `rejected` or `transport` failure happened (see
  *   {@link FetcherErrorReason}); absent for the other kinds.
@@ -608,8 +599,8 @@ export class FetcherValidationError extends Error {
  *   when `source` is `content-length` (no byte was read), or the bytes read when
  *   reading stopped, `stream` (the limit plus at most the chunk that crossed it).
  * @property source - On a `too-large` failure, where `received` came from.
- * @property location - Under `future.checkedRedirects`, on a `redirect-limit`
- *   failure: where the redirect the fetcher did not follow pointed, resolved
+ * @property location - On a `redirect-limit` failure the fetcher reached
+ *   following redirects itself: where the redirect the fetcher did not follow pointed, resolved
  *   against the request's URL and redacted like {@link url} (userinfo, sensitive
  *   and `redactedQueryParams` values). With `maxRedirects: 0` it is the redirect
  *   to handle by hand; a value a redaction replaced cannot be followed. Its
@@ -700,12 +691,12 @@ export class FetcherError extends Error {
 	 * `responseData`, `bodyExcerpt`, `cause` (which can be another failure with a
 	 * body), `abortReason` (the caller's own value) and `headers` (whose URLs can
 	 * carry more than the redacted query names) are left out, and the
-	 * message of a `status` or `parse` failure, which quotes the body, is rebuilt
-	 * from its status and content type. Every other kind keeps its message: the
-	 * fetcher builds those without body text (a `FetcherError` a custom client
-	 * constructs keeps whatever message it was given). Under
-	 * `future.bodyFreeMessages` the error's own `message` is already this one,
-	 * and `JSON.stringify(error)` gives this object.
+	 * message of a `status` or `parse` failure is rebuilt from its status and
+	 * content type, in case code other than the fetcher built it with body text.
+	 * Every other kind keeps its message: the fetcher builds those without body
+	 * text (a `FetcherError` a custom client constructs keeps whatever message it
+	 * was given). For an error the fetcher reports, its own `message` is already
+	 * this one and `JSON.stringify(error)` gives this object.
 	 *
 	 * @returns A new object on each call; fields the error does not have are left out.
 	 */

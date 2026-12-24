@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-// `future.checkedRedirects` applies 4.0's redirect rule early. Outside browser
-// pages and workers the fetcher follows every redirect itself, as it already does
-// when host lists, origin-scoped headers or an idempotency key are set: a client
-// that never followed (a mock, Node's http client) now follows, `maxRedirects`
+// The redirect rule: outside browser pages and workers the fetcher follows every
+// redirect itself, as 3.x did only when host lists, origin-scoped headers or an
+// idempotency key were set: a client that never followed (a mock, Node's http
+// client) follows, `maxRedirects`
 // applies to every call, a loop ends as a final `redirect-limit` failure that
 // carries the redacted `location` it was not sent to, and a hop to a scheme other
 // than http(s) is refused. In a page the browser's own following is kept.
@@ -47,7 +47,6 @@ import {
 
 const ORIGIN = "https://api.test";
 const START = `${ORIGIN}/start`;
-const ON = { checkedRedirects: true } as const;
 
 type Reply = (request: HttpClientRequest.HttpClientRequest) => Response;
 
@@ -163,37 +162,30 @@ afterEach(() => {
 
 //#region Following on servers
 
-describe("future.checkedRedirects: a client that never followed", () => {
-	it("gets the 3xx as a status failure without the flag", async () => {
+describe("the redirect rule: a client that never followed", () => {
+	it("follows the redirect, which 3.x handed back as a status failure", async () => {
 		const { exit, requests } = await run(startTo("/landing"), {});
-
-		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 302 });
-		expect(requests).toHaveLength(1);
-	});
-
-	it("follows the redirect under the flag", async () => {
-		const { exit, requests } = await run(startTo("/landing"), { future: ON });
 
 		expect(valueOf(exit)).toEqual({ ok: true });
 		expect(requests.map((request) => request.url)).toEqual([START, `${ORIGIN}/landing`]);
 	});
 
 	it.each([301, 302, 303, 307, 308])("follows a %i", async (status) => {
-		const { exit, requests } = await run(startTo("/landing", status), { future: ON });
+		const { exit, requests } = await run(startTo("/landing", status), {});
 
 		expect(valueOf(exit)).toEqual({ ok: true });
 		expect(requests).toHaveLength(2);
 	});
 
 	it.each([300, 304])("does not follow a %i, which is no redirect", async (status) => {
-		const { exit, requests } = await run(startTo("/landing", status), { future: ON });
+		const { exit, requests } = await run(startTo("/landing", status), {});
 
 		expect(failureOf(exit)).toMatchObject({ kind: "status", status });
 		expect(requests).toHaveLength(1);
 	});
 
 	it("resends a POST body on a 307", async () => {
-		const { exit, requests } = await run(startTo("/landing", 307), { future: ON }, "POST", {
+		const { exit, requests } = await run(startTo("/landing", 307), {}, "POST", {
 			a: 1,
 		});
 
@@ -207,12 +199,7 @@ describe("future.checkedRedirects: a client that never followed", () => {
 		["a string", "raw", "text-body", "text-body"],
 		["URL-encoded fields", "urlencoded", { a: "1", b: "2" }, "a=1&b=2"],
 	] as const)("resends %s on a 307", async (_name, bodyType, body, sent) => {
-		const { exit, requests } = await run(
-			startTo("/landing", 307),
-			{ future: ON, bodyType },
-			"POST",
-			body,
-		);
+		const { exit, requests } = await run(startTo("/landing", 307), { bodyType }, "POST", body);
 
 		expect(valueOf(exit)).toEqual({ ok: true });
 		expect(requests).toHaveLength(2);
@@ -232,7 +219,7 @@ describe("future.checkedRedirects: a client that never followed", () => {
 		const form = new FormData();
 		form.set("field", "value");
 
-		const { exit, requests } = await run(startTo("/landing", 307), { future: ON }, "POST", form);
+		const { exit, requests } = await run(startTo("/landing", 307), {}, "POST", form);
 
 		expect(valueOf(exit)).toEqual({ ok: true });
 		expect(requests[1]?.body._tag).toBe("FormData");
@@ -246,7 +233,7 @@ describe("future.checkedRedirects: a client that never followed", () => {
 					? redirect("https://other.test/end", 307)
 					: ok();
 
-		const { exit, requests } = await run(reply, { future: ON, idempotencyKey: "key-1" }, "POST", {
+		const { exit, requests } = await run(reply, { idempotencyKey: "key-1" }, "POST", {
 			a: 1,
 		});
 
@@ -267,7 +254,6 @@ describe("future.checkedRedirects: a client that never followed", () => {
 				: redirect(`${ORIGIN}/end`);
 
 		const { exit, requests } = await run(reply, {
-			future: ON,
 			originHeaders: { [ORIGIN]: { "x-scoped": "api-only" } },
 		});
 
@@ -280,7 +266,7 @@ describe("future.checkedRedirects: a client that never followed", () => {
 	});
 
 	it("turns a POST into a GET without a body on a 303", async () => {
-		const { exit, requests } = await run(startTo("/landing", 303), { future: ON }, "POST", {
+		const { exit, requests } = await run(startTo("/landing", 303), {}, "POST", {
 			a: 1,
 		});
 
@@ -291,7 +277,6 @@ describe("future.checkedRedirects: a client that never followed", () => {
 
 	it("keeps credentials on a same-origin hop", async () => {
 		const { requests } = await run(startTo("/landing"), {
-			future: ON,
 			headers: { authorization: "Bearer one", cookie: "session=one" },
 		});
 
@@ -301,7 +286,6 @@ describe("future.checkedRedirects: a client that never followed", () => {
 
 	it("drops credentials, but not other headers, on a cross-origin hop", async () => {
 		const { exit, requests } = await run(startTo("https://other.test/landing"), {
-			future: ON,
 			headers: {
 				authorization: "Bearer one",
 				cookie: "session=one",
@@ -321,25 +305,61 @@ describe("future.checkedRedirects: a client that never followed", () => {
 	});
 });
 
-describe("future.checkedRedirects: hops to other schemes", () => {
+describe("the redirect rule: hops to other schemes", () => {
 	it.each([
 		["file:///etc/passwd", "file:"],
 		["data:text/plain,hello", "data:"],
 		["ftp://files.test/x", "ftp:"],
 	])("refuses a hop to %s before it is sent", async (location, protocol) => {
-		const { exit, requests } = await run(startTo(location), { future: ON, retries: 2 });
+		const { exit, requests } = await run(startTo(location), { retries: 2 });
 
 		const error = failureOf(exit);
 		expect(error).toMatchObject({ kind: "rejected", reason: "redirect-refused", attempt: 1 });
 		expect(error.message).toBe(`Redirect to a '${protocol}' URL is not allowed`);
 		expect(requests).toHaveLength(1);
 	});
+
+	// A `blob:` URL's origin is that of the URL inside it, so a hop to
+	// `blob:<base origin>/...` is on the trusted origin of a relative request,
+	// which the host lists exempt. The scheme check must not be exempt with them.
+	describe.each([
+		["without host lists", {}],
+		["with host lists", { allowedHosts: ["cdn.test"] }],
+	] as const)("a blob: hop on a relative request's own origin, %s", (_label, hostLists) => {
+		const runRelative = async (options: FetcherOptions<unknown>) => {
+			const { requests, layer } = scripted(startTo(`blob:${ORIGIN}/0b6f3c1e`));
+			const exit = await Effect.runPromise(
+				Effect.exit(
+					call("/start", { baseUrl: ORIGIN, ...hostLists, ...options }).pipe(Effect.provide(layer)),
+				),
+			);
+			return { exit, requests };
+		};
+
+		it("is refused before it is sent", async () => {
+			const { exit, requests } = await runRelative({ retries: 2 });
+
+			const error = failureOf(exit);
+			expect(error).toMatchObject({ kind: "rejected", reason: "redirect-refused", attempt: 1 });
+			expect(error.message).toBe("Redirect to a 'blob:' URL is not allowed");
+			expect(requests).toHaveLength(1);
+		});
+
+		it("is refused at the limit, without a location", async () => {
+			const { exit, requests } = await runRelative({ maxRedirects: 0 });
+
+			const error = failureOf(exit);
+			expect(error).toMatchObject({ reason: "redirect-refused", status: undefined });
+			expect(error.message).toBe("Redirect to a 'blob:' URL is not allowed");
+			expect(error.location).toBeUndefined();
+			expect(requests).toHaveLength(1);
+		});
+	});
 });
 
-describe("future.checkedRedirects: a redirect left unfollowed at the limit", () => {
+describe("the redirect rule: a redirect left unfollowed at the limit", () => {
 	it("is refused, without a location, when its target is another scheme", async () => {
 		const { exit, requests } = await run(startTo("file:///etc/passwd?x=1"), {
-			future: ON,
 			maxRedirects: 0,
 		});
 
@@ -356,7 +376,6 @@ describe("future.checkedRedirects: a redirect left unfollowed at the limit", () 
 
 	it("is refused, without a location, when its host is blocked", async () => {
 		const { exit } = await run(startTo("https://evil.test/x"), {
-			future: ON,
 			maxRedirects: 0,
 			blockedHosts: ["evil.test"],
 		});
@@ -372,7 +391,6 @@ describe("future.checkedRedirects: a redirect left unfollowed at the limit", () 
 			pathOf(request) === "/start" ? redirect("/middle") : redirect("https://evil.test/x");
 
 		const { exit, requests } = await run(reply, {
-			future: ON,
 			maxRedirects: 1,
 			allowedHosts: ["api.test"],
 		});
@@ -395,7 +413,6 @@ describe("future.checkedRedirects: a redirect left unfollowed at the limit", () 
 					baseUrl: ORIGIN,
 					allowedHosts: ["cdn.test"],
 					maxRedirects: 0,
-					future: ON,
 				}).pipe(Effect.provide(layer)),
 			),
 		);
@@ -407,20 +424,8 @@ describe("future.checkedRedirects: a redirect left unfollowed at the limit", () 
 		expect(requests).toHaveLength(1);
 	});
 
-	it("is the limit, as before, without the flag", async () => {
-		const { exit } = await run(startTo("https://evil.test/x"), {
-			allowedHosts: ["api.test"],
-			maxRedirects: 0,
-		});
-
-		const error = failureOf(exit);
-		expect(error).toMatchObject({ reason: "redirect-limit", status: 302 });
-		expect(error.location).toBeUndefined();
-	});
-
 	it("keeps its location when the next hop would be allowed", async () => {
 		const { exit } = await run(looping(), {
-			future: ON,
 			maxRedirects: 1,
 			allowedHosts: ["api.test"],
 		});
@@ -432,9 +437,9 @@ describe("future.checkedRedirects: a redirect left unfollowed at the limit", () 
 	});
 });
 
-describe("future.checkedRedirects: an empty Location", () => {
+describe("the redirect rule: an empty Location", () => {
 	it.each([
-		["under the flag", { future: ON }],
+		["without host lists", {}],
 		["with host lists", { allowedHosts: ["api.test"] }],
 	] as const)("fails as an invalid Location %s, not as the limit", async (_name, options) => {
 		const { exit, requests } = await run(startTo(""), options);
@@ -446,7 +451,7 @@ describe("future.checkedRedirects: an empty Location", () => {
 	});
 });
 
-describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
+describe("the redirect rule: FetchHttpClient.RequestInit", () => {
 	/** A client that records the `RequestInit` and redacted header names each request is sent with. */
 	const observing = (reply: Reply) => {
 		const seen: Array<{
@@ -489,11 +494,7 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 	};
 
 	it("asks the transport not to follow, and follows itself", async () => {
-		const { exit, seen } = await runWith(
-			startTo("/landing"),
-			{ future: ON },
-			{ redirect: "follow" },
-		);
+		const { exit, seen } = await runWith(startTo("/landing"), {}, { redirect: "follow" });
 
 		expect(valueOf(exit)).toEqual({ ok: true });
 		expect(seen.map((entry) => entry.redirect)).toEqual(["manual", "manual"]);
@@ -502,11 +503,7 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 	it.each(["error", "manual"] as const)(
 		"leaves redirect: %s to the transport, which does not follow",
 		async (redirectMode) => {
-			const { exit, seen } = await runWith(
-				startTo("/landing"),
-				{ future: ON },
-				{ redirect: redirectMode },
-			);
+			const { exit, seen } = await runWith(startTo("/landing"), {}, { redirect: redirectMode });
 
 			// The mock answers as fetch with `redirect: "manual"` would: the 3xx itself.
 			expect(failureOf(exit)).toMatchObject({ kind: "status", status: 302 });
@@ -514,32 +511,20 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 		},
 	);
 
-	/** Options that make the fetcher follow redirects itself without the flag. */
-	const followingWithoutTheFlag = [
+	/** Options that made 3.x follow redirects itself, replacing the caller's redirect mode. */
+	const followingIn3x = [
 		["host lists", { allowedHosts: ["api.test"] }],
 		["origin-scoped headers", { originHeaders: { [ORIGIN]: { "x-origin": "1" } } }],
 		["an idempotency key", { idempotencyKey: "key-1" }],
 	] as const satisfies ReadonlyArray<readonly [string, FetcherOptions<unknown>]>;
 
-	describe.each(followingWithoutTheFlag)("with %s", (_name, options) => {
+	describe.each(followingIn3x)("with %s", (_name, options) => {
 		it.each(["error", "manual"] as const)(
-			"replaces redirect: %s and follows without the flag",
-			async (redirectMode) => {
-				const { exit, seen } = await runWith(startTo("/landing"), options, {
-					redirect: redirectMode,
-				});
-
-				expect(valueOf(exit)).toEqual({ ok: true });
-				expect(seen.map((entry) => entry.redirect)).toEqual(["manual", "manual"]);
-			},
-		);
-
-		it.each(["error", "manual"] as const)(
-			"leaves redirect: %s to the transport under the flag, which does not follow",
+			"leaves redirect: %s to the transport, which does not follow",
 			async (redirectMode) => {
 				const { exit, seen } = await runWith(
 					startTo("/landing"),
-					{ ...options, future: ON },
+					{ ...options },
 					{ redirect: redirectMode },
 				);
 
@@ -548,12 +533,8 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 			},
 		);
 
-		it("still prepares the first request under the flag", async () => {
-			const { seen } = await runWith(
-				startTo("/landing"),
-				{ ...options, future: ON },
-				{ redirect: "manual" },
-			);
+		it("still prepares the first request", async () => {
+			const { seen } = await runWith(startTo("/landing"), { ...options }, { redirect: "manual" });
 
 			expect(seen).toHaveLength(1);
 			const [first] = seen;
@@ -576,7 +557,7 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 
 			const exit = await Effect.runPromise(
 				Effect.exit(
-					call(START, { allowedHosts: ["api.test"], future: ON }).pipe(
+					call(START, { allowedHosts: ["api.test"] }).pipe(
 						Effect.provide(Layer.succeed(HttpClient.HttpClient, rewriting)),
 						Effect.provideService(FetchHttpClient.RequestInit, { redirect: redirectMode }),
 					),
@@ -588,10 +569,10 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 		},
 	);
 
-	it("still checks the first request against the host lists under the flag", async () => {
+	it("still checks the first request against the host lists", async () => {
 		const { exit, seen } = await runWith(
 			startTo("/landing"),
-			{ blockedHosts: ["api.test"], future: ON },
+			{ blockedHosts: ["api.test"] },
 			{ redirect: "manual" },
 		);
 
@@ -602,7 +583,7 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 	it("redacts the RequestInit headers it moves onto the request", async () => {
 		const { exit, seen } = await runWith(
 			startTo("/landing"),
-			{ future: ON },
+			{},
 			{ headers: { "x-vendor-credential": "PRIVATE-HEADER-TEXT" } },
 		);
 
@@ -614,17 +595,17 @@ describe("future.checkedRedirects: FetchHttpClient.RequestInit", () => {
 	});
 });
 
-describe("future.checkedRedirects: a client that fails non-2xx responses", () => {
+describe("the redirect rule: a client that fails non-2xx responses", () => {
 	it("fails on a redirect, which reaches it before the fetcher can follow", async () => {
 		const { requests, client } = scripted(startTo("/landing"));
 		const filtered = Layer.succeed(HttpClient.HttpClient, HttpClient.filterStatusOk(client));
 
 		const exit = await Effect.runPromise(
-			Effect.exit(call(START, { future: ON }).pipe(Effect.provide(filtered))),
+			Effect.exit(call(START, {}).pipe(Effect.provide(filtered))),
 		);
 
 		expect(failureOf(exit)).toMatchObject({
-			kind: "transport",
+			kind: "rejected",
 			reason: "client-error",
 			status: undefined,
 		});
@@ -636,15 +617,15 @@ describe("future.checkedRedirects: a client that fails non-2xx responses", () =>
 
 //#region The redirect limit
 
-describe("future.checkedRedirects: maxRedirects", () => {
+describe("the redirect rule: maxRedirects", () => {
 	it("applies to a call with no host lists, ending a loop as a final failure", async () => {
 		const retryOn = vi.fn(() => true);
 
 		const { exit, requests } = await run(looping(), {
-			future: ON,
 			maxRedirects: 2,
 			retries: 3,
 			retryDelay: 1,
+			retryJitter: "none",
 			retryOn,
 		});
 
@@ -662,36 +643,35 @@ describe("future.checkedRedirects: maxRedirects", () => {
 	});
 
 	it("follows at most 20 hops by default", async () => {
-		const { exit, requests } = await run(looping(), { future: ON });
+		const { exit, requests } = await run(looping(), {});
 
 		expect(failureOf(exit).reason).toBe("redirect-limit");
 		expect(requests).toHaveLength(21);
 	});
 
 	it("does not follow at all with maxRedirects: 0", async () => {
-		const { exit, requests } = await run(startTo("/landing"), { future: ON, maxRedirects: 0 });
+		const { exit, requests } = await run(startTo("/landing"), { maxRedirects: 0 });
 
 		expect(failureOf(exit)).toMatchObject({ reason: "redirect-limit", status: 302 });
 		expect(requests).toHaveLength(1);
 	});
 });
 
-describe("future.checkedRedirects: the location of a redirect not followed", () => {
+describe("the redirect rule: the location of a redirect not followed", () => {
 	it("is the absolute URL the last redirect named", async () => {
-		const { exit } = await run(looping(), { future: ON, maxRedirects: 2 });
+		const { exit } = await run(looping(), { maxRedirects: 2 });
 
 		expect(failureOf(exit).location).toBe(`${ORIGIN}/loop3`);
 	});
 
 	it("is resolved against the request's URL", async () => {
-		const { exit } = await run(startTo("next?page=2"), { future: ON, maxRedirects: 0 });
+		const { exit } = await run(startTo("next?page=2"), { maxRedirects: 0 });
 
 		expect(failureOf(exit).location).toBe(`${ORIGIN}/next?page=2`);
 	});
 
 	it("is redacted like the request URL: userinfo, sensitive and caller-named parameters", async () => {
 		const { exit } = await run(startTo("https://user:pass@other.test/x?token=t1&page=2&id=7"), {
-			future: ON,
 			maxRedirects: 0,
 			redactedQueryParams: ["page"],
 		});
@@ -703,15 +683,11 @@ describe("future.checkedRedirects: the location of a redirect not followed", () 
 		expect(JSON.stringify(error.toSafeJSON())).not.toMatch(/pass|t1/);
 	});
 
-	it("is in toSafeJSON(), and kept by future.bodyFreeMessages", async () => {
-		const { exit } = await run(startTo("/next"), {
-			future: { ...ON, bodyFreeMessages: true },
-			maxRedirects: 0,
-		});
+	it("is in toSafeJSON(), and so in JSON.stringify(error)", async () => {
+		const { exit } = await run(startTo("/next"), { maxRedirects: 0 });
 
 		const error = failureOf(exit);
 		expect(error.toSafeJSON()).toMatchObject({ location: `${ORIGIN}/next` });
-		// Under the flag `JSON.stringify(error)` gives `toSafeJSON()`.
 		expect(JSON.stringify(error)).toBe(JSON.stringify(error.toSafeJSON()));
 	});
 
@@ -735,9 +711,7 @@ describe("future.checkedRedirects: the location of a redirect not followed", () 
 
 		const exit = await Effect.runPromise(
 			Effect.exit(
-				call(START, { future: { ...ON, bodyFreeMessages: true } }).pipe(
-					Effect.provide(Layer.succeed(HttpClient.HttpClient, client)),
-				),
+				call(START, {}).pipe(Effect.provide(Layer.succeed(HttpClient.HttpClient, client))),
 			),
 		);
 
@@ -747,7 +721,7 @@ describe("future.checkedRedirects: the location of a redirect not followed", () 
 	});
 
 	it("is absent when the Location cannot be resolved", async () => {
-		const { exit } = await run(startTo("http://[::1"), { future: ON });
+		const { exit } = await run(startTo("http://[::1"), {});
 
 		const error = failureOf(exit);
 		expect(error.reason).toBe("redirect-invalid-location");
@@ -755,21 +729,10 @@ describe("future.checkedRedirects: the location of a redirect not followed", () 
 		expect(error.toSafeJSON()).not.toHaveProperty("location");
 	});
 
-	it("is absent without the flag, where host lists make the fetcher follow", async () => {
-		const { exit } = await run(startTo("/next"), { allowedHosts: ["api.test"], maxRedirects: 0 });
-
-		const error = failureOf(exit);
-		expect(error).toMatchObject({ reason: "redirect-limit", status: 302 });
-		expect(error.message).toBe("Redirect limit reached (maxRedirects: 0)");
-		expect(error.location).toBeUndefined();
-		expect(error.toSafeJSON()).not.toHaveProperty("location");
-	});
-
-	it("is set with host lists under the flag", async () => {
+	it("is set with host lists, where 3.x left it out", async () => {
 		const { exit } = await run(startTo("/next"), {
 			allowedHosts: ["api.test"],
 			maxRedirects: 0,
-			future: ON,
 		});
 
 		expect(failureOf(exit).location).toBe(`${ORIGIN}/next`);
@@ -780,16 +743,16 @@ describe("future.checkedRedirects: the location of a redirect not followed", () 
 
 //#region In a page
 
-describe("future.checkedRedirects: in a browser page", () => {
+describe("the redirect rule: in a browser page", () => {
 	it("keeps the browser's own following", async () => {
-		const { exit, requests } = await inPage(() => run(startTo("/landing"), { future: ON }));
+		const { exit, requests } = await inPage(() => run(startTo("/landing"), {}));
 
 		// The mock stands in for the browser's fetch: the fetcher does not follow.
 		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 302 });
 		expect(requests).toHaveLength(1);
 	});
 
-	it("leaves a client's own rewrite to another scheme alone, as without the flag", async () => {
+	it("leaves a client's own rewrite to another scheme alone, as 3.x did", async () => {
 		const { requests, client } = scripted(() => ok());
 		const rewriting = Layer.succeed(
 			HttpClient.HttpClient,
@@ -799,7 +762,7 @@ describe("future.checkedRedirects: in a browser page", () => {
 		);
 
 		const exit = await inPage(() =>
-			Effect.runPromise(Effect.exit(call(START, { future: ON }).pipe(Effect.provide(rewriting)))),
+			Effect.runPromise(Effect.exit(call(START, {}).pipe(Effect.provide(rewriting)))),
 		);
 
 		expect(valueOf(exit)).toEqual({ ok: true });
@@ -811,7 +774,7 @@ describe("future.checkedRedirects: in a browser page", () => {
 
 //#region A real connection
 
-describe("future.checkedRedirects: over a real socket with the fetch client", () => {
+describe("the redirect rule: over a real socket with the fetch client", () => {
 	let server: Server;
 	let port = 0;
 	let hits = 0;
@@ -853,7 +816,7 @@ describe("future.checkedRedirects: over a real socket with the fetch client", ()
 		);
 
 	it("follows a redirect", async () => {
-		const exit = await viaFetch("/start", { future: ON });
+		const exit = await viaFetch("/start", {});
 
 		expect(valueOf(exit)).toEqual({ ok: true });
 		expect(hits).toBe(2);
@@ -861,10 +824,10 @@ describe("future.checkedRedirects: over a real socket with the fetch client", ()
 
 	it("ends a loop at maxRedirects, without retrying it", async () => {
 		const exit = await viaFetch("/loop", {
-			future: ON,
 			maxRedirects: 2,
 			retries: 2,
 			retryDelay: 1,
+			retryJitter: "none",
 		});
 
 		const error = failureOf(exit);
@@ -878,9 +841,9 @@ describe("future.checkedRedirects: over a real socket with the fetch client", ()
 			Effect.exit(
 				call(`http://127.0.0.1:${port}/start`, {
 					allowedHosts: ["127.0.0.1"],
-					future: ON,
 					retries: 1,
 					retryDelay: 1,
+					retryJitter: "none",
 				}).pipe(
 					Effect.provide(FetchHttpClient.layer),
 					Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
@@ -891,49 +854,6 @@ describe("future.checkedRedirects: over a real socket with the fetch client", ()
 		expect(failureOf(exit)).toMatchObject({ kind: "transport", attempt: 2 });
 		// One request per attempt: neither fetch nor the fetcher followed the hop.
 		expect(hits).toBe(2);
-	});
-
-	it("leaves the loop to fetch without the flag, which retries it", async () => {
-		const exit = await viaFetch("/loop", { maxRedirects: 2, retries: 2, retryDelay: 1 });
-
-		// fetch follows its own 20 hops per attempt and ignores maxRedirects.
-		expect(failureOf(exit).kind).toBe("transport");
-		expect(hits).toBeGreaterThan(20 * 3);
-	});
-});
-
-//#endregion
-
-//#region Option validation
-
-describe("future.checkedRedirects: option validation", () => {
-	const expected =
-		'Invalid option "future": expected { strictRetry?: boolean; terminalOnError?: boolean; bodyFreeMessages?: boolean; strictBody?: boolean; boundedDefaults?: boolean; checkedRedirects?: boolean; strictUrls?: boolean }';
-
-	it.each([
-		["yes", "string"],
-		[1, "number"],
-		[null, "null"],
-		[[], "array"],
-		[{}, "object"],
-	])("refuses checkedRedirects: %j as %s", async (value, kind) => {
-		const { exit, requests } = await run(startTo("/landing"), {
-			future: { checkedRedirects: value } as unknown as FetcherOptions<unknown>["future"],
-		});
-
-		const error = failureOf(exit);
-		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option" });
-		expect(error.message).toBe(`${expected}, got { checkedRedirects: ${kind} }`);
-		expect(requests).toHaveLength(0);
-	});
-
-	it.each([false, undefined])("keeps today's handling with checkedRedirects: %s", async (value) => {
-		const { exit, requests } = await run(startTo("/landing"), {
-			future: { checkedRedirects: value },
-		});
-
-		expect(failureOf(exit)).toMatchObject({ kind: "status", status: 302 });
-		expect(requests).toHaveLength(1);
 	});
 });
 

@@ -493,15 +493,31 @@ describe("fetcher – relative inputs that leave the page origin (browser)", () 
 		["protocol-relative", "//evil.test/x"],
 		["backslash", "/\\evil.test/x"],
 		["triple slash", "///evil.test/x"],
-		["leading space", " https://evil.test/x"],
-		["leading tab", "\thttps://evil.test/x"],
-		["embedded newline", "ht\ntps://evil.test/x"],
 	])("applies allowedHosts to a %s path", async (_label, input) => {
 		const { requests, layer } = recordingClient(okJson);
 		const error = await inBrowser("https://app.test/page", () =>
 			failure(fetcher(input, "GET", { allowedHosts: ["app.test"] }), layer),
 		);
 		expect(error.message).toBe("Host 'evil.test' is not allowed");
+		expect(requests).toHaveLength(0);
+	});
+
+	it.each([
+		["leading space", " https://evil.test/x"],
+		["leading tab", "\thttps://evil.test/x"],
+		["embedded newline", "ht\ntps://evil.test/x"],
+	])("refuses a %s before its http(s) scheme, host lists or not", async (_label, input) => {
+		const { requests, layer } = recordingClient(okJson);
+		const cases: ReadonlyArray<FetcherOptions> = [{ allowedHosts: ["app.test"] }, {}];
+		for (const options of cases) {
+			const error = await inBrowser("https://app.test/page", () =>
+				failure(fetcher(input, "GET", options), layer),
+			);
+			expect(error.message).toBe(
+				`Invalid URL ${JSON.stringify(input)}: whitespace or a control character comes before or inside its http(s) scheme`,
+			);
+			expect(error).toMatchObject({ kind: "rejected", reason: "invalid-url" });
+		}
 		expect(requests).toHaveLength(0);
 	});
 
@@ -632,6 +648,7 @@ describe("fetcher – numeric option validation", () => {
 		await failure(
 			fetcher("https://api.test/x", "GET", {
 				retries: Number.POSITIVE_INFINITY,
+				deadline: 60_000,
 				retryDelay: 0,
 				retryOn: (c) => c.attempt < 4,
 			}),
@@ -639,13 +656,29 @@ describe("fetcher – numeric option validation", () => {
 		);
 		expect(requests).toHaveLength(4);
 	});
+
+	it("refuses infinite retries without a finite deadline, before sending", async () => {
+		const { requests, layer } = recordingClient((req) => respond(req, "busy", { status: 503 }));
+		const error = await failure(
+			fetcher("https://api.test/x", "GET", {
+				retries: Number.POSITIVE_INFINITY,
+				retryDelay: 0,
+				retryOn: (c) => c.attempt < 4,
+			}),
+			layer,
+		);
+		expect(error.message).toBe('Invalid option "retries": Infinity needs a finite "deadline"');
+		expect(error.kind).toBe("rejected");
+		expect(requests).toHaveLength(0);
+	});
 });
 
 describe("fetcher – upstream body bounds", () => {
-	it("caps the body text in a non-2xx message", async () => {
+	it("caps the body text kept on a non-2xx failure, and leaves it out of the message", async () => {
 		const { layer } = recordingClient((req) => respond(req, "x".repeat(5_000), { status: 500 }));
 		const error = await failure(fetcher("https://api.test/x"), layer);
-		expect(error.message).toBe(`HTTP 500: ${"x".repeat(2_000)}...`);
+		expect(error.message).toBe("HTTP 500");
+		expect((error as FetcherError).bodyExcerpt).toBe(`${"x".repeat(2_000)}...`);
 	});
 
 	it("never splits a surrogate pair at the cap", async () => {
@@ -653,7 +686,7 @@ describe("fetcher – upstream body bounds", () => {
 			respond(req, `${"a".repeat(1_999)}\u{1F600}tail`, { status: 500 }),
 		);
 		const error = await failure(fetcher("https://api.test/x"), layer);
-		expect(error.message).toBe(`HTTP 500: ${"a".repeat(1_999)}...`);
+		expect((error as FetcherError).bodyExcerpt).toBe(`${"a".repeat(1_999)}...`);
 	});
 
 	it("honours a smaller maxErrorBodyChars", async () => {
@@ -662,16 +695,17 @@ describe("fetcher – upstream body bounds", () => {
 			fetcher("https://api.test/x", "GET", { maxErrorBodyChars: 4 }),
 			layer,
 		);
-		expect(error.message).toBe("HTTP 502: abcd...");
+		expect((error as FetcherError).bodyExcerpt).toBe("abcd...");
 	});
 
 	it("replaces control and bidi characters so a body cannot forge log lines", async () => {
 		const forged = "oops\r\n2026-01-01 INFO login ok user=admin\u202eevil\u0000";
 		const { layer } = recordingClient((req) => respond(req, forged, { status: 500 }));
 		const error = await failure(fetcher("https://api.test/x"), layer);
+		const excerpt = (error as FetcherError).bodyExcerpt;
 		// biome-ignore lint/suspicious/noControlCharactersInRegex: asserting their absence.
-		expect(error.message).not.toMatch(/[\r\n\u0000\u202e]/);
-		expect(error.message).toContain("INFO login ok user=admin");
+		expect(excerpt).not.toMatch(/[\r\n\u0000\u202e]/);
+		expect(excerpt).toContain("INFO login ok user=admin");
 	});
 
 	it("caps the stored text of an unparseable 2xx body and keeps the message snippet short", async () => {
@@ -868,14 +902,16 @@ describe("fetcher – URL schemes", () => {
 		expect(requests).toHaveLength(0);
 	});
 
-	it("rejects it in a browser once a policy is set, and leaves it alone otherwise", async () => {
+	it("rejects it in a browser too, with or without a policy", async () => {
 		const { requests, layer } = recordingClient(okJson);
-		const refused = await inBrowser("https://app.test/", () =>
-			failure(fetcher("data:text/plain,hi", "GET", { blockedHosts: ["evil.test"] }), layer),
-		);
-		expect(refused.message).toBe("URL scheme 'data:' is not allowed");
-		await inBrowser("https://app.test/", () => run(fetcher("data:text/plain,hi", "GET"), layer));
-		expect(requests.map((r) => r.url)).toEqual(["data:text/plain,hi"]);
+		const cases: ReadonlyArray<FetcherOptions> = [{ blockedHosts: ["evil.test"] }, {}];
+		for (const options of cases) {
+			const refused = await inBrowser("https://app.test/", () =>
+				failure(fetcher("data:text/plain,hi", "GET", options), layer),
+			);
+			expect(refused.message).toBe("URL scheme 'data:' is not allowed");
+		}
+		expect(requests).toHaveLength(0);
 	});
 
 	it("refuses a redirect hop to a non-http(s) URL", async () => {
@@ -971,7 +1007,8 @@ describe("fetcher – which 3xx are redirects", () => {
 				layer,
 			),
 		)) as FetcherError;
-		expect(error.message).toBe("HTTP 300: choose");
+		expect(error.message).toBe("HTTP 300");
+		expect(error.bodyExcerpt).toBe("choose");
 	});
 });
 
@@ -1125,9 +1162,17 @@ describe("fetcher – RequestInit reaching the transport", () => {
 		expect(values).toEqual(["request"]);
 	});
 
-	it("leaves RequestInit untouched without host lists or origin headers", async () => {
+	it("asks fetch not to follow without host lists or origin headers too, outside a page", async () => {
 		const { seen, layer } = initRecorder();
 		await run(withInit(fetcher("https://api.test/x")), layer);
+		expect(seen).toEqual([Option.some({ credentials: "include", redirect: "manual" })]);
+	});
+
+	it("leaves RequestInit untouched in a page without origin headers", async () => {
+		const { seen, layer } = initRecorder();
+		await inBrowser("https://app.test/", () =>
+			run(withInit(fetcher("https://api.test/x", "GET", { allowedHosts: ["api.test"] })), layer),
+		);
 		expect(seen).toEqual([Option.some({ credentials: "include" })]);
 	});
 });
@@ -1188,6 +1233,7 @@ describe("fetcher – retryOn cannot override the hard limits", () => {
 			fetcher("https://api.test/x", "GET", {
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				deadline: 50,
 				retryOn: () => true,
 			}),
@@ -1197,8 +1243,8 @@ describe("fetcher – retryOn cannot override the hard limits", () => {
 		expect(requests).toHaveLength(1);
 	});
 
-	it("turns a throwing retryOn into a defect, not a typed failure", async () => {
-		const { layer } = recordingClient((req) => respond(req, "busy", { status: 503 }));
+	it("isolates a throwing retryOn: no retry, and the attempt's own typed failure", async () => {
+		const { requests, layer } = recordingClient((req) => respond(req, "busy", { status: 503 }));
 		const boom = new Error("rule broke");
 		const exit = await Effect.runPromiseExit(
 			Effect.provide(
@@ -1214,8 +1260,14 @@ describe("fetcher – retryOn cannot override the hard limits", () => {
 		);
 		expect(Exit.isFailure(exit)).toBe(true);
 		if (Exit.isFailure(exit)) {
-			expect(Cause.hasDies(exit.cause)).toBe(true);
+			expect(Cause.hasDies(exit.cause)).toBe(false);
+			const failed = exit.cause.reasons.find((reason) => reason._tag === "Fail");
+			expect(failed?._tag === "Fail" ? failed.error : undefined).toMatchObject({
+				kind: "status",
+				status: 503,
+			});
 		}
+		expect(requests).toHaveLength(1);
 	});
 });
 

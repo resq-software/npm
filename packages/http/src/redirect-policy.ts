@@ -51,25 +51,19 @@ import {
 } from "./url.js";
 
 /**
- * Chooses how redirects are handled. Origin-scoped headers, host lists and an
- * idempotency key need every hop checked, which only works where a manual
- * redirect exposes its target: outside browsers and workers. In a page, a request
- * with origin headers refuses redirects; one with only host lists or a key keeps
+ * Chooses how redirects are handled. Outside browsers and workers, where a
+ * manual redirect exposes its target, every request is followed here, so
+ * `maxRedirects` and the hop checks (host lists, origin-scoped headers, the
+ * idempotency key, http(s) only) always apply. In a page, a request with origin
+ * headers refuses redirects, since its hops cannot be checked; any other keeps
  * the browser's own following (a key is not a credential, so it may go with
- * every hop there). Under `future.checkedRedirects` (`checked`) every request
- * outside a page is followed here, so `maxRedirects` and the hop checks always
- * apply there.
+ * every hop there).
  *
  * @internal
  */
-export const redirectModeFor = (
-	originEntries: CompiledOriginHeaders,
-	hostLists: boolean,
-	idempotencyKey = false,
-	checked = false,
-): RedirectMode => {
-	if (originEntries.length > 0) return hasPageContext() ? "refuse" : "follow";
-	return (hostLists || idempotencyKey || checked) && !hasPageContext() ? "follow" : "transport";
+export const redirectModeFor = (originEntries: CompiledOriginHeaders): RedirectMode => {
+	if (!hasPageContext()) return "follow";
+	return originEntries.length > 0 ? "refuse" : "transport";
 };
 
 /**
@@ -94,9 +88,9 @@ export const redirectModeFor = (
  * set it is the call's only key, so such a key is removed from every request
  * before the option's key and the hop's origin headers are applied.
  *
- * Under `future.checkedRedirects` (`checked`) the hook is made even with nothing
- * else to apply, so a hop the fetcher follows is never sent to a scheme other
- * than http(s): Bun's `fetch` reads `file:` URLs.
+ * Where the fetcher follows (`followed`) the hook is made even with nothing
+ * else to apply, so a hop is never sent to a scheme other than http(s): Bun's
+ * `fetch` reads `file:` URLs.
  *
  * @internal
  */
@@ -104,11 +98,11 @@ export const makePrepare = (
 	target: RequestTarget,
 	originEntries: CompiledOriginHeaders,
 	options: PreflightOptions,
-	idempotencyKey?: string,
-	checked = false,
+	idempotencyKey: string | undefined,
+	followed: boolean,
 ): PrepareRequest | undefined => {
 	const checkHosts = hasHostLists(options);
-	if (!checked && originEntries.length === 0 && !checkHosts && idempotencyKey === undefined) {
+	if (!followed && originEntries.length === 0 && !checkHosts && idempotencyKey === undefined) {
 		return undefined;
 	}
 	// Only a real trusted origin (the base URL's, or the page's) is exempt. On a
@@ -137,7 +131,10 @@ export const makePrepare = (
 				? withMultipartBoundary(withKey(request))
 				: withMultipartBoundary(withoutInheritedKey(request));
 		}
-		if (url.origin !== exemptOrigin) {
+		// The exemption covers the host lists only: a `blob:` URL takes the origin
+		// of the URL inside it, so it can sit on the exempt origin and still leave
+		// http(s).
+		if (!isHttpProtocol(url.protocol) || url.origin !== exemptOrigin) {
 			const refusal = refuseTarget(url, sent > 1, options);
 			if (refusal !== undefined) return refusal;
 		}
@@ -208,9 +205,9 @@ const refuseTarget = (
  * fetcher was responsible for following it: the hop limit was hit, the
  * `Location` was unusable, or the runtime hid the target.
  *
- * @param hop - Under `future.checkedRedirects`, the call's target and options: a
- *   redirect left at the hop limit whose target a hop could not go to fails as
- *   `redirect-refused` (without a `location`) rather than `redirect-limit`.
+ * @param hop - The call's target and options: a redirect left at the hop limit
+ *   whose target a hop could not go to fails as `redirect-refused` (without a
+ *   `location`) rather than `redirect-limit`.
  * @returns The failure message and its reason, or `undefined` when `response`
  *   is not such a redirect.
  * @internal
@@ -219,7 +216,7 @@ export const unfollowedRedirect = (
 	response: HttpClientResponse.HttpClientResponse,
 	mode: RedirectMode,
 	maxRedirects: number,
-	hop?: { readonly target: RequestTarget; readonly options: PreflightOptions },
+	hop: { readonly target: RequestTarget; readonly options: PreflightOptions },
 ): UnfollowedRedirect | undefined => {
 	if (mode === "transport") return undefined;
 	if (response.status === 0) {
@@ -248,9 +245,9 @@ export const unfollowedRedirect = (
 			reason: "redirect-invalid-location",
 		};
 	}
-	// Under `future.checkedRedirects` the redirect left unfollowed gets the check its
-	// hop would have had, so `location` never names a target the fetcher refuses.
-	const refusal = hop === undefined ? undefined : refuseHop(target, hop.target, hop.options);
+	// The redirect left unfollowed gets the check its hop would have had, so
+	// `location` never names a target the fetcher refuses.
+	const refusal = refuseHop(target, hop.target, hop.options);
 	if (refusal !== undefined) return { message: refusal.message, reason: "redirect-refused" };
 	return {
 		message: `Redirect limit reached (maxRedirects: ${maxRedirects})`,
@@ -262,7 +259,8 @@ export const unfollowedRedirect = (
 /**
  * Why a redirect hop to `url` must not be requested, as {@link makePrepare}
  * decides it: a hop to the exempt origin (the trusted origin of an unchecked
- * relative request) skips the host lists, but no hop may leave http(s).
+ * relative request) skips the host lists, but no hop may leave http(s), not
+ * even a `blob:` URL whose inner origin is the exempt one.
  */
 const refuseHop = (
 	url: URL,
@@ -270,7 +268,9 @@ const refuseHop = (
 	options: PreflightOptions,
 ): RedirectRefusal | undefined => {
 	const exemptOrigin = target.checkHosts ? undefined : target.trustedOrigin;
-	return url.origin === exemptOrigin ? undefined : refuseTarget(url, true, options);
+	return isHttpProtocol(url.protocol) && url.origin === exemptOrigin
+		? undefined
+		: refuseTarget(url, true, options);
 };
 
 /**
@@ -302,7 +302,7 @@ const resolveLocation = (location: string, base: string): URL | undefined => {
 /**
  * Wraps one attempt's prepare step (or none) so that `witness` records whether
  * every request the attempt sends with a method that is not idempotent carries
- * a usable `Idempotency-Key`, which lets `future.strictRetry` retry a `POST` or
+ * a usable `Idempotency-Key`, which lets the built-in rule retry a `POST` or
  * `PATCH`. It reads each request as it leaves the prepare step: after the
  * client's own request step (`mapRequest`, which may set, strip or rewrite),
  * after the origin-scoped headers and the call's key are applied, and on every

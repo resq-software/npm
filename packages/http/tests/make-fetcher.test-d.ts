@@ -105,7 +105,6 @@ describe("FetcherDefaults", () => {
 	it("takes the options a client can default", () => {
 		makeFetcher({
 			allowedHosts: ["api.test"],
-			future: { terminalOnError: true },
 			headers: { "x-team": "core" },
 			idempotencyKey: true,
 			onError: (error) => {
