@@ -81,7 +81,7 @@ In 3.x every failure but a schema rejection was a `FetcherError` tagged `"Fetche
 - **Replace `_tag === "FetcherError"` checks.** Use `isFetcherError(value)` or `instanceof FetcherError`; both match every class. `isFetcherError` never throws, even for a revoked `Proxy`. Or switch on `kind`. `FetcherErrorKind` gains `"validation"`, so an exhaustive `switch` needs that case.
 - **`FetcherValidationError` now extends `FetcherError`.** An `instanceof FetcherError` branch placed before an `instanceof FetcherValidationError` branch now takes validation failures too, so test the subclass first.
 - **Tests that build errors.** Build the class you mean, with the same arguments: `new FetcherStatusError("HTTP 500", url, 500, undefined, 1)`. `new FetcherError(…)` still compiles, but its `_tag` is `"FetcherError"`, which no failure of the fetcher has, so `Effect.catchTags` over the fetcher's tags does not see it.
-- **Custom clients.** A `FetcherValidationError` that a custom client raises is passed on as one, as other nested fetcher errors are. In 3.x it became a `client-error` rejection.
+- **Custom clients.** A `FetcherValidationError` that a custom client raises is passed on as one, as other nested fetcher errors are. In 3.x it became a `client-error` rejection. Like the call's own schema failure, it is not retried by default, `retryOn` is asked about it, and a shared `retryBudget` counts it as an answer.
 
 ### Fields
 
@@ -94,7 +94,7 @@ In 3.x every failure but a schema rejection was a `FetcherError` tagged `"Fetche
 - **No error message quotes the response body.** A status failure reads `HTTP 503`. A `2xx` body that is not JSON reads `Response is not valid JSON (status 200, content-type text/html)`. So `String(error)`, the stack and `Cause.pretty` hold no body text.
 - **Every message changed.** Log parsers, alerts and snapshot tests that match message text should match the class or `kind`, `reason` and `status` instead. Message text is not a stable interface.
 - **`JSON.stringify(error)` gives `toSafeJSON()`.** It leaves out `responseData`, `bodyExcerpt` and a validation error's `problems`. The body is still on those properties.
-- **A `FetcherError` that a custom client raises** is passed on as a body-free copy, and the client's own object is left as it was.
+- **A `FetcherError` that a custom client raises** is passed on as a body-free copy, and the client's own object is left as it was. The copy's `url`, `location` and the URLs its message quotes are redacted with the call's own `redactedQueryParams`, whatever the call that built it redacted.
 
 ## Retries
 
