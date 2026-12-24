@@ -31,6 +31,7 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	FetcherError,
+	FetcherParseError,
 	type FetcherOptions,
 	type FetcherValidationError,
 	fetcher,
@@ -708,7 +709,7 @@ describe("fetcher – upstream body bounds", () => {
 		expect(excerpt).toContain("INFO login ok user=admin");
 	});
 
-	it("caps the stored text of an unparseable 2xx body and keeps the message snippet short", async () => {
+	it("caps the excerpt of an unparseable 2xx body, keeps no responseData and a short message", async () => {
 		const { layer } = recordingClient((req) =>
 			respond(req, `<html>${"y".repeat(5_000)}`, {
 				status: 200,
@@ -716,9 +717,11 @@ describe("fetcher – upstream body bounds", () => {
 			}),
 		);
 		const error = (await failure(fetcher("https://api.test/x"), layer)) as FetcherError;
-		const data = error.responseData as { responseText: string };
-		expect(data.responseText).toHaveLength(2_003);
-		expect(data.responseText.endsWith("...")).toBe(true);
+		expect(error).toBeInstanceOf(FetcherParseError);
+		expect(error.bodyExcerpt).toHaveLength(2_003);
+		expect(error.bodyExcerpt?.endsWith("...")).toBe(true);
+		expect(error.responseData).toBeUndefined();
+		expect(error.cause).toBeUndefined();
 		expect(error.message.length).toBeLessThan(400);
 	});
 
@@ -728,7 +731,7 @@ describe("fetcher – upstream body bounds", () => {
 			fetcher("https://api.test/x", "GET", { maxErrorBodyChars: Number.POSITIVE_INFINITY }),
 			layer,
 		)) as FetcherError;
-		expect((error.responseData as { responseText: string }).responseText).toHaveLength(3_000);
+		expect(error.bodyExcerpt).toHaveLength(3_000);
 	});
 });
 

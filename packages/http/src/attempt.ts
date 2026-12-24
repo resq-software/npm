@@ -34,7 +34,15 @@ import {
 	UrlParams,
 } from "effect/http";
 import { type ClientRejectionReason, clientRejectionOf } from "./client.js";
-import { asBodyFree, bodyFreeCopy, FetcherError, type FetcherErrorReason } from "./errors.js";
+import {
+	asBodyFree,
+	bodyFreeCopy,
+	type CopyRedaction,
+	createFetcherError,
+	FetcherError,
+	type FetcherErrorReason,
+	type FetcherFailure,
+} from "./errors.js";
 import type { KeyWitness } from "./idempotency.js";
 import { redactUrlWithPatterns } from "./observability.js";
 import type { ResponseType, ValidationMode } from "./options.js";
@@ -181,10 +189,10 @@ const attemptOnce = <T>(
 			status: number | undefined,
 			responseHeaders: HttpHeaders.Headers | undefined,
 			location?: string,
-		): Effect.Effect<never, FetcherError> =>
+		): Effect.Effect<never, FetcherFailure> =>
 			Effect.flatMap(resolveTraceId(responseHeaders), (traceId) =>
 				Effect.fail(
-					new FetcherError(message, safeUrl, status, undefined, attempt, {
+					createFetcherError(message, safeUrl, status, undefined, attempt, {
 						traceId,
 						kind: "rejected",
 						reason,
@@ -198,8 +206,16 @@ const attemptOnce = <T>(
 		// none. Inside another call's send step it is the predicate that call's
 		// override replaced, so this call follows its own `tracing` option.
 		const ambientDisabledWhen = yield* HttpClient.TracerDisabledWhen;
-		/** A FetcherError the client raised, as this call hands it on. */
-		const passOn = (error: FetcherError): FetcherError => bodyFreeCopy(error);
+		/**
+		 * A FetcherError the client raised, as this call hands it on: its URLs
+		 * redacted as this call redacts its own, whatever the call that built it
+		 * redacted.
+		 */
+		const redaction: CopyRedaction = {
+			url: (url) => redactUrlWithPatterns(url, plan.redactedQueryNames),
+			text: plan.scrub,
+		};
+		const passOn = (error: FetcherError): FetcherFailure => bodyFreeCopy(error, redaction);
 		const callerDisabledWhen = yield* callerTracerDisabledWhen;
 		const override = plan.clientSpan ? undefined : skippingEveryRequest(callerDisabledWhen);
 		const finish =
@@ -258,7 +274,7 @@ const attemptOnce = <T>(
 					? send
 					: Effect.provideService(send, HttpClient.TracerDisabledWhen, disabledWhen),
 				Effect.catch(
-					(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherError> => {
+					(error): Effect.Effect<HttpClientResponse.HttpClientResponse, FetcherFailure> => {
 						// A FetcherError the client raised itself (a custom client that calls the
 						// fetcher, say) passes on as a body-free copy, and the built-in rule
 						// classifies it by its own `kind`: a nested `deadline` or `rejected`
@@ -285,7 +301,7 @@ const attemptOnce = <T>(
 						const kind = reason !== "network" ? "rejected" : "transport";
 						return Effect.flatMap(currentTraceId, (traceId) =>
 							Effect.fail(
-								new FetcherError(
+								createFetcherError(
 									plan.scrub(described ?? (error instanceof Error ? error.message : String(error))),
 									safeUrl,
 									undefined,
@@ -444,7 +460,7 @@ const withTimeout = <A, E, R>(
 	url: string,
 	attempt: number,
 	received: () => ReceivedHead,
-): Effect.Effect<A, FetcherError | E, R> =>
+): Effect.Effect<A, FetcherFailure | E, R> =>
 	timeout === Number.POSITIVE_INFINITY
 		? eff
 		: Effect.timeoutOrElse(eff, {
@@ -459,7 +475,7 @@ const withTimeout = <A, E, R>(
 						const head = received();
 						yield* Effect.annotateCurrentSpan({ "resq.http.timeout": true });
 						return yield* Effect.fail(
-							new FetcherError("Request timed out", url, head.status, undefined, attempt, {
+							createFetcherError("Request timed out", url, head.status, undefined, attempt, {
 								traceId,
 								retryAfterMs: head.retryAfterMs,
 								kind: "timeout",

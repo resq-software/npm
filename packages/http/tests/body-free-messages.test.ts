@@ -23,13 +23,14 @@
 // body-free copy, leaving the client's own object as it was.
 
 import { Cause, Duration, Effect, Exit, Fiber, Layer, Schema } from "effect";
-import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientResponse, UrlParams } from "effect/http";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import {
 	asHttpClient,
 	FetcherError,
 	type FetcherOptions,
+	FetcherStatusError,
 	FetcherValidationError,
 	fetcher,
 	type RequestBody,
@@ -670,6 +671,140 @@ describe("body-free errors: errors a custom client raises", () => {
 		expect(copied).toBeInstanceOf(FetcherError);
 		expect(copied instanceof FetcherError && copied.message).toBe("HTTP 503");
 		expect(copied instanceof FetcherError && copied.cause).toBeUndefined();
+	});
+
+	it("keeps a failure reached twice without a loop, as one copy", async () => {
+		const last = new FetcherStatusError(`HTTP 503: ${SECRET}`, TARGET, 503, undefined, 2);
+		const wrapper = new FetcherError(`HTTP 502: ${SECRET}`, TARGET, 502, undefined, 2, {
+			kind: "status",
+			cause: last,
+		});
+		const deadline = new FetcherError("Request exceeded deadline", TARGET, 503, undefined, 2, {
+			kind: "deadline",
+			deadlineMs: 500,
+			cause: wrapper,
+			lastFailure: last,
+		});
+
+		const error = await fetcherFailure(raising(deadline), {});
+
+		const copiedWrapper = error.cause;
+		expect(copiedWrapper).toBeInstanceOf(FetcherError);
+		expect(copiedWrapper instanceof FetcherError && copiedWrapper.message).toBe("HTTP 502");
+		const copiedLast = error.lastFailure;
+		expect(copiedLast).toBeInstanceOf(FetcherError);
+		expect(copiedLast?.message).toBe("HTTP 503");
+		expect(copiedLast).not.toBe(last);
+		expect(copiedWrapper instanceof FetcherError && copiedWrapper.cause).toBe(copiedLast);
+		expect(JSON.stringify(error)).not.toContain(SECRET);
+		expect(deadline.lastFailure).toBe(last);
+		expect(wrapper.cause).toBe(last);
+	});
+
+	it("cuts a lastFailure that loops back", async () => {
+		const first = new FetcherStatusError(`HTTP 503: ${SECRET}`, TARGET, 503, undefined, 1);
+		const second = new FetcherError("Request exceeded deadline", TARGET, 503, undefined, 1, {
+			kind: "deadline",
+			cause: first,
+			lastFailure: first,
+		});
+		Object.defineProperty(first, "lastFailure", {
+			value: second,
+			configurable: true,
+			writable: true,
+		});
+
+		const error = await fetcherFailure(raising(second), {});
+
+		const copied = error.lastFailure;
+		expect(copied).toBeInstanceOf(FetcherError);
+		expect(copied?.message).toBe("HTTP 503");
+		expect(error.cause).toBe(copied);
+		expect(copied?.lastFailure).toBeUndefined();
+	});
+});
+
+describe("body-free errors: the URLs of errors a custom client raises", () => {
+	const HIDDEN = "hidden-ref-value";
+	const REDACTING: FetcherOptions<unknown> = { redactedQueryParams: ["tenant_ref"] };
+
+	// A nested call made in this call's send step inherits the names this call
+	// redacts (its fiber's `UrlParams.CurrentRedactedNames`); one that resets them,
+	// or an error built elsewhere, does not, and is redacted on the way out.
+	it("redacts a nested call's URL as this call redacts its own, through asHttpClient", async () => {
+		const upstream = HttpClient.make((req) =>
+			respond(JSON.stringify({ wrong: 1 }), { status: 200, headers: JSON_HEADERS })(req),
+		);
+		let nested: unknown;
+		const client = asHttpClient(
+			HttpClient.transform(upstream, () =>
+				fetcher(`https://inner.test/x?tenant_ref=${HIDDEN}&keep=1`, "GET", {
+					schema: NAMED,
+				}).pipe(
+					Effect.tapError((error) =>
+						Effect.sync(() => {
+							nested = error;
+						}),
+					),
+					Effect.provideService(HttpClient.HttpClient, upstream),
+					Effect.provideService(UrlParams.CurrentRedactedNames, []),
+					Effect.flatMap(() => Effect.die("the nested call should fail")),
+				),
+			),
+		);
+
+		const error = failureOf(await exitOn(client, REDACTING));
+
+		expect(error).toBeInstanceOf(FetcherValidationError);
+		expect(error.url).toContain("keep=1");
+		expect(error.url).not.toContain(HIDDEN);
+		expect(JSON.stringify(error)).not.toContain(HIDDEN);
+		// The nested call redacts only what it was told to: its own error keeps the value.
+		expect(nested instanceof FetcherError && nested.url).toContain(HIDDEN);
+	});
+
+	it("redacts the url, location and message of the error and of each FetcherError it nests", async () => {
+		const cause = new FetcherStatusError(
+			"HTTP 503",
+			`https://inner.test/a?tenant_ref=${HIDDEN}`,
+			503,
+			undefined,
+			1,
+		);
+		const location = `https://elsewhere.test/b?tenant_ref=${HIDDEN}&keep=1`;
+		const inner = new FetcherError(
+			`Redirect to ${location} refused`,
+			`https://inner.test/c?tenant_ref=${HIDDEN}`,
+			302,
+			undefined,
+			1,
+			{ kind: "rejected", reason: "redirect-refused", location, cause },
+		);
+
+		const error = await fetcherFailure(raising(inner), REDACTING);
+
+		expect(error.kind).toBe("rejected");
+		expect(error.url).not.toContain(HIDDEN);
+		expect(error.location).toContain("keep=1");
+		expect(error.location).not.toContain(HIDDEN);
+		expect(error.message).toContain("https://elsewhere.test/b?");
+		expect(error.message).not.toContain(HIDDEN);
+		const copiedCause = error.cause;
+		expect(copiedCause).toBeInstanceOf(FetcherStatusError);
+		expect(copiedCause instanceof FetcherError && copiedCause.url).not.toContain(HIDDEN);
+		expect(JSON.stringify(error)).not.toContain(HIDDEN);
+		expect(inner.url).toContain(HIDDEN);
+		expect(inner.location).toContain(HIDDEN);
+		expect(cause.url).toContain(HIDDEN);
+	});
+
+	it("leaves a URL this call has no reason to redact as it is", async () => {
+		const url = "https://inner.test/d?tenant_ref=visible&keep=1";
+		const inner = new FetcherStatusError("HTTP 503", url, 503, undefined, 1);
+
+		const error = await fetcherFailure(raising(inner), {});
+
+		expect(error.url).toBe(url);
 	});
 });
 

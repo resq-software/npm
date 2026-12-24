@@ -25,7 +25,12 @@
 
 import { Effect } from "effect";
 import { UrlParams } from "effect/http";
-import { asBodyFree, FetcherError, type FetcherErrorReason } from "./errors.js";
+import {
+	asBodyFree,
+	createFetcherError,
+	type FetcherErrorReason,
+	type FetcherFailure,
+} from "./errors.js";
 import { findInvalidIdempotencyKey, resolveIdempotencyKey } from "./idempotency.js";
 import { runObserver } from "./hooks.js";
 import { DEFAULT_REDACTED_QUERY_PARAMS, redactUrlWithPatterns } from "./observability.js";
@@ -147,7 +152,7 @@ export type Preflight =
 	  }
 	| {
 			readonly _tag: "Rejected";
-			readonly error: FetcherError;
+			readonly error: FetcherFailure;
 	  };
 
 //#endregion
@@ -227,7 +232,7 @@ export const rejectCall = (
  * A rejection as pre-flight reports it: the error serialises as its
  * `toSafeJSON()`, before `onError` sees it.
  */
-const asRejection = (error: FetcherError): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
+const asRejection = (error: FetcherFailure): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
 	_tag: "Rejected",
 	error: asBodyFree(error),
 });
@@ -467,10 +472,10 @@ export const checkHostPolicies = (
  * @internal
  */
 export const failPreflight = (
-	error: FetcherError,
+	error: FetcherFailure,
 	onError: ((error: unknown) => void) | undefined,
 	asHook: { readonly record: boolean },
-): Effect.Effect<never, FetcherError> => {
+): Effect.Effect<never, FetcherFailure> => {
 	const notify =
 		typeof onError === "function"
 			? runObserver("onError", () => onError(error), { record: asHook.record })
@@ -489,7 +494,7 @@ const rejectPreflight = (
 	cause?: unknown,
 ): Extract<Preflight, { readonly _tag: "Rejected" }> => ({
 	_tag: "Rejected",
-	error: new FetcherError(message, url, undefined, undefined, 1, {
+	error: createFetcherError(message, url, undefined, undefined, 1, {
 		kind: "rejected",
 		reason,
 		...(cause === undefined ? {} : { cause }),

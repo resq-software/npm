@@ -18,8 +18,7 @@
 /**
  * @fileoverview Bounds and cleans upstream response text before it goes into a
  * fetcher error. A response is untrusted and its body can be any size, so the
- * body text kept on an error (`bodyExcerpt`, `responseData.responseText`) is
- * capped, and that excerpt and any header value a message quotes get control
+ * body text kept on an error (`bodyExcerpt`) is capped, and that excerpt and any header value a message quotes get control
  * and bidirectional-override characters replaced so a response cannot forge or
  * reorder log lines. No message quotes the body. Request URLs a message embeds
  * are redacted.

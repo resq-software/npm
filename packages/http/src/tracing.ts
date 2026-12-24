@@ -31,7 +31,7 @@ import {
 	HttpClientRequest,
 	HttpTraceContext,
 } from "effect/http";
-import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { type FetcherFailure, FetcherValidationError } from "./errors.js";
 
 /**
  * How far {@link currentTraceId} walks up past no-op spans before giving up. A
@@ -240,19 +240,19 @@ class SpanFailure extends Error {
 	}
 }
 
-const describeSpanFailure = (error: FetcherError | FetcherValidationError): string =>
-	isFetcherError(error)
-		? error.status !== undefined
+const describeSpanFailure = (error: FetcherFailure): string =>
+	error instanceof FetcherValidationError
+		? "response validation failed"
+		: error.status !== undefined
 			? `HTTP ${error.status}`
-			: "request failed"
-		: "response validation failed";
+			: "request failed";
 
 /**
  * The phrase for a failed call: the typed failure's, or a fixed one when the
  * cause holds only defects (a throwing `onError` or `retryOn`, whose exception
  * can quote the upstream body).
  */
-const describeSpanCause = (cause: Cause.Cause<FetcherError | FetcherValidationError>): string => {
+const describeSpanCause = (cause: Cause.Cause<FetcherFailure>): string => {
 	const typed = Cause.findError(cause);
 	return Result.isSuccess(typed) ? describeSpanFailure(typed.success) : "request failed";
 };
@@ -282,7 +282,7 @@ const replay = <A, E>(outcome: Exit.Exit<A, E>): Effect.Effect<A, E> =>
  */
 export const withSanitizedSpan =
 	(name: string, options: Tracer.SpanOptionsNoTrace) =>
-	<A, E extends FetcherError | FetcherValidationError, R>(
+	<A, E extends FetcherFailure, R>(
 		eff: Effect.Effect<A, E, R>,
 	): Effect.Effect<A, E, Exclude<R, Tracer.ParentSpan>> =>
 		Effect.suspend(() => {

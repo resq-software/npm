@@ -25,7 +25,7 @@
 
 import type { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
-import type { FetcherError, FetcherValidationError } from "./errors.js";
+import type { FetcherFailure } from "./errors.js";
 import { dataOf, type ResponseEffect, runRequest } from "./run-fetch.js";
 import type {
 	FetcherRequest,
@@ -42,19 +42,15 @@ export function request<R extends TypedResponseType, _Mode extends ModeFromOptio
 		readonly responseType: R;
 		readonly schema?: undefined;
 	},
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function request<T = unknown>(
 	init: FetcherRequest<T>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	init: FetcherRequest<Schema.Schema.Type<S>> & { schema: S },
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue a request described by one options object: `url`, `method` (default
@@ -89,7 +85,7 @@ export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
  */
 export function request<T = unknown>(
 	init: FetcherRequest<T>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runRequest<T>(init, undefined, false));
 }
 

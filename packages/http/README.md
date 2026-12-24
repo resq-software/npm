@@ -60,7 +60,7 @@ Core HTTP function. All convenience methods delegate to this.
 | `params` | `QueryParams` | -- | Query parameters |
 | `body` | `RequestBody` (`RawBody` with `bodyType: "raw"`, `UrlEncodedBody` with `"urlencoded"`) | -- | Request body, for any method but GET and HEAD (see [Request bodies](#request-bodies)) |
 
-Returns `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`.
+Returns `Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>` (see [Error Types](#error-types)).
 
 URL resolution: absolute URLs are used as-is; relative paths are joined to `options.baseUrl` or, by default, to `VITE_SITE_URL`, `SITE_URL`, or `http://localhost:5173` (no prefix in a browser or web worker, where the transport resolves relative paths against `location`). `params` are appended to the query string: before any `#fragment`, and joined with `&` when the URL already has a query (`/items?sort=asc` + `{ page: 2 }` → `/items?sort=asc&page=2`).
 
@@ -83,7 +83,7 @@ Each run reads every option once, before it calls a `baseUrl` function (an inval
 | `deadline` | `number` | -- | Optional end-to-end deadline in ms spanning all retries and backoff waits |
 | `respectRetryAfter` | `boolean` | `true` | Honours `Retry-After` headers (seconds or HTTP-date) on every status the built-in rule retries (`DEFAULT_RETRY_STATUSES`) |
 | `maxRetryAfter` | `number` | `60000` | Longest `Retry-After` (ms) that is waited out; a longer one fails fast instead of sleeping |
-| `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in `bodyExcerpt` and in `responseData.responseText` of an unparseable 2xx body; no `message` holds body text (`Infinity` keeps all) |
+| `maxErrorBodyChars` | `number` | `2000` | Most characters of an upstream body kept in `bodyExcerpt`; no `message` holds body text (`Infinity` keeps all) |
 | `maxResponseBytes` | `number` | 10 MiB | Most bytes of a `2xx` body read (`Infinity` for no limit); a larger body is cancelled and fails as `too-large` (see [Response size limits](#response-size-limits)) |
 | `maxErrorBodyBytes` | `number` | 64 KiB | Most bytes of a non-2xx body read for the error (`Infinity` reads it all); the rest is cancelled and the call still fails as the status (see [Response size limits](#response-size-limits)) |
 | `redactedQueryParams` | `readonly (string \| RegExp)[]` | -- | Extra query/fragment parameter names (strings: exact, case-insensitive) or patterns redacted in errors and span attributes, on top of the defaults. Anything but an array of names and `RegExp`s fails the call as `invalid-option`, before anything is sent. Each `RegExp` is copied from its source and flags, so one that only looks like a `RegExp` (a `Proxy`) is refused, and one whose `exec` was replaced matches as a plain `RegExp` |
@@ -392,7 +392,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
 - **Circuit breakers belong around the call.** A client-level breaker sees only the response headers, so a body that stalls never counts against it. Wrap the whole call in `breaker.execute` from `effect/persistence` (experimental in Effect 4.2) with a classifier over the fetcher's errors:
 
   ```ts
-  import { type FetcherError, type FetcherValidationError, get } from "@resq-systems/http";
+  import { type FetcherFailure, get } from "@resq-systems/http";
   import { Cause, Effect, Exit, Option } from "effect";
   import { CircuitBreaker } from "effect/persistence";
 
@@ -400,7 +400,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
   // send (`rejected`), client-side refusals and errors, and interruptions. A
   // combinator's refusal is told apart only from a client provided through
   // `provideHttpClient` or `asHttpClient` (above).
-  const isOutage = (error: FetcherError | FetcherValidationError): boolean => {
+  const isOutage = (error: FetcherFailure): boolean => {
     switch (error.kind) {
       case "timeout":
       case "deadline":
@@ -436,7 +436,7 @@ The fetcher runs on whatever `HttpClient` you provide, so Effect's client combin
 
 ### Convenience Methods
 
-All return `Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>`; each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)). To share options across calls, make a client with `makeFetcher` (see [Clients with defaults](#clients-with-defaults-makefetcher)).
+All return `Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>`; each has a `*Response` twin (`getResponse`, ..., `headResponse`) that resolves to the response with its metadata (see [Response metadata](#response-metadata)). To share options across calls, make a client with `makeFetcher` (see [Clients with defaults](#clients-with-defaults-makefetcher)).
 
 | Function | Signature |
 |----------|-----------|
@@ -612,35 +612,55 @@ const ApiUser = createApiResponseSchema(UserSchema);
 
 ### Error Types
 
-Both error classes carry a literal `_tag` discriminant (`"FetcherError"` / `"FetcherValidationError"`) so callers can handle them with `Effect.catchTag` and `Effect.catchTags`, and a `kind` that says what failed, so one `switch` handles both.
+Every failure is a `FetcherError`, and the fetcher reports one subclass per kind of failure, each with its own `_tag` for `Effect.catchTag` and `Effect.catchTags`. A call's error type is `FetcherFailure`, the union of the nine:
 
-#### `FetcherError`
+```ts
+import { get } from "@resq-systems/http";
+import { Effect } from "effect";
 
-Thrown for every failure other than a schema rejection. Tell them apart by `kind`, and for `rejected` and `transport` failures by `reason`; message text is not a stable interface.
+const user = get<User>("/users/1").pipe(
+  Effect.catchTag("FetcherStatusError", (error) =>
+    error.status === 404 ? Effect.succeed(undefined) : Effect.fail(error),
+  ),
+  Effect.catchTags({
+    FetcherTimeoutError: () => Effect.succeed(undefined),
+    FetcherValidationError: (error) => Effect.die(new Error(`bad user: ${error.issues.length} issues`)),
+  }),
+);
+```
 
-| `kind` | When | `reason` | Retried by default |
-|---|---|---|---|
-| `status` | a non-2xx response | -- | only `408`, `429`, `500`, `502`, `503` and `504` (`DEFAULT_RETRY_STATUSES`) |
-| `timeout` | an attempt's `timeout` elapsed; `status` is set when a non-2xx response's body stalled | -- | with no status, or a status in `DEFAULT_RETRY_STATUSES` |
-| `deadline` | the call's `deadline` elapsed | -- | no (it ends the call) |
-| `transport` | the request or its body did not complete | `network` (Effect's `TransportError`), `body-read` (a `2xx` body could not be read) | yes |
-| `parse` | a `2xx` body arrived and is not valid JSON | -- | no |
-| `too-large` | a `2xx` body went over `maxResponseBytes`; see `limit`, `received` and `source` | -- | never, and `retryOn` is not asked |
-| `aborted` | the call's `signal` fired; the signal's `reason` is on `abortReason` | -- | never, and `retryOn` is not asked |
-| `rejected` | refused before a send, while waiting to send, at a redirect hop, or by the client itself (`client-error`: anything else the `HttpClient` failed with, such as a combinator's error; `circuit-open` and `rate-limited`: what a client provided through `asHttpClient` or `provideHttpClient` refused, see [Composing with Effect](#composing-with-effect)) | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `concurrency-limited` (see [Per-origin limit](#per-origin-limit)), `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit`, `body-not-allowed`, `client-error`, `circuit-open`, `rate-limited` | never, and `retryOn` is not asked |
+| Class and `_tag` | `kind` | When | `reason` | Retried by default |
+|---|---|---|---|---|
+| `FetcherStatusError` | `status` | a non-2xx response | -- | only `408`, `429`, `500`, `502`, `503` and `504` (`DEFAULT_RETRY_STATUSES`) |
+| `FetcherTimeoutError` | `timeout` | an attempt's `timeout` elapsed; `status` is set when a non-2xx response's body stalled | -- | with no status, or a status in `DEFAULT_RETRY_STATUSES` |
+| `FetcherDeadlineError` | `deadline` | the call's `deadline` elapsed; `lastFailure` is the last attempt's failure | -- | no (it ends the call) |
+| `FetcherTransportError` | `transport` | the request or its body did not complete | `network` (Effect's `TransportError`), `body-read` (a `2xx` body could not be read) | yes |
+| `FetcherParseError` | `parse` | a `2xx` body arrived and is not valid JSON; the body is on `bodyExcerpt` | -- | no |
+| `FetcherTooLargeError` | `too-large` | a `2xx` body went over `maxResponseBytes`; see `limit`, `received` and `source` | -- | never, and `retryOn` is not asked |
+| `FetcherAbortedError` | `aborted` | the call's `signal` fired; the signal's `reason` is on `abortReason` | -- | never, and `retryOn` is not asked |
+| `FetcherRejectedError` | `rejected` | refused before a send, while waiting to send, at a redirect hop, or by the client itself (`client-error`: anything else the `HttpClient` failed with, such as a combinator's error; `circuit-open` and `rate-limited`: what a client provided through `asHttpClient` or `provideHttpClient` refused, see [Composing with Effect](#composing-with-effect)) | `invalid-option`, `invalid-url`, `invalid-base-url`, `host-blocked`, `host-not-allowed`, `scheme-not-allowed`, `body-encoding`, `body-type-mismatch`, `concurrency-limited` (see [Per-origin limit](#per-origin-limit)), `redirect-refused`, `redirect-unfollowable`, `redirect-invalid-location`, `redirect-limit`, `body-not-allowed`, `client-error`, `circuit-open`, `rate-limited` | never, and `retryOn` is not asked |
+| `FetcherValidationError` | `validation` | the schema rejected a `2xx` body (see [below](#fetchervalidationerror)) | -- | no |
 
 More reasons may be added in minor releases. The last column is the built-in rule (see [Retry Behavior](#retry-behavior)), which `retryOn` replaces where the column does not say otherwise. For a `POST` or `PATCH`, a failure the column retries is retried only when every request the attempt sent carried an `Idempotency-Key` (see [Idempotency keys](#idempotency-keys)); otherwise `retryOn` is told `retryableByDefault: false`.
 
-A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fetcher, say) reaches you as a body-free copy, and the built-in rule classifies it by its own `kind`: a nested `deadline` or `rejected` failure is not retried. An error you construct without a `kind` gets the default above, so it is retried or not by its status.
+- **`instanceof FetcherError` and `isFetcherError(value)` match every class**, `FetcherValidationError` included; `kind` names the class too, so one `switch` on `kind` covers them all. `isFetcherError` never throws, even for a revoked `Proxy`. Message text is not a stable interface.
+- **`FetcherFailure`** is the union of the nine classes and **`FetcherRequestFailure`** the eight other than `FetcherValidationError`. `FetcherErrorTag` lists every `_tag`.
+- **The tags are prefixed with `Fetcher`** so that `Effect.catchTag("FetcherTimeoutError")` never catches Effect's own `TimeoutError` (what `Effect.timeout` fails with) in the same pipeline.
+- **A `FetcherError` built with the base class keeps `_tag: "FetcherError"`.** The fetcher never reports one: a `FetcherError` a custom `HttpClient` raises itself (one that calls the fetcher, say) reaches you as a body-free copy of the class for its `kind` (a `FetcherValidationError` stays one), and the built-in rule classifies it by that `kind`: a nested `deadline` or `rejected` failure is not retried. An error you construct without a `kind` gets the default below, so it is retried or not by its status. A subclass you construct directly always has its own `kind`.
+
+#### Properties
+
+Every class has these properties; each is set only on the kinds its description names.
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `_tag` | `"FetcherError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
+| `_tag` | `FetcherErrorTag` | The class's name, for `Effect.catchTag` / `Effect.catchTags` |
 | `message` | `string` | Error description, without the response body: `HTTP 503` for a status failure, `Response is not valid JSON (status 200, content-type text/html)` for a parse failure. The body stays on `bodyExcerpt` and `responseData` (see [Logging errors](#logging-errors)) |
 | `url` | `string` | The **redacted** request URL: userinfo, sensitive query values and sensitive fragment values are replaced with `REDACTED`. The real URL is only ever sent on the wire |
 | `status` | `number?` | HTTP status code (on a deadline error: the last failed attempt's status) |
-| `responseData` | `unknown?` | Response body if available: parsed JSON, or `{ originalError, responseText }` for an unparseable 2xx body (`responseText` capped at `maxErrorBodyChars`). **May contain sensitive upstream data and is not redacted** |
-| `cause` | `unknown?` | On a deadline error, the last attempt's failure; on a request-body serialisation failure, the serialisation error |
+| `responseData` | `unknown?` | On a status failure, the body parsed as JSON, when it is JSON and was read whole (`bodyExcerpt` holds it as text either way). On a validation failure, the value the schema rejected. A parse failure has none (its body is on `bodyExcerpt`). **May contain sensitive upstream data and is not redacted** |
+| `cause` | `unknown?` | On a deadline error, the last attempt's failure (as `lastFailure`); on a request-body serialisation failure, the serialisation error |
+| `lastFailure` | `FetcherFailure?` | On a deadline error, the last attempt's failure, as its own class; absent when the deadline ended the first attempt |
 | `attempt` | `number?` | Attempt number, from `1`. Pre-flight and body-encoding failures report `1` |
 | `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
 | `retryAfterMs` | `number?` | Parsed `Retry-After` delay in ms on a response whose status is in `DEFAULT_RETRY_STATUSES` |
@@ -660,24 +680,18 @@ A `FetcherError` that a custom `HttpClient` raises itself (one that calls the fe
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `toSafeJSON()` | `FetcherErrorSafeJSON` | The failure without body text, for logging (see [Logging errors](#logging-errors)) |
-| `toString()` | `string` | One line with the message, URL, status, attempt and trace ID. The message never quotes the body |
+| `toString()` | `string` | One line with the class name, message, URL, status, attempt and trace ID. The message never quotes the body |
 
 #### `FetcherValidationError`
 
-Thrown when response data fails schema validation.
+A `FetcherError` subclass, reported when response data fails schema validation. It has the properties above (`kind` is always `validation`, `status` is absent) and these:
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `_tag` | `"FetcherValidationError"` | Discriminant for `Effect.catchTag` / `Effect.catchTags` |
-| `kind` | `"validation"` | Always `validation`, so a `switch` on `kind` covers both classes |
-| `message` | `string` | Error description |
-| `url` | `string` | Request URL (redacted) |
 | `issues` | `readonly ValidationIssue[]` | What the schema rejected, safe to log (see [Validation issues](#validation-issues)) |
 | `issuesTruncated` | `boolean` | Whether `issues` stopped at a limit and left part of the schema's report out |
-| `problems` | `string` | Effect's own text for the failure. It can quote keys from the body and custom filter messages, so log `issues` instead. Capped at 8,192 characters with `validation: { errors: "all" }` |
-| `responseData` | `unknown` | Raw response data |
-| `attempt` | `number?` | Retry attempt number |
-| `traceId` | `string?` | Active Effect span trace ID, or upstream `traceparent` trace ID |
+| `problems` | `string` | **Deprecated**: Effect's own text for the failure. It can quote keys from the body and custom filter messages, so log `issues` instead. Capped at 8,192 characters with `validation: { errors: "all" }` |
+| `responseData` | `unknown` | The decoded value the schema rejected |
 
 `toSafeJSON()` returns a `FetcherValidationErrorSafeJSON`: the failure with `issues` and `issuesTruncated`, and without `problems` or `responseData`.
 
@@ -720,7 +734,7 @@ A `status` failure keeps a short list of the response's headers, so a conditiona
 // `cached` holds the users and the `etag` read last time.
 const fresh = getResponse<User[]>("/users", { headers: { "if-none-match": cached.etag } }).pipe(
   Effect.map((response) => ({ users: response.data, etag: response.headers.etag ?? cached.etag })),
-  Effect.catchTag("FetcherError", (error) =>
+  Effect.catchTag("FetcherStatusError", (error) =>
     error.status === 304
       ? Effect.succeed({ users: cached.users, etag: error.headers?.etag ?? cached.etag })
       : Effect.fail(error),
@@ -742,7 +756,9 @@ An error's `responseData` and `bodyExcerpt`, and a validation error's `problems`
 - **Messages name what happened.** A non-2xx response's message is `HTTP 503` (a `429` included), and a `2xx` body that is not JSON gives `Response is not valid JSON (status 200, content-type text/html)`. Every error's `message` is then the one its `toSafeJSON()` reports, so `String(error)`, the stack and `Cause.pretty` hold no body text either, a deadline error's cause included.
 - **Errors serialise as `toSafeJSON()`.** `JSON.stringify(error)` gives what `toSafeJSON()` returns, without `responseData`, `bodyExcerpt` or a validation error's `problems`. That holds for the call's own failure and for every error handed to a hook. The `toJSON` that does it is an own property that is not enumerable, so `Object.keys` and spreads do not see it, and it is not part of the class's type.
 - **The body stays where you read it on purpose:** `responseData` (the parsed body, or the value a schema rejected), `bodyExcerpt`, and a validation error's `problems` (Effect's text, which can quote values). Anything that lists an error's fields instead of calling `toJSON`, such as Node's `util.inspect` (which `console` printing uses), still shows them, so log `JSON.stringify(error)` or `toSafeJSON()`.
-- **A `FetcherError` a custom client raises** (from a nested call, or one it builds itself) is handed on as a body-free copy built the same way, a `FetcherError` in its `cause` chain included, rather than as the client's own object. The client's object is left as it was, even when frozen. Any other `cause` it carries is kept as it is.
+- **A `FetcherError` a custom client raises** (from a nested call, or one it builds itself) is handed on as a body-free copy built the same way, as the class for its `kind`, a `FetcherError` in its `cause` or `lastFailure` included, rather than as the client's own object. A failure the chain reaches twice is copied once, and a chain that loops back is cut there. The client's object is left as it was, even when frozen. Any other `cause` it carries is kept as it is.
+  - **Its URLs are redacted as this call redacts its own.** The copy's `url`, `location` and the URLs its message quotes go through this call's `redactedQueryParams` (and the defaults), whatever the call that built it redacted, nested copies included. A nested fetcher call made inside the client's send step already inherits those names; an error built by hand, or by a call that resets them, is redacted on the way out.
+  - **The retry rule and the retry budget read its `kind`**, as for this call's own failures: a nested `status` `503` is retried, a nested `deadline` or `rejected` failure is final. A `FetcherValidationError` the client raises is one too: not retried by default, offered to `retryOn`, and counted as an answer by a shared `retryBudget`, as this call's own schema failure is. In 3.x, where it was not a `FetcherError`, it became a `rejected` failure.
 - Errors you build yourself are never changed.
 
 Log `toSafeJSON()` (or `JSON.stringify(error)`, which gives the same object). It returns a new plain object with no body text:
@@ -753,7 +769,7 @@ program.pipe(
 );
 ```
 
-- A `FetcherError` gives `_tag`, `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received`, `source` and `location` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause`, `abortReason` and `headers` are left out.
+- A `FetcherError` gives `_tag` (its class's name), `kind`, `message`, the redacted `url`, and whichever of `status`, `attempt`, `traceId`, `retryAfterMs`, `reason`, `timeoutMs`, `deadlineMs`, `contentType`, `limit`, `received`, `source` and `location` it has. The `message` of a `status` failure becomes `HTTP <status>`, and that of a `parse` failure becomes `Response is not valid JSON (status <status>, content-type <type>)`. Every other kind keeps its message, which the fetcher builds without body text. `responseData`, `bodyExcerpt`, `cause`, `lastFailure`, `abortReason` and `headers` are left out.
 - A `FetcherValidationError` gives `_tag`, `kind`, the fixed message `Response validation failed`, the redacted `url`, `attempt`, `traceId`, `issues` and `issuesTruncated`.
 - Fields an error does not have are left out rather than set to `undefined`.
 - A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.

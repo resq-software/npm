@@ -28,7 +28,13 @@ import { Clock, Effect } from "effect";
 import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/http";
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
-import { asBodyFree, FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import {
+	asBodyFree,
+	createFetcherError,
+	type FetcherFailure,
+	FetcherValidationError,
+	isFetcherError,
+} from "./errors.js";
 import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { BOUNDED_DEFAULTS } from "./options.js";
@@ -85,11 +91,7 @@ export const executeFetch = <T>(
 	body: CallBody,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 	progress?: CallProgress,
-): Effect.Effect<
-	FetcherResponse<T>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
-> => {
+): Effect.Effect<FetcherResponse<T>, FetcherFailure, HttpClient.HttpClient> => {
 	// The numeric options come from pre-flight's snapshot, read once and validated
 	// there, never from `options` again.
 	const {
@@ -196,7 +198,7 @@ export const executeFetch = <T>(
 				const traceId = yield* currentTraceId;
 				return yield* failPreflight(
 					finish(
-						new FetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
+						createFetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
 							traceId,
 							kind: "rejected",
 							reason: encoded.reason,
@@ -274,11 +276,15 @@ export const executeFetch = <T>(
 						"resq.http.deadline_exceeded": true,
 						"resq.http.deadline_ms": deadline,
 					});
+					// A schema rejection lends the deadline error nothing but `lastFailure`:
+					// its `responseData` is the decoded body, not a response's.
 					const last =
-						lastFailure !== undefined && isFetcherError(lastFailure) ? lastFailure : undefined;
+						lastFailure === undefined || lastFailure instanceof FetcherValidationError
+							? undefined
+							: lastFailure;
 					return yield* Effect.fail(
 						finish(
-							new FetcherError(
+							createFetcherError(
 								"Request exceeded deadline",
 								safeUrl,
 								last?.status,
@@ -290,6 +296,7 @@ export const executeFetch = <T>(
 									bodyExcerpt: last?.bodyExcerpt,
 									headers: last?.headers,
 									cause: lastFailure,
+									lastFailure,
 									kind: "deadline",
 									deadlineMs: deadline,
 								},
@@ -311,7 +318,7 @@ export const executeFetch = <T>(
 									yield* Effect.annotateCurrentSpan({ "resq.http.aborted": true });
 									return yield* Effect.fail(
 										finish(
-											new FetcherError(
+											createFetcherError(
 												"Request aborted",
 												safeUrl,
 												undefined,
@@ -352,7 +359,7 @@ export const executeFetch = <T>(
 											Effect.fail(
 												new OriginRefusal(
 													finish(
-														new FetcherError(
+														createFetcherError(
 															`Too many calls for this origin: originLimit allows ${originLimit.concurrency} at a time and ${originLimit.maxQueue} waiting`,
 															safeUrl,
 															undefined,

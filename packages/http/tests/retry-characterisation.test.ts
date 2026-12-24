@@ -151,7 +151,7 @@ interface Scenario {
 	/** Requests to the original URL, per mode (redirect hops are not counted). */
 	readonly attempts: Readonly<Record<RetryMode, number>>;
 	readonly error: {
-		readonly name: "FetcherError" | "FetcherValidationError";
+		readonly name: Exclude<FetcherErrorTag, "FetcherError">;
 		readonly kind: FetcherErrorKind | "validation";
 		readonly reason?: FetcherErrorReason;
 		readonly status: number | undefined;
@@ -175,7 +175,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: status(500),
 		attempts: RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherStatusError",
 			kind: "status",
 			status: 500,
 			message: /^HTTP 500$/,
@@ -186,7 +186,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		name: "503",
 		handler: status(503),
 		attempts: RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 503, message: /^HTTP 503/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 503, message: /^HTTP 503/ },
 		retryableByDefault: true,
 	},
 	{
@@ -194,7 +194,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: status(429),
 		attempts: RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherStatusError",
 			kind: "status",
 			status: 429,
 			message: /^HTTP 429$/,
@@ -205,35 +205,35 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		name: "404",
 		handler: status(404),
 		attempts: NOT_RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 404, message: /^HTTP 404/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 404, message: /^HTTP 404/ },
 		retryableByDefault: false,
 	},
 	{
 		name: "400",
 		handler: status(400),
 		attempts: NOT_RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 400, message: /^HTTP 400/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 400, message: /^HTTP 400/ },
 		retryableByDefault: false,
 	},
 	{
 		name: "408",
 		handler: status(408),
 		attempts: RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 408, message: /^HTTP 408$/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 408, message: /^HTTP 408$/ },
 		retryableByDefault: true,
 	},
 	{
 		name: "501, a 5xx left out of DEFAULT_RETRY_STATUSES",
 		handler: status(501),
 		attempts: NOT_RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 501, message: /^HTTP 501$/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 501, message: /^HTTP 501$/ },
 		retryableByDefault: false,
 	},
 	{
 		name: "304",
 		handler: status(304),
 		attempts: NOT_RETRIED,
-		error: { name: "FetcherError", kind: "status", status: 304, message: /^HTTP 304/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 304, message: /^HTTP 304/ },
 		retryableByDefault: false,
 	},
 	{
@@ -241,7 +241,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: status(503, { "retry-after": "120" }),
 		options: { maxRetryAfter: 1_000 },
 		attempts: FINAL,
-		error: { name: "FetcherError", kind: "status", status: 503, message: /^HTTP 503/ },
+		error: { name: "FetcherStatusError", kind: "status", status: 503, message: /^HTTP 503/ },
 		retryableByDefault: true,
 	},
 	{
@@ -250,7 +250,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 			respond(req, "<html>", { status: 200, headers: { "content-type": "text/html" } }),
 		attempts: NOT_RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherParseError",
 			kind: "parse",
 			status: 200,
 			message: /^Response is not valid JSON \(status 200, content-type text\/html\)$/,
@@ -262,7 +262,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: transportFailure,
 		attempts: RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherTransportError",
 			kind: "transport",
 			reason: "network",
 			status: undefined,
@@ -275,7 +275,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: foreignFailure,
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "client-error",
 			status: undefined,
@@ -289,7 +289,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { timeout: 30 },
 		attempts: RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherTimeoutError",
 			kind: "timeout",
 			status: undefined,
 			message: /^Request timed out$/,
@@ -302,7 +302,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { timeout: 30 },
 		attempts: RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherTimeoutError",
 			kind: "timeout",
 			status: undefined,
 			message: /^Request timed out$/,
@@ -314,7 +314,12 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: stalledBody(503),
 		options: { timeout: 30 },
 		attempts: RETRIED,
-		error: { name: "FetcherError", kind: "timeout", status: 503, message: /^Request timed out$/ },
+		error: {
+			name: "FetcherTimeoutError",
+			kind: "timeout",
+			status: 503,
+			message: /^Request timed out$/,
+		},
 		retryableByDefault: true,
 	},
 	{
@@ -322,7 +327,12 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: stalledBody(404),
 		options: { timeout: 30 },
 		attempts: NOT_RETRIED,
-		error: { name: "FetcherError", kind: "timeout", status: 404, message: /^Request timed out$/ },
+		error: {
+			name: "FetcherTimeoutError",
+			kind: "timeout",
+			status: 404,
+			message: /^Request timed out$/,
+		},
 		retryableByDefault: false,
 	},
 	{
@@ -349,7 +359,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "redirect-refused",
 			status: undefined,
@@ -363,7 +373,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "redirect-refused",
 			status: undefined,
@@ -377,7 +387,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { ...FOLLOW, maxRedirects: 1 },
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "redirect-limit",
 			status: 302,
@@ -391,7 +401,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "redirect-invalid-location",
 			status: 302,
@@ -405,7 +415,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { blockedHosts: ["api.test"] },
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "host-blocked",
 			status: undefined,
@@ -419,7 +429,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { allowedHosts: ["other.test"] },
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "host-not-allowed",
 			status: undefined,
@@ -433,7 +443,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { timeout: -5 },
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "invalid-option",
 			status: undefined,
@@ -448,7 +458,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		body: cyclic as RequestBody,
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "body-encoding",
 			status: undefined,
@@ -464,7 +474,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { bodyType: "form" },
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "body-type-mismatch",
 			status: undefined,
@@ -478,7 +488,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: status(200),
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "invalid-url",
 			status: undefined,
@@ -493,7 +503,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { baseUrl: "not a url" },
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "invalid-base-url",
 			status: undefined,
@@ -512,7 +522,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		},
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "invalid-base-url",
 			status: undefined,
@@ -528,7 +538,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "scheme-not-allowed",
 			status: undefined,
@@ -543,7 +553,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "scheme-not-allowed",
 			status: undefined,
@@ -558,7 +568,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: NEVER_SENT,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "host-blocked",
 			status: undefined,
@@ -572,7 +582,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: FOLLOW,
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "redirect-unfollowable",
 			status: undefined,
@@ -587,7 +597,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		options: { originHeaders: { [ORIGIN]: { authorization: "Bearer token" } } },
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "redirect-unfollowable",
 			status: 302,
@@ -600,7 +610,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: failingBody,
 		attempts: RETRIED,
 		error: {
-			name: "FetcherError",
+			name: "FetcherTransportError",
 			kind: "transport",
 			reason: "body-read",
 			status: 200,
@@ -613,7 +623,7 @@ const SCENARIOS: ReadonlyArray<Scenario> = [
 		handler: invalidUrlFailure,
 		attempts: FINAL,
 		error: {
-			name: "FetcherError",
+			name: "FetcherRejectedError",
 			kind: "rejected",
 			reason: "client-error",
 			status: undefined,
@@ -696,10 +706,10 @@ describe("retry decision characterisation", () => {
 		it.each(MODES)("ends with the expected error (%s)", async (mode) => {
 			const { error, attempts } = await run(scenario, mode);
 			const expected = scenario.error;
-			expect(error).toBeInstanceOf(
-				expected.name === "FetcherError" ? FetcherError : FetcherValidationError,
-			);
+			expect(error).toBeInstanceOf(FetcherError);
+			expect(error.constructor.name).toBe(expected.name);
 			expect(error.name).toBe(expected.name);
+			expect(error._tag).toBe(expected.name);
 			expect(error.kind).toBe(expected.kind);
 			expect(error instanceof FetcherError ? error.reason : undefined).toBe(expected.reason);
 			expect(error.message).toMatch(expected.message);

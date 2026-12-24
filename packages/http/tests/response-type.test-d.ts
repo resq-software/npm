@@ -28,10 +28,8 @@ import { describe, expectTypeOf, it } from "vitest";
 import {
 	del,
 	delResponse,
-	type FetcherError,
 	type FetcherOptions,
 	type FetcherResponse,
-	type FetcherValidationError,
 	fetcher,
 	get,
 	getResponse,
@@ -47,6 +45,7 @@ import {
 	putResponse,
 	type ResponseData,
 	type ResponseType,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/file";
@@ -55,7 +54,7 @@ interface User {
 	readonly name: string;
 }
 
-type Result<A> = Effect.Effect<A, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+type Result<A> = Effect.Effect<A, FetcherFailure, HttpClient.HttpClient>;
 type Bytes = Uint8Array<ArrayBuffer>;
 
 describe("responseType on the plain verbs", () => {

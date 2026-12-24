@@ -26,13 +26,14 @@
  */
 
 import { Cause, Effect, Exit, Option, Schema } from "effect";
-import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from "effect/http";
+import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { BodyTooLarge, bodyText, decodeText, readBody } from "./body.js";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
 import {
 	asBodyFree,
-	FetcherError,
+	createFetcherError,
 	type FetcherErrorHeaders,
+	type FetcherFailure,
 	FetcherValidationError,
 	parseMessage,
 	statusMessage,
@@ -173,9 +174,8 @@ const parseFailure = (
 	attempt: number,
 	traceId: string | undefined,
 	text: string,
-	cause: unknown,
 	maxBodyChars: number,
-): FetcherError => {
+): FetcherFailure => {
 	const rawContentType = HttpHeaders.get(response.headers, "content-type");
 	// A header that is blank once cleaned is no content type. Decide that
 	// before capping: the cap appends "...", which is not blank.
@@ -189,23 +189,14 @@ const parseFailure = (
 		),
 	);
 	const errorMessage = parseMessage(response.status, contentTypeField);
-	// The same error Effect's own `json` reader reports for a body that is not JSON.
-	const originalError = new HttpClientError.HttpClientError({
-		reason: new HttpClientError.DecodeError({ request: response.request, response, cause }),
+	// No `responseData`: the body is on `bodyExcerpt`, cleaned and capped, and
+	// the parser's own error is not kept, since engines quote the body in it.
+	return createFetcherError(errorMessage, url, response.status, undefined, attempt, {
+		traceId,
+		kind: "parse",
+		contentType: contentTypeField,
+		bodyExcerpt: messageExcerpt(text, maxBodyChars),
 	});
-	return new FetcherError(
-		errorMessage,
-		url,
-		response.status,
-		{ originalError, responseText: capText(text, maxBodyChars) },
-		attempt,
-		{
-			traceId,
-			kind: "parse",
-			contentType: contentTypeField,
-			bodyExcerpt: messageExcerpt(text, maxBodyChars),
-		},
-	);
 };
 
 /**
@@ -223,7 +214,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 	attempt: number,
 	retryAfterMs: number | undefined,
 	limits: ResponseReading,
-): Effect.fn.Return<unknown, FetcherError> {
+): Effect.fn.Return<unknown, FetcherFailure> {
 	const { maxBodyChars } = limits;
 	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
 	const traceId = yield* resolveTraceId(response.headers);
@@ -251,7 +242,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 				: messageExcerpt(text, maxBodyChars, read.truncated);
 		const errorMessage = statusMessage(response.status);
 		return yield* Effect.fail(
-			new FetcherError(errorMessage, url, response.status, errorData, attempt, {
+			createFetcherError(errorMessage, url, response.status, errorData, attempt, {
 				traceId,
 				retryAfterMs,
 				kind: "status",
@@ -279,7 +270,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 				? Effect.andThen(
 						Effect.annotateCurrentSpan({ "resq.http.too_large": true }),
 						Effect.fail(
-							new FetcherError(tooLargeMessage(error), url, response.status, undefined, attempt, {
+							createFetcherError(tooLargeMessage(error), url, response.status, undefined, attempt, {
 								traceId,
 								kind: "too-large",
 								limit: error.limit,
@@ -290,7 +281,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 					)
 				: // The body could not be read at all.
 					Effect.fail(
-						new FetcherError(
+						createFetcherError(
 							`Failed to parse response: ${error.message}`,
 							url,
 							response.status,
@@ -313,7 +304,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 	const text = bodyText(read);
 	return yield* Effect.try({
 		try: () => parseJson(text),
-		catch: (cause) => parseFailure(response, url, attempt, traceId, text, cause, maxBodyChars),
+		catch: () => parseFailure(response, url, attempt, traceId, text, maxBodyChars),
 	});
 });
 
