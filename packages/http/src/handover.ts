@@ -601,6 +601,13 @@ const handOver = (
 			Effect.catch(readFailure),
 			Effect.provideService(UrlParams.CurrentRedactedNames, run.redactedQueryNames),
 		);
+		// A read that ends once the call's scope has begun to close hands nothing
+		// out, though it may have finished on a backend that does not abort a body
+		// already being read: the response is readable only until its scope closes.
+		const whileOpen = (bytes: Uint8Array): Effect.Effect<Uint8Array, FetcherFailure> =>
+			Effect.suspend(() =>
+				closed ? Effect.fail(rejection("response-closed")) : Effect.succeed(bytes),
+			);
 		// The first reader claims the read and fills `done` under one mask, so no
 		// interruption can leave the read claimed and `done` never filled. Only the
 		// read itself, and the later readers' wait for it, can be interrupted.
@@ -608,7 +615,8 @@ const handOver = (
 			Effect.suspend(() => {
 				if (closed) return Effect.fail(rejection("response-closed"));
 				if (body._tag === "streamed") return Effect.fail(rejection("body-consumed"));
-				if (body._tag === "read") return restore(Deferred.await(body.done));
+				if (body._tag === "read")
+					return Effect.flatMap(restore(Deferred.await(body.done)), whileOpen);
 				const done = Deferred.makeUnsafe<Uint8Array, FetcherFailure>();
 				body = { _tag: "read", done };
 				return Effect.flatMap(Effect.exit(restore(readWhole)), (exit) => {
@@ -624,16 +632,23 @@ const handOver = (
 									),
 								)
 							: exit;
-					return Effect.andThen(Deferred.done(done, kept), exit);
+					return Effect.andThen(Deferred.done(done, kept), Effect.flatMap(exit, whileOpen));
 				});
 			}),
 		);
 
-		const stream: Stream.Stream<Uint8Array, FetcherFailure> = Stream.suspend(() => {
-			if (closed) return Stream.fail(rejection("response-closed"));
-			if (body._tag !== "unread") return Stream.fail(rejection("body-consumed"));
+		// Claims the body for one run of a stream, or says why that run cannot have
+		// it. Only the run that claimed it reads it, and only that run's end can
+		// release the connection or stop `getStream`'s watcher.
+		const claimBody = (): FetcherFailure | undefined => {
+			if (closed) return rejection("response-closed");
+			if (body._tag !== "unread") return rejection("body-consumed");
 			body = { _tag: "streamed" };
-			return boundedStream(raw, run.maxResponseBytes).pipe(
+			return undefined;
+		};
+		// The body, as the run that claimed it reads it.
+		const claimedStream = (): Stream.Stream<Uint8Array, FetcherFailure> =>
+			boundedStream(raw, run.maxResponseBytes).pipe(
 				Stream.catch((error) => Stream.fromEffect(readFailure(error))),
 				// A backend that does not abort on close could go on handing out chunks
 				// to a stream already running: none passes once closing has started.
@@ -642,6 +657,9 @@ const handOver = (
 				),
 				Stream.provideService(UrlParams.CurrentRedactedNames, run.redactedQueryNames),
 			);
+		const stream: Stream.Stream<Uint8Array, FetcherFailure> = Stream.suspend(() => {
+			const refused = claimBody();
+			return refused === undefined ? claimedStream() : Stream.fail(refused);
 		});
 
 		const contentType = Option.getOrUndefined(HttpHeaders.get(response.headers, "content-type"));
@@ -715,60 +733,76 @@ const handOver = (
 			return either === undefined ? undefined : inSpan(Effect.mapError(either, ours));
 		})();
 
+		// Gives the connection, and any permit held with it, back at once, as a
+		// buffered call's attempt does before its observers run: by the time a
+		// failure that ends the body is reported, nothing waits on the report.
+		const release = Effect.uninterruptible(
+			Effect.andThen(releaseBody(raw), Scope.close(connScope, Exit.void)),
+		);
+
 		/**
 		 * Reports a failure of the call's own once: on the span, to `onError`, and
 		 * to `onSettled`. Nothing is reported once the call's scope has started to
 		 * close: the call has settled, or is settling with its scope's exit, and a
 		 * read cut short by the close, or rejected after it, is the caller's doing.
+		 * With `ended`, the failure ended the body (the callback, or the run that
+		 * claimed the stream, failed with it): the connection is released first.
 		 */
-		const surface = (error: unknown): Effect.Effect<void> =>
+		const surface = (error: unknown, ended = false): Effect.Effect<void> =>
 			Effect.suspend(() => {
 				if (closed) return Effect.void;
 				if (typeof error !== "object" || error === null || !own.has(error)) return Effect.void;
 				const failure = error as FetcherFailure;
 				if (state.surfaced === undefined) state.surfaced = failure;
-				if (state.reported) return Effect.void;
+				const released = ended ? release : Effect.void;
+				if (state.reported) return released;
 				state.reported = true;
 				const { onError } = run;
-				return inSpan(
-					Effect.andThen(
-						Effect.annotateCurrentSpan({
-							"error.type": failure.status !== undefined ? String(failure.status) : failure._tag,
-						}),
-						onError === undefined
-							? Effect.void
-							: runObserver("onError", () => onError(failure), {
-									limitWait: withinCall(run.deadlineAt, run.signal),
-								}),
+				return Effect.andThen(
+					released,
+					inSpan(
+						Effect.andThen(
+							Effect.annotateCurrentSpan({
+								"error.type": failure.status !== undefined ? String(failure.status) : failure._tag,
+							}),
+							onError === undefined
+								? Effect.void
+								: runObserver("onError", () => onError(failure), {
+										limitWait: withinCall(run.deadlineAt, run.signal),
+									}),
+						),
 					),
 				);
 			});
 
 		// `getStream`'s watcher: the deadline or the signal ends the call even while
 		// nothing pulls the stream (it was never run, or the consumer is busy). It
-		// records the failure, closes the connection's scope (releasing the
-		// connection and any permit), fails the stream's pulls with it, and
-		// reports it. It stops once the stream has ended, however it ended.
+		// records the failure, fails the stream's pulls with it, closes the
+		// connection's scope (releasing the connection and any permit) and reports
+		// it, in one step nothing can cut short: a consumer that sees the failure
+		// and closes its scope at once still finds it recorded for `onSettled`, and
+		// reported to `onError`. Past the deadline, or with the signal aborted,
+		// the report's wait ends at once (see `withinCall`), so the step never holds
+		// a close up for long. The watcher stops once the stream has ended, however
+		// it ended.
 		let cut: FetcherFailure | undefined;
 		const cutOff = Deferred.makeUnsafe<never, FetcherFailure>();
 		const watcher =
 			mode === "stream" && boundary !== undefined
 				? yield* Effect.forkIn(
 						Effect.catch(boundary, (failure) =>
-							Effect.andThen(
-								Effect.uninterruptible(
-									Effect.suspend(() => {
-										cut = failure;
-										// A body not yet being read is cancelled, which releases it on
-										// any backend; closing the connection's scope aborts the
-										// request on one that is reading it.
-										return Effect.andThen(
-											Deferred.fail(cutOff, failure),
-											Effect.andThen(releaseBody(raw), Scope.close(connScope, Exit.void)),
-										);
-									}),
-								),
-								surface(failure),
+							Effect.uninterruptible(
+								Effect.suspend(() => {
+									cut = failure;
+									if (state.surfaced === undefined) state.surfaced = failure;
+									// A body not yet being read is cancelled, which releases it on any
+									// backend; closing the connection's scope aborts the request on
+									// one that is reading it.
+									return Deferred.fail(cutOff, failure).pipe(
+										Effect.andThen(release),
+										Effect.andThen(surface(failure)),
+									);
+								}),
 							),
 						),
 						callScope,
@@ -780,26 +814,34 @@ const handOver = (
 
 		return {
 			response: handle,
+			// In `getStream`, a deadline or a signal is the watcher's (see above).
 			stream: Stream.suspend(() => {
-				if (cut !== undefined) return Stream.fail(cut);
+				if (cut !== undefined) return Stream.tapError(Stream.fail(cut), (error) => surface(error));
+				const refused = claimBody();
+				// A run refused the body leaves the run that has it alone: it neither
+				// releases the connection nor stops the watcher.
+				if (refused !== undefined) {
+					return Stream.tapError(Stream.fail(refused), (error) => surface(error));
+				}
+				const claimed = claimedStream();
 				const bounded =
-					watcher !== undefined
-						? Stream.interruptWhen(stream, Deferred.await(cutOff)).pipe(
+					watcher === undefined
+						? claimed
+						: Stream.interruptWhen(claimed, Deferred.await(cutOff)).pipe(
 								// A pull the closing connection failed fails as what closed it.
 								Stream.catch((error: FetcherFailure) => Stream.fail(cut ?? error)),
-								Stream.ensuring(stopWatching),
-							)
-						: boundary !== undefined
-							? Stream.interruptWhen(stream, boundary)
-							: stream;
-				return Stream.tapError(bounded, surface);
+							);
+				return Stream.tapError(bounded, (error) => surface(error, true)).pipe(
+					Stream.ensuring(stopWatching),
+				);
 			}),
 			use: <A, E, R>(use: (response: StreamedResponse) => Effect.Effect<A, E, R>) =>
 				Effect.suspend(() => {
 					const used = use(handle);
+					// A failure that escapes the callback ends it.
 					return Effect.tapError(
 						boundary === undefined ? used : Effect.raceFirst(used, boundary),
-						surface,
+						(error) => surface(error, true),
 					);
 				}),
 		};

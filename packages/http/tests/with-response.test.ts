@@ -147,6 +147,34 @@ const stalling = (first: string) => {
 	return { body, started: Effect.promise(() => started) };
 };
 
+/**
+ * A body whose one read waits at `gate` (settling `started` as it begins), then
+ * ends with `late`: a read of it can be made to finish after the callback has.
+ * Like the transport, it does not watch the request's abort signal.
+ */
+const gated = (late: string) => {
+	let open: () => void = () => {};
+	const gate = new Promise<void>((resolve) => {
+		open = resolve;
+	});
+	let markStarted: () => void = () => {};
+	const started = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+	const body = new ReadableStream<Uint8Array>(
+		{
+			pull: async (controller) => {
+				markStarted();
+				await gate;
+				controller.enqueue(encoder.encode(late));
+				controller.close();
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	return { body, started: Effect.promise(() => started), open: () => open() };
+};
+
 const run = <A, E>(
 	effect: Effect.Effect<A, E, HttpClient.HttpClient>,
 	layer: Layer.Layer<HttpClient.HttpClient>,
@@ -487,6 +515,33 @@ describe("withResponse – reads cut short, shared and scoped", () => {
 		const error = failureOf(second) as FetcherError;
 		expect(error).toMatchObject({ kind: "transport", reason: "body-read", status: 200 });
 		expect(error.message).toContain("interrupted");
+	});
+
+	it("hands nothing out from reads that end after the callback did, as response-closed", async () => {
+		const source = gated("late");
+		const { layer } = transport(() => new Response(source.body));
+		const exit = await run(
+			Effect.gen(function* () {
+				const [reader, waiter] = yield* withResponse(API, (res) =>
+					Effect.gen(function* () {
+						// Both outlive the callback: the first reads, the second waits on it.
+						const first = yield* Effect.forkDetach(res.bytes());
+						yield* source.started;
+						const second = yield* Effect.forkDetach(res.text());
+						yield* Effect.yieldNow;
+						return [first, second] as const;
+					}),
+				);
+				// The read finishes only now, on a backend that went on reading.
+				source.open();
+				return [yield* Fiber.await(reader), yield* Fiber.await(waiter)] as const;
+			}),
+			layer,
+		);
+		const [reader, waiter] = valueOf(exit);
+		for (const late of [reader, waiter]) {
+			expect(failureOf(late)).toMatchObject({ kind: "rejected", reason: "response-closed" });
+		}
 	});
 
 	it("lets a reader waiting on another's read be interrupted", async () => {
@@ -975,6 +1030,34 @@ describe("withResponse – originLimit", () => {
 		const refused = failureOf(inside) as FetcherError;
 		expect(refused.reason).toBe("concurrency-limited");
 		expect(after).toBe("ok");
+	});
+});
+
+describe("withResponse – a failure that ends the callback", () => {
+	it("gives the connection and its permit back before onError runs", async () => {
+		const { layer } = transport((_, index) =>
+			index === 1 ? new Response(chunked(["abcdef"]).body) : new Response("ok"),
+		);
+		const limit = originLimit({ concurrency: 1, maxQueue: 0 });
+		let duringOnError: Exit.Exit<string, FetcherFailure> | undefined;
+		const exit = await run(
+			withResponse(
+				API,
+				{
+					originLimit: limit,
+					maxResponseBytes: 3,
+					// The limit refuses at once (no queue) while the permit is held.
+					onError: () =>
+						run(get(API, { originLimit: limit, responseType: "text" }), layer).then((inner) => {
+							duringOnError = inner;
+						}),
+				},
+				(res) => res.text(),
+			),
+			layer,
+		);
+		expect(failureOf(exit)).toMatchObject({ kind: "too-large" });
+		expect(duringOnError === undefined ? undefined : valueOf(duringOnError)).toBe("ok");
 	});
 });
 

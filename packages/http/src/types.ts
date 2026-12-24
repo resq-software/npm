@@ -1047,6 +1047,14 @@ export type FetcherRequest<T = unknown> = FetcherOptions<T> & {
  */
 export type StreamOptions = Omit<FetcherOptions<unknown>, "schema" | "responseType"> & {
 	readonly params?: QueryParams | undefined;
+	/**
+	 * Not taken: the body is handed over unread. Typed `undefined` so an options
+	 * object built elsewhere, which `Omit` alone would let through, is refused
+	 * when it sets one; at run time a set value is refused as `invalid-option`.
+	 */
+	readonly schema?: undefined;
+	/** Not taken, as `schema` is not: read the body through the response instead. */
+	readonly responseType?: undefined;
 } & (
 		| { readonly method?: "GET" | "HEAD" | undefined; readonly body?: undefined }
 		| ({ readonly method: "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" } & BodyOptions)

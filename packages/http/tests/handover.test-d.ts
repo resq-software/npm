@@ -91,6 +91,24 @@ describe("withResponse", () => {
 			res.text(),
 		);
 	});
+
+	it("refuses schema and responseType on an options object built elsewhere, too", () => {
+		// A non-literal object skips excess-property checks: the fields are typed
+		// `undefined` so a set one is still refused.
+		const decoded = { retries: 1, responseType: "text" as const };
+		const validated = { retries: 1, schema: Schema.String };
+		// @ts-expect-error -- responseType is not taken
+		http.withResponse(URL, decoded, (res) => res.text());
+		// @ts-expect-error -- schema is not taken
+		http.withResponse(URL, validated, (res) => res.text());
+		// @ts-expect-error -- as above, for getStream
+		http.getStream(URL, decoded);
+		// @ts-expect-error -- as above
+		http.getStream(URL, validated);
+		const unset = { retries: 1, schema: undefined, responseType: undefined };
+		http.withResponse(URL, unset, (res) => res.text());
+		http.getStream(URL, unset);
+	});
 });
 
 describe("getStream", () => {
