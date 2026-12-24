@@ -628,9 +628,11 @@ export interface FetcherOptions<T = unknown> {
 	 * key that differs from an `Idempotency-Key` set by hand in {@link headers} or
 	 * {@link originHeaders} (`true` always would). A matching key in {@link headers}
 	 * is sent once, scoped like the option's; a matching one in {@link originHeaders}
-	 * still goes to the origin it names. A key set only in {@link headers}, without
-	 * this option, is sent as it is, to every hop. A same-origin hop keeps
-	 * the key whatever its method (a `GET` after a `303` included).
+	 * still goes to the origin it names. Without this option, a key set in
+	 * {@link headers} is the call's key and is handled the same way (until 4.0 it
+	 * went with every hop); an origin's own key in {@link originHeaders} overrides
+	 * it on that origin. A same-origin hop keeps the key whatever its method (a
+	 * `GET` after a `303` included).
 	 *
 	 * With a key on every request it sent, a failed `POST` or `PATCH` is retried
 	 * by the built-in rule as any other method is (see {@link retryOn}). Servers
