@@ -27,7 +27,7 @@
 import { Clock, Effect, Exit } from "effect";
 import type { HttpClient } from "effect/http";
 import { type ClientDefaults, mergeDefaults } from "./defaults.js";
-import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { type FetcherFailure, isFetcherError } from "./errors.js";
 import { executeFetch } from "./execute.js";
 import { runObserver } from "./hooks.js";
 import { redactUrlWithPatterns } from "./observability.js";
@@ -59,13 +59,13 @@ import type {
 /** What every call resolves to before a plain verb maps it to its data. */
 export type ResponseEffect<T> = Effect.Effect<
 	FetcherResponse<T>,
-	FetcherError | FetcherValidationError,
+	FetcherFailure,
 	HttpClient.HttpClient
 >;
 
 /**
  * Marks a call whose body is `options.body` (`del()` and `options()`): read once
- * when the call runs, and sent under 4.0's rules.
+ * when the call runs.
  *
  * @internal
  */
@@ -84,8 +84,7 @@ type Rejected = Extract<Preflight, { readonly _tag: "Rejected" }>;
  * The call every public function with positional arguments makes. The
  * overloads of the verbs decide which body goes with which `bodyType` for a
  * typed caller; this takes any body, and the encoder checks it when the call
- * runs: under today's rules unless `future.strictBody` is on, and under 4.0's
- * for {@link BODY_OPTION}.
+ * runs.
  *
  * @param client - A `makeFetcher` client's defaults, merged into `options`
  *   before pre-flight (see `mergeDefaults`).
@@ -105,23 +104,67 @@ export const runFetch = <T>(
 	Effect.suspend(() =>
 		start(options, client, (once, redactedQueryNames) => {
 			if (body !== BODY_OPTION) {
-				return { _tag: "Call", input, method, params, body: { value: body, strict: false } };
+				return { _tag: "Call", input, method, params, body: { value: body } };
 			}
 			const read = readBodyOption(once, input, redactedQueryNames);
 			return "_tag" in read ? read : { _tag: "Call", input, method, params, body: read };
 		}),
 	);
 
+/** Why `head()` and `headResponse()` refuse a `schema`. */
+const HEAD_SCHEMA_REFUSAL =
+	'Invalid option "schema": a HEAD response has no body to validate, so head() and headResponse() take none';
+
+/**
+ * Whether a run's options set a `schema`. One that cannot be read counts as
+ * unset here: pre-flight refuses it, as it would on any verb.
+ */
+const setsSchema = (once: FetcherOptions<unknown>): boolean => {
+	try {
+		return Reflect.get(once, "schema") !== undefined;
+	} catch {
+		return false;
+	}
+};
+
+/**
+ * The call `head()` and `headResponse()` make, on a `makeFetcher` client too: a
+ * `HEAD` that resolves to its response with no data. A `HEAD` response has no
+ * body, so a `schema` (from a caller without types, or a cast) is refused as
+ * `invalid-option` before anything is sent, rather than run against nothing.
+ *
+ * @param client - A `makeFetcher` client's defaults, as {@link runFetch} takes them.
+ * @internal
+ */
+export const runHead = (
+	input: string,
+	options: Omit<FetcherOptions<unknown>, "schema">,
+	params: QueryParams | undefined,
+	client?: ClientDefaults,
+): ResponseEffect<void> =>
+	withoutData(
+		Effect.suspend(() =>
+			start<unknown>(options, client, (once, redactedQueryNames) =>
+				setsSchema(once)
+					? rejectCall(
+							HEAD_SCHEMA_REFUSAL,
+							redactUrlWithPatterns(input, redactedQueryNames),
+							"invalid-option",
+						)
+					: { _tag: "Call", input, method: "HEAD", params, body: { value: undefined } },
+			),
+		),
+	);
+
 /**
  * The call `request()` and `requestResponse()` make: `init` is the options, and
  * holds the `url`, `method`, `params` and `body` too, read once each when the
- * call runs and checked before the options are. Its body is sent under 4.0's
- * rules. Anything but an options object it can read is refused, with the
+ * call runs and checked before the options are. Anything but an options object it can read is refused, with the
  * client's defaults (its `onError` included) as the run's options.
  *
- * @param headWithoutData - Resolve a `HEAD` call with no data, as
- *   `headResponse()` does (`requestResponse()`); otherwise its data is `null`,
- *   as `head()`'s is (`request()`).
+ * @param headWithoutData - Resolve a `HEAD` call with no data, as `head()` and
+ *   `headResponse()` do (`requestResponse()`); otherwise its data is `null`, as
+ *   `fetcher(url, "HEAD")`'s is (`request()`).
  * @internal
  */
 export const runRequest = <T>(
@@ -132,7 +175,7 @@ export const runRequest = <T>(
 	Effect.suspend(() =>
 		isRequestInit(init)
 			? start(init as FetcherOptions<T>, client, readRequestCall, headWithoutData)
-			: start<T>({}, client, (once) => rejectRequestInit(init, once)),
+			: start<T>({}, client, () => rejectRequestInit(init)),
 	);
 
 /**
@@ -175,15 +218,10 @@ const run = <T>(
 			// with every other name.
 			currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
 			(redactedQueryNames) => {
-				// A rejection before execution has no package span: under
-				// `future.terminalOnError` a failure of `onError` there is not recorded
-				// on whatever span the caller is in.
+				// A rejection before execution has no package span: a failure of
+				// `onError` there is not recorded on whatever span the caller is in.
 				const reject = (rejected: Rejected) =>
-					failPreflight(
-						rejected.error,
-						rejectionHook(once, client),
-						rejected.terminalOnError ? { record: false } : undefined,
-					);
+					failPreflight(rejected.error, rejectionHook(once, client), { record: false });
 				const call = findCall(once, redactedQueryNames);
 				if (call._tag === "Rejected") return reject(call);
 				if (!perCall.ok) {
@@ -192,7 +230,7 @@ const run = <T>(
 						typeof call.input === "string"
 							? redactUrlWithPatterns(call.input, redactedQueryNames)
 							: "";
-					return reject(rejectCall(once, perCall.message, url, "invalid-option"));
+					return reject(rejectCall(perCall.message, url, "invalid-option"));
 				}
 				const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
 				if (preflight._tag === "Rejected") return reject(preflight);
@@ -322,7 +360,7 @@ const signalOf = <T>(once: FetcherOptions<T>): AbortSignal | undefined => {
 
 /** What `onSettled` is told about a call that ended with `exit`. */
 const settledEvent = <T>(
-	exit: Exit.Exit<FetcherResponse<T>, FetcherError | FetcherValidationError>,
+	exit: Exit.Exit<FetcherResponse<T>, FetcherFailure>,
 	progress: CallProgress,
 	durationMs: number,
 ): SettledEvent => {
@@ -377,7 +415,7 @@ const rejectionHook = <T>(
 };
 
 /**
- * A `HEAD` response as `headResponse()` resolves to it: with no data.
+ * A `HEAD` response as `head()` and `headResponse()` resolve to it: with no data.
  *
  * @internal
  */
@@ -391,5 +429,5 @@ export const withoutData = (response: ResponseEffect<unknown>): ResponseEffect<v
  */
 export const dataOf = <T>(
 	response: ResponseEffect<T>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> =>
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> =>
 	Effect.map(response, (resolved) => resolved.data);

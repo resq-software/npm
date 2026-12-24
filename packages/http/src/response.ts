@@ -26,13 +26,14 @@
  */
 
 import { Cause, Effect, Exit, Option, Schema } from "effect";
-import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from "effect/http";
+import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
 import { BodyTooLarge, bodyText, decodeText, readBody } from "./body.js";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
 import {
 	asBodyFree,
-	FetcherError,
+	createFetcherError,
 	type FetcherErrorHeaders,
+	type FetcherFailure,
 	FetcherValidationError,
 	parseMessage,
 	statusMessage,
@@ -69,10 +70,8 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 	attempt: number,
 	url: string,
 	schema?: SyncSchema<T>,
-	onError?: (error: unknown) => void,
 	traceId?: string,
 	errors: ValidationMode = "first",
-	bodyFree = false,
 ): Effect.fn.Return<T, FetcherValidationError> {
 	if (!schema) {
 		return data as T;
@@ -101,11 +100,8 @@ export const validateResponse = Effect.fnUntraced(function* <T>(
 			attempt,
 			{ traceId, issues: collected?.issues, issuesTruncated: collected?.truncated },
 		);
-		// Before `onError` sees it, so what it logs has no body either.
-		const validationError = bodyFree ? asBodyFree(built) : built;
-
-		if (onError) onError(validationError);
-		return yield* Effect.fail(validationError);
+		// Serialises with no body, so whatever logs it logs no body either.
+		return yield* Effect.fail(asBodyFree(built));
 	}
 
 	return result.value as T;
@@ -125,11 +121,6 @@ export interface ResponseReading {
 	readonly maxResponseBytes: number;
 	/** `maxErrorBodyBytes`: a non-2xx body is read up to this many bytes. */
 	readonly maxErrorBodyBytes: number;
-	/**
-	 * `future.bodyFreeMessages`: a status or parse failure's message names what
-	 * happened instead of quoting the body.
-	 */
-	readonly bodyFreeMessages: boolean;
 	/** `responseType`: how a `2xx` body is read; a non-2xx body is read as before. */
 	readonly responseType: ResponseType;
 	/** The call's redacted query names, for the URLs a status failure's headers hold. */
@@ -183,14 +174,9 @@ const parseFailure = (
 	attempt: number,
 	traceId: string | undefined,
 	text: string,
-	cause: unknown,
 	maxBodyChars: number,
-	bodyFree: boolean,
-): FetcherError => {
+): FetcherFailure => {
 	const rawContentType = HttpHeaders.get(response.headers, "content-type");
-	const contentType = Option.map(rawContentType, (value) =>
-		messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
-	);
 	// A header that is blank once cleaned is no content type. Decide that
 	// before capping: the cap appends "...", which is not blank.
 	const contentTypeField = Option.getOrUndefined(
@@ -202,27 +188,15 @@ const parseFailure = (
 			(value) => messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
 		),
 	);
-	const snippet = messageExcerpt(text, Math.min(MESSAGE_SNIPPET_CHARS, maxBodyChars));
-	const errorMessage = bodyFree
-		? parseMessage(response.status, contentTypeField)
-		: `Failed to parse JSON response. Status: ${response.status}, Content-Type: ${Option.getOrElse(contentType, () => "unknown")}, Body: ${snippet}`;
-	// The same error Effect's own `json` reader reports for a body that is not JSON.
-	const originalError = new HttpClientError.HttpClientError({
-		reason: new HttpClientError.DecodeError({ request: response.request, response, cause }),
+	const errorMessage = parseMessage(response.status, contentTypeField);
+	// No `responseData`: the body is on `bodyExcerpt`, cleaned and capped, and
+	// the parser's own error is not kept, since engines quote the body in it.
+	return createFetcherError(errorMessage, url, response.status, undefined, attempt, {
+		traceId,
+		kind: "parse",
+		contentType: contentTypeField,
+		bodyExcerpt: messageExcerpt(text, maxBodyChars),
 	});
-	return new FetcherError(
-		errorMessage,
-		url,
-		response.status,
-		{ originalError, responseText: capText(text, maxBodyChars) },
-		attempt,
-		{
-			traceId,
-			kind: "parse",
-			contentType: contentTypeField,
-			bodyExcerpt: messageExcerpt(text, maxBodyChars),
-		},
-	);
 };
 
 /**
@@ -240,7 +214,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 	attempt: number,
 	retryAfterMs: number | undefined,
 	limits: ResponseReading,
-): Effect.fn.Return<unknown, FetcherError> {
+): Effect.fn.Return<unknown, FetcherFailure> {
 	const { maxBodyChars } = limits;
 	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
 	const traceId = yield* resolveTraceId(response.headers);
@@ -266,13 +240,9 @@ export const parseResponse = Effect.fnUntraced(function* (
 			read === undefined || text === undefined
 				? undefined
 				: messageExcerpt(text, maxBodyChars, read.truncated);
-		const errorMessage = limits.bodyFreeMessages
-			? statusMessage(response.status)
-			: response.status === 429
-				? `Rate limit exceeded (429). Please slow down requests to ${url}`
-				: `HTTP ${response.status}: ${bodyExcerpt ?? messageExcerpt("Request failed", maxBodyChars)}`;
+		const errorMessage = statusMessage(response.status);
 		return yield* Effect.fail(
-			new FetcherError(errorMessage, url, response.status, errorData, attempt, {
+			createFetcherError(errorMessage, url, response.status, errorData, attempt, {
 				traceId,
 				retryAfterMs,
 				kind: "status",
@@ -300,7 +270,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 				? Effect.andThen(
 						Effect.annotateCurrentSpan({ "resq.http.too_large": true }),
 						Effect.fail(
-							new FetcherError(tooLargeMessage(error), url, response.status, undefined, attempt, {
+							createFetcherError(tooLargeMessage(error), url, response.status, undefined, attempt, {
 								traceId,
 								kind: "too-large",
 								limit: error.limit,
@@ -311,7 +281,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 					)
 				: // The body could not be read at all.
 					Effect.fail(
-						new FetcherError(
+						createFetcherError(
 							`Failed to parse response: ${error.message}`,
 							url,
 							response.status,
@@ -334,17 +304,7 @@ export const parseResponse = Effect.fnUntraced(function* (
 	const text = bodyText(read);
 	return yield* Effect.try({
 		try: () => parseJson(text),
-		catch: (cause) =>
-			parseFailure(
-				response,
-				url,
-				attempt,
-				traceId,
-				text,
-				cause,
-				maxBodyChars,
-				limits.bodyFreeMessages,
-			),
+		catch: () => parseFailure(response, url, attempt, traceId, text, maxBodyChars),
 	});
 });
 

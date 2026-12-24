@@ -16,7 +16,7 @@
 
 // `request()` is the options-object form of the positional calls, so for any
 // body, method and query parameters it sends what they send: the verb's request
-// for a POST, PUT or PATCH, `future.strictBody`'s for a DELETE or OPTIONS. What
+// for a POST, PUT or PATCH, the positional `fetcher()`'s for a DELETE or OPTIONS. What
 // it refuses (a GET or HEAD body, anything but an options object, a method the
 // package does not send) it refuses for any value, before anything is sent, and
 // a refused method is quoted only when it is a short word.
@@ -143,11 +143,10 @@ describe("request() sends what the positional calls send", () => {
 		);
 	});
 
-	it("a DELETE or OPTIONS sends future.strictBody's request, and so does options.body", async () => {
+	it("a DELETE or OPTIONS sends the positional fetcher()'s request, and so does options.body", async () => {
 		await fc.assert(
 			fc.property(fc.constantFrom<HttpMethod>("DELETE", "OPTIONS"), json, async (method, body) => {
-				const strict = { future: { strictBody: true } };
-				const expected = await runRecorded(looseFetcher(URL_, method, strict, undefined, body));
+				const expected = await runRecorded(looseFetcher(URL_, method, {}, undefined, body));
 				const viaRequest = await runRecorded(looseRequest({ url: URL_, method, body }));
 				const viaOptionsBody = await runRecorded(
 					method === "DELETE" ? looseDel(URL_, { body }) : looseOptions(URL_, { body }),

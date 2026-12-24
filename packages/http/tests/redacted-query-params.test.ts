@@ -254,17 +254,14 @@ describe("redactedQueryParams is checked before anything is sent", () => {
 	});
 
 	it.each(CALLS)("%s passes the refusal to onError, once", async (_name, call) => {
-		for (const future of [undefined, { terminalOnError: true }]) {
-			const seen: unknown[] = [];
-			const { exit } = await run(
-				call(URL_, {
-					redactedQueryParams: 5,
-					future,
-					onError: (error: unknown) => seen.push(error),
-				}),
-			);
-			expect(seen).toEqual([failureOf(exit)]);
-		}
+		const seen: unknown[] = [];
+		const { exit } = await run(
+			call(URL_, {
+				redactedQueryParams: 5,
+				onError: (error: unknown) => seen.push(error),
+			}),
+		);
+		expect(seen).toEqual([failureOf(exit)]);
 	});
 
 	it("accepts null, an empty list and names with RegExps, as before", async () => {
@@ -357,21 +354,17 @@ describe("a rejection reads onError inside a guard", () => {
 	it.each(REJECTED)(
 		"an onError getter that throws leaves %s a FetcherError",
 		async (_name, call) => {
-			for (const future of [undefined, { terminalOnError: true }]) {
-				const { exit, sent } = await run(call(throwingOn("onError", { future, retries: -1 })));
-				expect(sent).toHaveLength(0);
-				expect(failureOf(exit).kind).toBe("rejected");
-			}
+			const { exit, sent } = await run(call(throwingOn("onError", { retries: -1 })));
+			expect(sent).toHaveLength(0);
+			expect(failureOf(exit).kind).toBe("rejected");
 		},
 	);
 
 	it("runs the client's onError when the call's cannot be read", async () => {
-		for (const future of [undefined, { terminalOnError: true }]) {
-			const seen: unknown[] = [];
-			const api = makeFetcher({ onError: (error) => seen.push(error) });
-			const options = throwingOn("onError", { future, retries: -1 });
-			const { exit } = await run((api.get as (u: string, o: unknown) => AnyEffect)(URL_, options));
-			expect(seen).toEqual([failureOf(exit)]);
-		}
+		const seen: unknown[] = [];
+		const api = makeFetcher({ onError: (error) => seen.push(error) });
+		const options = throwingOn("onError", { retries: -1 });
+		const { exit } = await run((api.get as (u: string, o: unknown) => AnyEffect)(URL_, options));
+		expect(seen).toEqual([failureOf(exit)]);
 	});
 });

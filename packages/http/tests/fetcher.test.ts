@@ -431,7 +431,7 @@ describe("fetcher – HTTP errors", () => {
 		expect(fetcherErr.status).toBe(500);
 	});
 
-	it("returns FetcherError with rate limit message on 429", async () => {
+	it("returns FetcherError naming the status on 429, the body kept as its excerpt", async () => {
 		const clientLayer = makeClient((req) =>
 			Effect.succeed(HttpClientResponse.fromWeb(req, new Response("Too Many", { status: 429 }))),
 		);
@@ -442,7 +442,8 @@ describe("fetcher – HTTP errors", () => {
 		expect(error).toBeInstanceOf(FetcherError);
 		const fetcherErr = error as FetcherError;
 		expect(fetcherErr.status).toBe(429);
-		expect(fetcherErr.message).toContain("Rate limit exceeded");
+		expect(fetcherErr.message).toBe("HTTP 429");
+		expect(fetcherErr.bodyExcerpt).toBe("Too Many");
 	});
 
 	it("returns FetcherError on network failure", async () => {
@@ -491,7 +492,10 @@ describe("fetcher – retries", () => {
 		});
 
 		const result = await Effect.runPromise(
-			Effect.provide(fetcher("/api/retry", "GET", { retries: 1, retryDelay: 10 }), clientLayer),
+			Effect.provide(
+				fetcher("/api/retry", "GET", { retries: 1, retryDelay: 10, retryJitter: "none" }),
+				clientLayer,
+			),
 		);
 		expect(result).toEqual({ ok: true });
 		expect(attempts).toBe(2);
@@ -508,7 +512,10 @@ describe("fetcher – retries", () => {
 
 		const error = await Effect.runPromise(
 			Effect.flip(
-				Effect.provide(fetcher("/api/bad", "GET", { retries: 2, retryDelay: 10 }), clientLayer),
+				Effect.provide(
+					fetcher("/api/bad", "GET", { retries: 2, retryDelay: 10, retryJitter: "none" }),
+					clientLayer,
+				),
 			),
 		);
 		expect(error).toBeInstanceOf(FetcherError);
@@ -530,7 +537,12 @@ describe("fetcher – retries", () => {
 		const error = await Effect.runPromise(
 			Effect.flip(
 				Effect.provide(
-					fetcher("/api/validate", "GET", { retries: 2, retryDelay: 10, schema: UserSchema }),
+					fetcher("/api/validate", "GET", {
+						retries: 2,
+						retryDelay: 10,
+						retryJitter: "none",
+						schema: UserSchema,
+					}),
 					clientLayer,
 				),
 			),
@@ -557,7 +569,10 @@ describe("fetcher – retries", () => {
 		});
 
 		const result = await Effect.runPromise(
-			Effect.provide(fetcher("/api/limited", "GET", { retries: 3, retryDelay: 10 }), clientLayer),
+			Effect.provide(
+				fetcher("/api/limited", "GET", { retries: 3, retryDelay: 10, retryJitter: "none" }),
+				clientLayer,
+			),
 		);
 		expect(result).toEqual({ ok: true });
 		expect(attempts).toBe(3);
@@ -663,7 +678,12 @@ describe("fetcher – timeout covers the response body", () => {
 		const run = Effect.runPromise(
 			Effect.flip(
 				Effect.provide(
-					fetcher("/api/stall", "GET", { timeout: 100, retries: 2, retryDelay: 10 }),
+					fetcher("/api/stall", "GET", {
+						timeout: 100,
+						retries: 2,
+						retryDelay: 10,
+						retryJitter: "none",
+					}),
 					clientLayer,
 				),
 			),
@@ -1163,17 +1183,17 @@ describe("fetcher – tagged errors", () => {
 
 		const recovered = await Effect.runPromise(
 			fetcher("/api/missing").pipe(
-				Effect.catchTag("FetcherError", (err) =>
+				Effect.catchTag("FetcherStatusError", (err) =>
 					Effect.succeed({ caught: err._tag, status: err.status }),
 				),
 				Effect.provide(clientLayer),
 			),
 		);
 
-		expect(recovered).toEqual({ caught: "FetcherError", status: 404 });
+		expect(recovered).toEqual({ caught: "FetcherStatusError", status: 404 });
 	});
 
-	it("supports exhaustive Effect.catchTags across FetcherError and FetcherValidationError", async () => {
+	it("supports Effect.catchTags across the status and validation classes", async () => {
 		const clientLayer = makeClient((req) =>
 			Effect.succeed(
 				HttpClientResponse.fromWeb(
@@ -1186,7 +1206,7 @@ describe("fetcher – tagged errors", () => {
 		const recovered = await Effect.runPromise(
 			get("/api/user", { schema: UserSchema }).pipe(
 				Effect.catchTags({
-					FetcherError: (err) => Effect.succeed(`http:${err.status ?? "net"}`),
+					FetcherStatusError: (err) => Effect.succeed(`http:${err.status}`),
 					FetcherValidationError: (err) => Effect.succeed(`validation:${err._tag}`),
 				}),
 				Effect.provide(clientLayer),
@@ -1239,8 +1259,10 @@ describe("fetcher – JSON parse error diagnostics", () => {
 		);
 
 		expect(error).toBeInstanceOf(FetcherError);
-		expect(error.message).toContain("Content-Type: text/html; charset=utf-8");
-		expect(error.message).not.toContain("Content-Type: unknown");
+		expect(error.message).toBe(
+			"Response is not valid JSON (status 200, content-type text/html; charset=utf-8)",
+		);
+		expect(error.message).not.toContain("bad gateway");
 	});
 });
 
@@ -1332,7 +1354,7 @@ describe("fetcher – Retry-After", () => {
 
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
-				fetcher("/api/rate-wait", "GET", { retries: 1, retryDelay: 100 }),
+				fetcher("/api/rate-wait", "GET", { retries: 1, retryDelay: 100, retryJitter: "none" }),
 			);
 			// After 4s, the retry must still be waiting on the 5s Retry-After floor.
 			yield* TestClock.adjust(Duration.seconds(4));
@@ -1372,7 +1394,12 @@ describe("fetcher – Retry-After", () => {
 
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
-				fetcher("/api/ra-2", "GET", { retries: 1, retryDelay: 50, maxRetryAfter: 5_000 }),
+				fetcher("/api/ra-2", "GET", {
+					retries: 1,
+					retryDelay: 50,
+					retryJitter: "none",
+					maxRetryAfter: 5_000,
+				}),
 			);
 			yield* TestClock.adjust(Duration.millis(1_999));
 			expect(attempts).toBe(1);
@@ -1406,7 +1433,9 @@ describe("fetcher – Retry-After", () => {
 		// No TestClock adjustment: if the fetcher slept at all, joining would hang.
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
-				Effect.flip(fetcher("/api/long-ra", "GET", { retries: 3, retryDelay: 100 })),
+				Effect.flip(
+					fetcher("/api/long-ra", "GET", { retries: 3, retryDelay: 100, retryJitter: "none" }),
+				),
 			);
 			const error = yield* Fiber.join(fiber);
 			return { error, slept: yield* Clock.currentTimeMillis };
@@ -1441,7 +1470,12 @@ describe("fetcher – Retry-After", () => {
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
 				Effect.flip(
-					fetcher("/api/custom-cap", "GET", { retries: 2, retryDelay: 50, maxRetryAfter: 1_500 }),
+					fetcher("/api/custom-cap", "GET", {
+						retries: 2,
+						retryDelay: 50,
+						retryJitter: "none",
+						maxRetryAfter: 1_500,
+					}),
 				),
 			);
 			return yield* Fiber.join(fiber);
@@ -1481,6 +1515,7 @@ describe("fetcher – Retry-After", () => {
 				fetcher("/api/ignore-ra", "GET", {
 					retries: 1,
 					retryDelay: 200,
+					retryJitter: "none",
 					respectRetryAfter: false,
 				}),
 			);
@@ -1535,6 +1570,7 @@ describe("fetcher – deadline", () => {
 					fetcher("/api/deadline", "GET", {
 						retries: 3,
 						retryDelay: 1_000,
+						retryJitter: "none",
 						deadline: 500,
 						onError: (err) => seenErrors.push(err),
 					}),
@@ -1573,7 +1609,12 @@ describe("fetcher – deadline", () => {
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
 				Effect.flip(
-					fetcher("/api/ra-deadline", "GET", { retries: 3, retryDelay: 100, deadline: 5_000 }),
+					fetcher("/api/ra-deadline", "GET", {
+						retries: 3,
+						retryDelay: 100,
+						retryJitter: "none",
+						deadline: 5_000,
+					}),
 				),
 			);
 			return yield* Fiber.join(fiber);
@@ -1601,7 +1642,14 @@ describe("fetcher – deadline", () => {
 
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
-				Effect.flip(fetcher("/api/hang", "GET", { retries: 3, retryDelay: 100, deadline: 5_000 })),
+				Effect.flip(
+					fetcher("/api/hang", "GET", {
+						retries: 3,
+						retryDelay: 100,
+						retryJitter: "none",
+						deadline: 5_000,
+					}),
+				),
 			);
 			yield* TestClock.adjust(Duration.millis(4_999));
 			expect(attempts).toBe(1);
@@ -1633,7 +1681,12 @@ describe("fetcher – deadline", () => {
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
 				Effect.flip(
-					fetcher("/api/late-hang", "GET", { retries: 3, retryDelay: 1_000, deadline: 5_000 }),
+					fetcher("/api/late-hang", "GET", {
+						retries: 3,
+						retryDelay: 1_000,
+						retryJitter: "none",
+						deadline: 5_000,
+					}),
 				),
 			);
 			yield* TestClock.adjust(Duration.millis(1_000));
@@ -1663,7 +1716,12 @@ describe("fetcher – deadline", () => {
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
 				Effect.flip(
-					fetcher("/api/backoff", "GET", { retries: 5, retryDelay: 1_000, deadline: 2_500 }),
+					fetcher("/api/backoff", "GET", {
+						retries: 5,
+						retryDelay: 1_000,
+						retryJitter: "none",
+						deadline: 2_500,
+					}),
 				),
 			);
 			// Attempt 2 runs after the 1 s backoff; the next 2 s backoff would end at 3 s.
@@ -1917,7 +1975,11 @@ describe("fetcher – tracing & secret redaction", () => {
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
 				Effect.flip(
-					fetcher("https://api.example.com/flaky", "GET", { retries: 2, retryDelay: 100 }),
+					fetcher("https://api.example.com/flaky", "GET", {
+						retries: 2,
+						retryDelay: 100,
+						retryJitter: "none",
+					}),
 				),
 			);
 			yield* TestClock.adjust(Duration.millis(300));
@@ -1955,7 +2017,7 @@ describe("fetcher – tracing & secret redaction", () => {
 			),
 		);
 
-		expect(fetcherSpan(spans)?.attributes["error.type"]).toBe("FetcherError");
+		expect(fetcherSpan(spans)?.attributes["error.type"]).toBe("FetcherTransportError");
 	});
 
 	it("never puts the response body on the span (attributes, failure status, events)", async () => {
@@ -1975,8 +2037,9 @@ describe("fetcher – tracing & secret redaction", () => {
 			),
 		);
 
-		// The caller still gets the real error, upstream body included.
-		expect(error.message).toContain("BODY-SECRET-xyz");
+		// The caller still gets the upstream body, in the excerpt and never the message.
+		expect((error as FetcherError).bodyExcerpt).toContain("BODY-SECRET-xyz");
+		expect(error.message).not.toContain("BODY-SECRET-xyz");
 		const span = fetcherSpan(spans);
 		expect(span?.failure).toBeDefined();
 		expect(span?.failure).not.toContain("BODY-SECRET-xyz");

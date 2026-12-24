@@ -176,7 +176,9 @@ describe("headers on a status failure", () => {
 		// No TestClock adjustment: a Retry-After past the deadline fails at once.
 		const program = Effect.gen(function* () {
 			const fiber = yield* Effect.forkChild(
-				Effect.flip(get(URL_, { retries: 3, retryDelay: 100, deadline: 5_000 })),
+				Effect.flip(
+					get(URL_, { retries: 3, retryDelay: 100, retryJitter: "none", deadline: 5_000 }),
+				),
 			);
 			return yield* Fiber.join(fiber);
 		});
@@ -363,25 +365,15 @@ describe("where the headers are not", () => {
 		expect(error.toSafeJSON()).not.toHaveProperty("headers");
 	});
 
-	it("is left out of JSON under future.bodyFreeMessages", async () => {
-		const error = await failure(
-			get(URL_, { retries: 0, future: { bodyFreeMessages: true } }),
-			answering(404, { etag: '"v10"' }),
-		);
+	it("is left out of JSON, which keeps the url", async () => {
+		const error = await failure(get(URL_, { retries: 0 }), answering(404, { etag: '"v10"' }));
 
 		expect(error.headers).toStrictEqual({ etag: '"v10"' });
 		const json = JSON.stringify(error);
 		expect(json).toContain('"kind":"status"');
+		expect(json).toContain(`"url":${JSON.stringify(URL_)}`);
 		expect(json).not.toContain("headers");
 		expect(json).not.toContain("v10");
-	});
-
-	it("is in JSON without future.bodyFreeMessages, as url is", async () => {
-		const error = await failure(get(URL_, { retries: 0 }), answering(404, { etag: '"v17"' }));
-
-		const json = JSON.stringify(error);
-		expect(json).toContain(`"url":${JSON.stringify(URL_)}`);
-		expect(json).toContain(`"headers":${JSON.stringify({ etag: '"v17"' })}`);
 	});
 
 	it("is kept by the body-free copy, since headers are not body text", async () => {

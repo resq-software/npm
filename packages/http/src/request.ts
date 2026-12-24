@@ -25,7 +25,7 @@
 
 import type { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
-import type { FetcherError, FetcherValidationError } from "./errors.js";
+import type { FetcherFailure } from "./errors.js";
 import { dataOf, type ResponseEffect, runRequest } from "./run-fetch.js";
 import type {
 	FetcherRequest,
@@ -42,19 +42,15 @@ export function request<R extends TypedResponseType, _Mode extends ModeFromOptio
 		readonly responseType: R;
 		readonly schema?: undefined;
 	},
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function request<T = unknown>(
 	init: FetcherRequest<T>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	init: FetcherRequest<Schema.Schema.Type<S>> & { schema: S },
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue a request described by one options object: `url`, `method` (default
@@ -62,8 +58,7 @@ export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
  * runs the verbs' path, so it resolves and fails as the verb for its method
  * does, with the same checks, retries, redirects and hooks.
  *
- * Its body follows 4.0's rules whatever `future.strictBody` says, as a new entry
- * point can: only `undefined` means "no body" (`null` is sent as the JSON
+ * Its body follows the same rules as every verb's: only `undefined` means "no body" (`null` is sent as the JSON
  * document `null`), a `GET` or `HEAD` body fails before anything is sent
  * (`body-not-allowed`), a `DELETE` or `OPTIONS` body is sent, and `"json"` and
  * `"text"` refuse a body they would not send as written (`body-type-mismatch`).
@@ -90,7 +85,7 @@ export function request<S extends SyncSchema<Schema.Schema.Type<S>>>(
  */
 export function request<T = unknown>(
 	init: FetcherRequest<T>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runRequest<T>(init, undefined, false));
 }
 
@@ -114,8 +109,9 @@ export function requestResponse<S extends SyncSchema<Schema.Schema.Type<S>>>(
 /**
  * Issue a request as {@link request} does, and resolve to the
  * {@link FetcherResponse}: its `data`, `status`, `headers`, URLs, `attempts` and
- * duration. A `HEAD` call resolves with no data (`undefined`), as
- * `headResponse()` does; `request()` resolves it to `null`, as `head()` does.
+ * duration. A `HEAD` call resolves with no data (`undefined`), as `head()` and
+ * `headResponse()` do; `request()` resolves it to `null`, as
+ * `fetcher(url, "HEAD")` does.
  *
  * @example
  * ```ts

@@ -371,7 +371,13 @@ describe("the retryBudget option", () => {
 	it("takes no token when the next wait cannot fit in the deadline", async () => {
 		const budget = retryBudget({ initial: 3, max: 3, ratio: 0 });
 		const { exit } = await runTimed(
-			get(TARGET, { retries: 3, retryDelay: 1_000, deadline: 500, retryBudget: budget }),
+			get(TARGET, {
+				retries: 3,
+				retryDelay: 1_000,
+				retryJitter: "none",
+				deadline: 500,
+				retryBudget: budget,
+			}),
 			answering(status(503)).layer,
 		);
 		expect(failureOf(exit)).toMatchObject({ kind: "deadline" });
@@ -492,14 +498,13 @@ describe("the retryBudget option", () => {
 		expect(viaFetcher.state.sent).toBe(1);
 	});
 
-	it("leaves onError to fire once, with the vetoed attempt's error, under terminalOnError", async () => {
+	it("leaves onError to fire once, with the vetoed attempt's error", async () => {
 		const errors: unknown[] = [];
 		const exit = await run(
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 0,
 				retryBudget: retryBudget({ initial: 0, max: 0 }),
-				future: { terminalOnError: true },
 				onError: (error) => {
 					errors.push(error);
 				},
@@ -581,18 +586,18 @@ describe("earning tokens", () => {
 		expect(await earnsAfter(status(404))).toBe(0.5);
 		expect(await earnsAfter(status(400))).toBe(0.5);
 		expect(await earnsAfter(status(304))).toBe(0.5);
-		// Today's rule does not retry a 408; 4.0's does.
-		expect(await earnsAfter(status(408))).toBe(0.5);
-		expect(await earnsAfter(status(408), { future: { strictRetry: true } })).toBe(0);
+		// Only the statuses in DEFAULT_RETRY_STATUSES are retried: not every 5xx.
+		expect(await earnsAfter(status(501))).toBe(0.5);
+		expect(await earnsAfter(status(505))).toBe(0.5);
 	});
 
 	it("earns nothing for a status a struggling service gives", async () => {
 		expect(await earnsAfter(status(503))).toBe(0);
 		expect(await earnsAfter(status(429))).toBe(0);
 		expect(await earnsAfter(status(500))).toBe(0);
-		// Today's rule retries every 5xx; 4.0's only those on its list.
-		expect(await earnsAfter(status(501))).toBe(0);
-		expect(await earnsAfter(status(501), { future: { strictRetry: true } })).toBe(0.5);
+		expect(await earnsAfter(status(408))).toBe(0);
+		expect(await earnsAfter(status(502))).toBe(0);
+		expect(await earnsAfter(status(504))).toBe(0);
 	});
 
 	it("earns for a 2xx body that was not JSON or did not match the schema", async () => {
@@ -628,7 +633,6 @@ describe("earning tokens", () => {
 		const exit = await run(
 			get(TARGET, {
 				blockedHosts: ["evil.test"],
-				future: { checkedRedirects: true },
 				retryBudget: budget,
 			}),
 			answering(toBlocked).layer,
@@ -661,13 +665,12 @@ describe("earning tokens", () => {
 		expect(budget.tokens).toBe(0);
 	});
 
-	it("earns nothing when the call is interrupted while its terminal onError runs", async () => {
+	it("earns nothing when the call is interrupted while onError runs", async () => {
 		const budget = retryBudget({ initial: 0, max: 10, ratio: 0.5 });
 		let errorsSeen = 0;
 		const { exit } = await runTimed(
 			get(TARGET, {
 				retryBudget: budget,
-				future: { terminalOnError: true },
 				onError: () => {
 					errorsSeen += 1;
 					return Effect.sleep(Duration.millis(1_000));
@@ -681,13 +684,12 @@ describe("earning tokens", () => {
 		expect(budget.tokens).toBe(0);
 	});
 
-	it("earns once its terminal onError has run, for a status it does not retry", async () => {
+	it("earns once onError has run, for a status it does not retry", async () => {
 		const budget = retryBudget({ initial: 0, max: 10, ratio: 0.5 });
 		let tokensDuringOnError: number | undefined;
 		const { exit } = await runTimed(
 			get(TARGET, {
 				retryBudget: budget,
-				future: { terminalOnError: true },
 				onError: () => {
 					tokensDuringOnError = budget.tokens;
 					return Effect.sleep(Duration.millis(100));
@@ -711,6 +713,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 100,
+				retryJitter: "none",
 				deadline: 150,
 				retryBudget: budget,
 				onAttemptError: waiting(60),
@@ -730,6 +733,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 10,
+				retryJitter: "none",
 				deadline: 150,
 				retryBudget: budget,
 				onRetry: waiting(1_000),
@@ -750,6 +754,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				signal: controller.signal,
 				retryBudget: budget,
 			}),
@@ -766,7 +771,7 @@ describe("giving a token back", () => {
 		const budget = retryBudget({ initial: 1, max: 1 });
 		const service = answering(status(503));
 		const { exit } = await runTimed(
-			get(TARGET, { retries: 3, retryDelay: 1_000, retryBudget: budget }),
+			get(TARGET, { retries: 3, retryDelay: 1_000, retryJitter: "none", retryBudget: budget }),
 			service.layer,
 			{ at: 500, run: (fiber) => Fiber.interrupt(fiber) },
 		);
@@ -783,6 +788,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 10,
+				retryJitter: "none",
 				deadline: 150,
 				retryBudget: budget,
 				onAttempt: ({ attempt }) => {
@@ -807,6 +813,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 10,
+				retryJitter: "none",
 				signal: controller.signal,
 				retryBudget: budget,
 				onAttempt: ({ attempt }) => {
@@ -828,6 +835,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 10,
+				retryJitter: "none",
 				retryBudget: budget,
 				onAttempt: ({ attempt }) =>
 					attempt === 1 ? undefined : Effect.sleep(Duration.millis(1_000)),
@@ -848,6 +856,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 10,
+				retryJitter: "none",
 				signal: controller.signal,
 				retryBudget: budget,
 			}),
@@ -868,6 +877,7 @@ describe("giving a token back", () => {
 			get(TARGET, {
 				retries: 3,
 				retryDelay: 1_000,
+				retryJitter: "none",
 				signal: controller.signal,
 				retryBudget: budget,
 			}),

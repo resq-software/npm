@@ -134,7 +134,7 @@ export const findInvalidIdempotencyKey = (
 };
 
 /**
- * The methods RFC 9110 §9.2.2 calls idempotent, which 4.0's retry rule retries
+ * The methods RFC 9110 §9.2.2 calls idempotent, which the built-in retry rule retries
  * without an idempotency key. Any other method (`POST`, `PATCH`, or one only a
  * JavaScript caller can pass) is retried by default only when every request
  * that carried it also carried a key.
@@ -171,7 +171,7 @@ export const carriesUsableIdempotencyKey = (headers: Readonly<Record<string, str
 };
 
 /**
- * Under `future.strictRetry`, what one run's latest attempt sent, the hops the
+ * What one run's latest attempt sent, the hops the
  * fetcher followed itself included: `true` when every request it sent with a
  * method that is not idempotent carried a usable idempotency key (or it sent
  * none with such a method), `false` when one went without, and `undefined`

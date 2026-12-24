@@ -27,9 +27,9 @@
 
 import type { Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
-import type { FetcherError, FetcherValidationError } from "./errors.js";
+import type { FetcherFailure } from "./errors.js";
 import type { EncodableBody } from "./request-body.js";
-import { BODY_OPTION, dataOf, runFetch } from "./run-fetch.js";
+import { BODY_OPTION, dataOf, type ResponseEffect, runFetch, runHead } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -56,7 +56,7 @@ export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptio
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -66,18 +66,14 @@ export function fetcher<T = unknown>(
 	method?: "GET" | undefined,
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	input: string,
 	method: "GET",
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	input: string,
@@ -88,7 +84,7 @@ export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptio
 	},
 	params?: QueryParams,
 	body?: RequestBody,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -96,7 +92,7 @@ export function fetcher<T = unknown>(
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
 	body?: RequestBody,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	input: string,
@@ -104,11 +100,7 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
 	body?: RequestBody,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	input: string,
@@ -120,7 +112,7 @@ export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptio
 	},
 	params?: QueryParams,
 	body?: RawBody,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -128,7 +120,7 @@ export function fetcher<T = unknown>(
 	options: FetcherOptions<T> & { readonly bodyType: "raw" },
 	params?: QueryParams,
 	body?: RawBody,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	input: string,
@@ -136,11 +128,7 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
 	params?: QueryParams,
 	body?: RawBody,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	input: string,
@@ -152,7 +140,7 @@ export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptio
 	},
 	params?: QueryParams,
 	body?: UrlEncodedBody,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
@@ -160,7 +148,7 @@ export function fetcher<T = unknown>(
 	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
 	params?: QueryParams,
 	body?: UrlEncodedBody,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	input: string,
@@ -168,11 +156,7 @@ export function fetcher<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
 	params?: QueryParams,
 	body?: UrlEncodedBody,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	input: string,
@@ -182,14 +166,14 @@ export function fetcher<R extends TypedResponseType, _Mode extends ModeFromOptio
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function fetcher<T = unknown>(
 	input: string,
 	method: "DELETE" | "OPTIONS" | "HEAD",
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Effect-based HTTP client with retry, timeout, schema validation,
@@ -226,25 +210,24 @@ export function fetcher<T = unknown>(
  * a retried call can outlive a single `timeout` window. As side
  * effects, a run performs network I/O, reads the runtime environment
  * and base-URL globals (or calls `options.baseUrl`), and invokes
- * `options.onError` — possibly more than once, or exactly once per failed
- * call under `future.terminalOnError` (see {@link FetcherOptions.onError}).
+ * `options.onError` once per failed call (see {@link FetcherOptions.onError}).
  *
  * @typeParam T - Response shape inferred from `options.schema` when
  *   provided, otherwise `unknown`.
  *
  * @param input - URL or path. Absolute (`http(s)://…`) is used
- *   verbatim; relative paths are joined to the resolved base URL. Under
- *   `future.strictUrls` an input naming another scheme (`file:`, `data:`, ...)
- *   fails pre-flight as `scheme-not-allowed`.
+ *   verbatim; relative paths are joined to the resolved base URL. An input
+ *   naming another scheme (`file:`, `data:`, ...) fails pre-flight as
+ *   `scheme-not-allowed`.
  * @param method - HTTP verb. Defaults to `"GET"`.
  * @param options - {@link FetcherOptions} (retries, timeout, headers,
  *   schema, abort signal, …).
  * @param params - Optional query parameters. Array values are
  *   serialised as repeated keys.
- * @param body - Optional request body for POST/PUT/PATCH. Encoded
- *   per `options.bodyType` (default `"json"`). Under `future.strictBody` it is
- *   also sent with DELETE and OPTIONS, refused with GET and HEAD, and `null` is
- *   sent rather than dropped (see {@link FutureOptions.strictBody}).
+ * @param body - Optional request body. Encoded per `options.bodyType` (default
+ *   `"json"`). Only `undefined` means "no body": `null` is sent as the JSON
+ *   document `null`. It is sent with any method but GET and HEAD, which refuse
+ *   it as `body-not-allowed`.
  *
  * @returns An `Effect` that yields the parsed (and optionally
  *   schema-validated) response or fails with `FetcherError |
@@ -257,7 +240,7 @@ export function fetcher<T = unknown>(
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
 	body?: EncodableBody,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runFetch(input, method, options, params, body));
 }
 
@@ -268,23 +251,19 @@ export function get<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function get<T = unknown>(
 	url: string,
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function get<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue an HTTP GET. Convenience wrapper around {@link fetcher}.
@@ -311,25 +290,21 @@ export function post<R extends TypedResponseType, _Mode extends ModeFromOptions>
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<T = unknown>(
 	url: string,
 	body?: RequestBody,
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: RequestBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
@@ -340,25 +315,21 @@ export function post<R extends TypedResponseType, _Mode extends ModeFromOptions>
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<T = unknown>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<T> & { readonly bodyType: "raw" },
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
@@ -369,25 +340,21 @@ export function post<R extends TypedResponseType, _Mode extends ModeFromOptions>
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<T = unknown>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function post<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue an HTTP POST with a JSON body (or text/form when overridden
@@ -403,7 +370,7 @@ export function post<T = unknown>(
 	body?: EncodableBody,
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runFetch(url, "POST", options, params, body));
 }
 
@@ -415,25 +382,21 @@ export function put<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<T = unknown>(
 	url: string,
 	body?: RequestBody,
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: RequestBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
@@ -444,25 +407,21 @@ export function put<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<T = unknown>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<T> & { readonly bodyType: "raw" },
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
@@ -473,25 +432,21 @@ export function put<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<T = unknown>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function put<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue an HTTP PUT (full-resource replace). Convenience wrapper
@@ -502,7 +457,7 @@ export function put<T = unknown>(
 	body?: EncodableBody,
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runFetch(url, "PUT", options, params, body));
 }
 
@@ -514,25 +469,21 @@ export function patch<R extends TypedResponseType, _Mode extends ModeFromOptions
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<T = unknown>(
 	url: string,
 	body?: RequestBody,
 	options?: FetcherOptions<T>,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: RequestBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
@@ -543,25 +494,21 @@ export function patch<R extends TypedResponseType, _Mode extends ModeFromOptions
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<T = unknown>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<T> & { readonly bodyType: "raw" },
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: RawBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "raw"; schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 	url: string,
@@ -572,25 +519,21 @@ export function patch<R extends TypedResponseType, _Mode extends ModeFromOptions
 		readonly schema?: undefined;
 	},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<T = unknown>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<T> & { readonly bodyType: "urlencoded" },
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function patch<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	body: UrlEncodedBody,
 	options: FetcherOptions<Schema.Schema.Type<S>> & { readonly bodyType: "urlencoded"; schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue an HTTP PATCH (partial update). Convenience wrapper around
@@ -601,7 +544,7 @@ export function patch<T = unknown>(
 	body?: EncodableBody,
 	options: FetcherOptions<T> = {},
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runFetch(url, "PATCH", options, params, body));
 }
 
@@ -613,32 +556,27 @@ export function del<R extends TypedResponseType, _Mode extends ModeFromOptions>(
 			readonly schema?: undefined;
 		},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function del<T = unknown>(
 	url: string,
 	options?: FetcherOptions<T> & BodyOptions,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function del<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	options: FetcherOptions<Schema.Schema.Type<S>> & BodyOptions & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue an HTTP DELETE. Named `del` because `delete` is a reserved
  * keyword. Convenience wrapper around {@link fetcher}.
  *
  * A body goes in `options.body`, typed by `options.bodyType` (see
- * {@link BodyOptions}), and is sent under 4.0's rules whatever
- * `future.strictBody` says: only `undefined` means "no body", and `null` is sent
- * as the JSON document `null`.
+ * {@link BodyOptions}). Only `undefined` means "no body", and `null` is sent as
+ * the JSON document `null`.
  *
  * @example
  * ```ts
@@ -649,7 +587,7 @@ export function del<T = unknown>(
 	url: string,
 	options: FetcherOptions<T> & BodyOptions = {},
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runFetch(url, "DELETE", options, params, BODY_OPTION));
 }
 
@@ -661,23 +599,19 @@ export function options<R extends TypedResponseType, _Mode extends ModeFromOptio
 			readonly schema?: undefined;
 		},
 	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<ResponseData<R>, FetcherFailure, HttpClient.HttpClient>;
 
 export function options<T = unknown>(
 	url: string,
 	options?: FetcherOptions<T> & BodyOptions,
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient>;
 
 export function options<S extends SyncSchema<Schema.Schema.Type<S>>>(
 	url: string,
 	options: FetcherOptions<Schema.Schema.Type<S>> & BodyOptions & { schema: S },
 	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
+): Effect.Effect<Schema.Schema.Type<S>, FetcherFailure, HttpClient.HttpClient>;
 
 /**
  * Issue an HTTP OPTIONS. Used for CORS pre-flight discovery and
@@ -690,46 +624,33 @@ export function options<T = unknown>(
 	url: string,
 	options: FetcherOptions<T> & BodyOptions = {},
 	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> {
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> {
 	return dataOf(runFetch(url, "OPTIONS", options, params, BODY_OPTION));
 }
 
-export function head<R extends TypedResponseType, _Mode extends ModeFromOptions>(
-	url: string,
-	options: FetcherOptions<ResponseData<R>> & {
-		readonly responseType: R;
-		readonly schema?: undefined;
-	},
-	params?: QueryParams,
-): Effect.Effect<ResponseData<R>, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
-
-export function head<T = unknown>(
-	url: string,
-	options?: FetcherOptions<T>,
-	params?: QueryParams,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
-
-export function head<S extends SyncSchema<Schema.Schema.Type<S>>>(
-	url: string,
-	options: FetcherOptions<Schema.Schema.Type<S>> & { schema: S },
-	params?: QueryParams,
-): Effect.Effect<
-	Schema.Schema.Type<S>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
->;
-
 /**
- * Issue an HTTP HEAD (response headers only, no body). Convenience
- * wrapper around {@link fetcher}.
+ * Issue an HTTP HEAD and resolve to the {@link FetcherResponse} with no data:
+ * its `status`, `headers` (`Content-Length`, `ETag`, ...), URLs, attempts and
+ * trace ID. `head()` and `headResponse()` are the same call. A non-2xx status
+ * fails with a {@link FetcherStatusError}.
  *
- * Resolves to `null` on any `2xx`, because a HEAD response has no body; the
- * response headers are not returned. Use it as an existence or reachability
- * check (a non-2xx status fails with a {@link FetcherError} carrying `status`),
- * not to read `Content-Length`, `ETag` or other headers.
+ * A `HEAD` response has no body, so `head()` takes no `schema`; one passed
+ * anyway (without types, or through a cast) fails the call as `invalid-option`
+ * before anything is sent. To resolve a `HEAD` call to `null` instead, as
+ * `head()` did before 4.0, call `fetcher(url, "HEAD")`.
+ *
+ * @example
+ * ```ts
+ * const { status, headers } = yield* head("/files/report.pdf");
+ * const size = Number(headers["content-length"]);
+ * ```
  */
-export function head<T = unknown>(url: string, options?: FetcherOptions<T>, params?: QueryParams) {
-	return fetcher<T>(url, "HEAD", options, params);
+export function head(
+	url: string,
+	options: Omit<FetcherOptions<unknown>, "schema"> = {},
+	params?: QueryParams,
+): ResponseEffect<void> {
+	return runHead(url, options, params);
 }
 
 //#endregion

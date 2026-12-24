@@ -33,11 +33,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
 	delResponse,
 	type FetcherOptions,
+	FetcherRejectedError,
 	type FetcherResponse,
+	fetcher,
 	get,
 	getResponse,
 	head,
 	headResponse,
+	makeFetcher,
 	optionsResponse,
 	patchResponse,
 	post,
@@ -174,10 +177,110 @@ describe("the plain verbs", () => {
 		});
 	});
 
-	it("head keeps resolving to null", async () => {
+	it("head resolves to the response with no data, as headResponse does", async () => {
+		const reply = () =>
+			new Response(null, { status: 200, headers: { "content-length": "42", etag: '"v1"' } });
+
+		const viaHead = await succeed(head(`${ORIGIN}/file`), scripted(reply).layer);
+		const viaHeadResponse = await succeed(headResponse(`${ORIGIN}/file`), scripted(reply).layer);
+
+		expect(viaHead.data).toBeUndefined();
+		expect(viaHead.status).toBe(200);
+		expect(viaHead.headers["content-length"]).toBe("42");
+		expect(viaHead.headers.etag).toBe('"v1"');
+		expect({ ...viaHead, durationMs: 0, traceId: "" }).toEqual({
+			...viaHeadResponse,
+			durationMs: 0,
+			traceId: "",
+		});
+	});
+
+	it("fetcher(url, 'HEAD') keeps resolving to null", async () => {
 		const { layer } = scripted(() => new Response(null, { status: 200 }));
 
-		await expect(succeed(head(`${ORIGIN}/file`), layer)).resolves.toBeNull();
+		await expect(succeed(fetcher(`${ORIGIN}/file`, "HEAD"), layer)).resolves.toBeNull();
+	});
+});
+
+describe("head() and a schema", () => {
+	/** The typed failure a call ended with; throws when it succeeded or died. */
+	const failed = async <A, E>(
+		effect: Effect.Effect<A, E, HttpClient.HttpClient>,
+		layer: Layer.Layer<HttpClient.HttpClient>,
+	): Promise<E> => {
+		const exit = await Effect.runPromise(Effect.exit(effect.pipe(Effect.provide(layer))));
+		if (Exit.isSuccess(exit)) throw new Error("expected the call to fail");
+		const reason = exit.cause.reasons.find((candidate) => candidate._tag === "Fail");
+		if (reason === undefined) throw new Error(`expected a typed failure: ${exit.cause}`);
+		return reason.error;
+	};
+	type HeadOptions = Omit<FetcherOptions<unknown>, "schema">;
+	/** Options with a schema, as a caller without types (or a cast) can pass them. */
+	const withSchema = (extra: HeadOptions = {}): HeadOptions =>
+		({ ...extra, schema: Schema.Struct({ id: Schema.Number }) }) as HeadOptions;
+	const empty = () => new Response(null, { status: 200 });
+	const api = makeFetcher({ baseUrl: ORIGIN });
+	const TARGET = `${ORIGIN}/file?token=hunter2`;
+
+	it.each([
+		["head()", (options: HeadOptions) => head(TARGET, options)],
+		["headResponse()", (options: HeadOptions) => headResponse(TARGET, options)],
+		["a client's head()", (options: HeadOptions) => api.head("/file?token=hunter2", options)],
+		[
+			"a client's headResponse()",
+			(options: HeadOptions) => api.headResponse("/file?token=hunter2", options),
+		],
+	] as const)("%s refuses it before anything is sent, once to onError", async (_label, call) => {
+		const { layer, requests } = scripted(empty);
+		const seen: unknown[] = [];
+
+		const error = await failed(call(withSchema({ onError: (e) => seen.push(e) })), layer);
+
+		expect(error).toBeInstanceOf(FetcherRejectedError);
+		expect(error).toMatchObject({ kind: "rejected", reason: "invalid-option", attempt: 1 });
+		expect(error.message).toContain('"schema"');
+		expect(error.url).toContain("/file");
+		expect(error.url).not.toContain("hunter2");
+		expect(requests).toHaveLength(0);
+		expect(seen).toEqual([error]);
+	});
+
+	it("lets a schema getter's throw propagate, as every verb does with an option's getter", async () => {
+		const thrown = new Error("schema getter");
+		const unreadable = (): HeadOptions =>
+			Object.defineProperty({}, "schema", {
+				enumerable: true,
+				get() {
+					throw thrown;
+				},
+			}) as HeadOptions;
+		/** What a run died with: the defects in its cause. */
+		const defects = async (effect: Effect.Effect<unknown, unknown, HttpClient.HttpClient>) => {
+			const { layer, requests } = scripted(empty);
+			const exit = await Effect.runPromise(Effect.exit(effect.pipe(Effect.provide(layer))));
+			if (Exit.isSuccess(exit)) throw new Error("expected the call to die");
+			return {
+				died: exit.cause.reasons.flatMap((reason) =>
+					reason._tag === "Die" ? [reason.defect] : [],
+				),
+				sent: requests.length,
+			};
+		};
+
+		const viaHead = await defects(head(TARGET, unreadable()));
+		const viaGet = await defects(get(TARGET, unreadable() as FetcherOptions<unknown>));
+
+		expect(viaHead).toEqual({ died: [thrown], sent: 0 });
+		expect(viaGet).toEqual(viaHead);
+	});
+
+	it("sends a HEAD whose schema is undefined", async () => {
+		const { layer, requests } = scripted(empty);
+
+		const response = await succeed(head(TARGET, { schema: undefined } as HeadOptions), layer);
+
+		expect(response.data).toBeUndefined();
+		expect(requests.map((request) => request.method)).toEqual(["HEAD"]);
 	});
 });
 
@@ -286,17 +389,14 @@ describe("FetcherResponse: redirects the fetcher follows", () => {
 		expect(response.finalUrl).toBe(`${ORIGIN}/same`);
 	});
 
-	it("reports redirected under future.checkedRedirects", async () => {
+	it("reports redirected when the fetcher follows a redirect itself", async () => {
 		const { layer } = scripted((request) =>
 			pathOf(request) === "/start"
 				? new Response(null, { status: 301, headers: { location: "/moved" } })
 				: json({ ok: true }),
 		);
 
-		const response = await succeed(
-			getResponse(`${ORIGIN}/start`, { future: { checkedRedirects: true } }),
-			layer,
-		);
+		const response = await succeed(getResponse(`${ORIGIN}/start`), layer);
 
 		expect(response).toMatchObject({ redirected: true, finalUrl: `${ORIGIN}/moved` });
 	});
@@ -429,7 +529,7 @@ describe("FetcherResponse: attempts, duration and trace ID", () => {
 		);
 
 		const response = await succeed(
-			getResponse(`${ORIGIN}/items`, { retries: 3, retryDelay: 1 }),
+			getResponse(`${ORIGIN}/items`, { retries: 3, retryDelay: 1, retryJitter: "none" }),
 			layer,
 		);
 
@@ -443,7 +543,7 @@ describe("FetcherResponse: attempts, duration and trace ID", () => {
 		);
 
 		const response = await succeed(
-			getResponse(`${ORIGIN}/items`, { retries: 1, retryDelay: 40 }),
+			getResponse(`${ORIGIN}/items`, { retries: 1, retryDelay: 40, retryJitter: "none" }),
 			layer,
 		);
 

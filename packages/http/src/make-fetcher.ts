@@ -35,7 +35,7 @@ import type {
 	postResponse,
 	putResponse,
 } from "./response-verbs.js";
-import { BODY_OPTION, dataOf, runFetch, runRequest, withoutData } from "./run-fetch.js";
+import { BODY_OPTION, dataOf, runFetch, runHead, runRequest } from "./run-fetch.js";
 import type {
 	BodyOptions,
 	FetcherOptions,
@@ -80,11 +80,12 @@ export interface Fetcher {
  *   any redirect hop.
  * - `headers` merge with names compared ignoring case, and `originHeaders` per
  *   origin; the call wins a clash.
- * - `onAttemptError` and `onRetry` compose: the default's runs first, then the
- *   call's, and a failure of one does not stop the other. `onError` composes
- *   too when either side sets `future.terminalOnError`, under which it follows
- *   the hook rules; otherwise the call's replaces the default's.
- * - `future` merges per flag: a call can turn a flag on, not off.
+ * - `onAttempt`, `onAttemptError`, `onRetry`, `onSettled` and `onError`
+ *   compose: the default's runs first, then the call's, and a failure of one
+ *   does not stop the other. A call that passes the default's own function runs
+ *   it once.
+ * - The deprecated `future` is checked on either side as on a call, and changes
+ *   nothing.
  * - `signal`s combine, so either one aborts the call.
  * - `idempotencyKey: true` makes a new key for every call; a key is never shared.
  * - Every other option, `retryOn` included, is replaced by the call's.
@@ -160,8 +161,11 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			callOptions?: FetcherOptions<T> & BodyOptions,
 			params?: QueryParams,
 		) => dataOf(run(url, "OPTIONS", callOptions, params, BODY_OPTION))) as typeof options,
-		head: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
-			dataOf(run(url, "HEAD", callOptions, params, undefined))) as typeof head,
+		head: ((
+			url: string,
+			callOptions?: Omit<FetcherOptions<unknown>, "schema">,
+			params?: QueryParams,
+		) => runHead(url, callOptions ?? {}, params, client)) as typeof head,
 		getResponse: (<T>(url: string, callOptions?: FetcherOptions<T>, params?: QueryParams) =>
 			run(url, "GET", callOptions, params, undefined)) as typeof getResponse,
 		postResponse: (<T>(
@@ -196,7 +200,7 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			url: string,
 			callOptions?: Omit<FetcherOptions<unknown>, "schema">,
 			params?: QueryParams,
-		) => withoutData(run(url, "HEAD", callOptions, params, undefined))) as typeof headResponse,
+		) => runHead(url, callOptions ?? {}, params, client)) as typeof headResponse,
 		request: (<T>(init: FetcherRequest<T>) =>
 			dataOf(runRequest<T>(init, client, false))) as typeof request,
 		requestResponse: (<T>(init: FetcherRequest<T>) =>

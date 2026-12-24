@@ -38,15 +38,12 @@ import type { HttpMethod, RawBody, RequestBody, UrlEncodedBody } from "./types.j
 export type EncodableBody = RequestBody | RawBody | UrlEncodedBody;
 
 /**
- * A call's body, and whether it is sent under 4.0's rules whatever
- * `future.strictBody` says: a body `request()` takes, or `options.body` on
- * `del()` and `options()`, is (see {@link encodeRequest}).
+ * A call's body, as {@link encodeRequest} sends it.
  *
  * @internal
  */
 export interface CallBody {
 	readonly value: EncodableBody | undefined;
-	readonly strict: boolean;
 }
 
 /**
@@ -71,18 +68,14 @@ export type EncodedRequest =
 //#region Internal
 
 /**
- * Builds the request for `method` and `url` and attaches `body`.
- *
- * Today's rule attaches it when the method carries one (`POST`, `PUT`, `PATCH`)
- * and it is not `null` or `undefined`, and drops it otherwise. Under
- * `future.strictBody` (`strict`), 4.0's: only `undefined` is no body, a `GET` or
- * `HEAD` body is refused (`body-not-allowed`), any other method sends it, and
+ * Builds the request for `method` and `url` and attaches `body`, sent as
+ * written or refused: only `undefined` is no body, a `GET` or `HEAD` body is
+ * refused (`body-not-allowed`), any other method sends it, and
  * {@link checkStrictBody} refuses a body `"json"` or `"text"` would not send as
  * written; what it decided is handed to the encoder, which does not decide
  * again.
  *
  * @param url - The wire URL (no fragment).
- * @param strict - `future.strictBody`.
  * @internal
  */
 export const encodeRequest = (
@@ -90,14 +83,8 @@ export const encodeRequest = (
 	url: string,
 	body: EncodableBody | undefined,
 	bodyType: BodyType,
-	strict = false,
 ): EncodedRequest => {
 	const request = buildRequest(method, url);
-	if (!strict) {
-		return body != null && (method === "POST" || method === "PUT" || method === "PATCH")
-			? encodeBody(request, body, bodyType)
-			: { _tag: "Encoded", request };
-	}
 	if (body === undefined) return { _tag: "Encoded", request };
 	if (method === "GET" || method === "HEAD") {
 		return {
@@ -222,7 +209,7 @@ type StrictCheck =
 	StrictRefusal | { readonly _tag: "Checked"; readonly formData: boolean | undefined };
 
 /**
- * Under `future.strictBody`, refuses a body that `bodyType` `"json"` or `"text"`
+ * Refuses a body that `bodyType` `"json"` or `"text"`
  * would not send as written: a function or a symbol (text would send its
  * source or `Symbol(...)`), or an object that is not a plain object, an array
  * or a `FormData` of this realm: a `Blob`, a buffer, a `Date`, a `Map`, a class
@@ -291,7 +278,7 @@ const isFormDataPrototype = (proto: unknown): boolean => {
 };
 
 /**
- * Whether `future.strictBody` lets `"json"` or `"text"` send `body`, whose
+ * Whether `"json"` or `"text"` may send `body`, whose
  * prototype `proto` the caller has read: an array, or a plain object (no
  * prototype, or `Object.prototype` of some realm). This realm's
  * `Object.prototype` is recognised by identity, whatever its `constructor`

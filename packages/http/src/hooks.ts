@@ -17,12 +17,12 @@
 
 /**
  * Runs the hooks that only observe a call (`onAttempt`, `onAttemptError`,
- * `onRetry`, `onSettled`, and `onError` under `future.terminalOnError`) so that nothing they do changes its
+ * `onRetry`, `onSettled` and `onError`) so that nothing they do changes its
  * outcome: a throw, a rejected promise, a failed Effect and a defect are all
  * caught and recorded on the current span by the hook's name alone, since the
  * failure itself can quote a response body. An interruption is never caught:
  * the deadline, the signal and the caller can always end a hook. A throw from
- * `retryOn` under the same flag is recorded the same way
+ * `retryOn` is recorded the same way
  * ({@link recordHookFailure}).
  *
  * @module
@@ -30,6 +30,7 @@
  */
 
 import { Cause, Clock, Effect, Exit, Fiber, Option } from "effect";
+import { withCallerTracing } from "./tracing.js";
 
 //#region Types
 
@@ -42,7 +43,7 @@ export type ObserverName = "onAttempt" | "onAttemptError" | "onRetry" | "onSettl
 
 /**
  * Every name a hook failure is recorded under: the observers, and `retryOn`,
- * whose throw is isolated under `future.terminalOnError`.
+ * whose throw is isolated too.
  *
  * @internal
  */
@@ -196,8 +197,10 @@ export const runObserver = (
 	run: ObserverRun = {},
 ): Effect.Effect<void> => {
 	const { limitWait, record = true } = run;
+	// The hook itself runs with the caller's tracer setting; the failure is
+	// recorded on the call's own span, a no-op one under `tracing: false`.
 	const observed = isolate(
-		Effect.suspend(() => waitForResult(invoke())),
+		withCallerTracing(Effect.suspend(() => waitForResult(invoke()))),
 		record ? recordFailure(name) : Effect.void,
 	);
 	return Effect.uninterruptibleMask((restore) =>

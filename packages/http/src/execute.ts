@@ -28,12 +28,18 @@ import { Clock, Effect } from "effect";
 import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/http";
 import { type AttemptPlan, runAttempt } from "./attempt.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
-import { asBodyFree, FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import {
+	asBodyFree,
+	createFetcherError,
+	type FetcherFailure,
+	FetcherValidationError,
+	isFetcherError,
+} from "./errors.js";
 import { IDEMPOTENCY_KEY_HEADER, type KeyWitness } from "./idempotency.js";
 import { DEFAULT_REDACTED_HEADER_NAMES, redactUrlWithPatterns } from "./observability.js";
 import { BOUNDED_DEFAULTS } from "./options.js";
 import { withOriginPermit } from "./origin-limit.js";
-import { failPreflight, hasHostLists, type Preflight } from "./preflight.js";
+import { failPreflight, type Preflight } from "./preflight.js";
 import { DEFAULT_MAX_REDIRECTS } from "./redirect.js";
 import { redirectModeFor, withMultipartBoundary } from "./redirect-policy.js";
 import { type CallBody, encodeRequest } from "./request-body.js";
@@ -47,7 +53,7 @@ import {
 	type RunState,
 	runWithRetries,
 } from "./retry.js";
-import { currentTraceId, withSanitizedSpan } from "./tracing.js";
+import { currentTraceId, withCallTracing, withSanitizedSpan } from "./tracing.js";
 import type { FetcherOptions, FetcherResponse, HttpMethod } from "./types.js";
 import { isAbsoluteHttpUrl, stripFragment } from "./url.js";
 
@@ -85,30 +91,25 @@ export const executeFetch = <T>(
 	body: CallBody,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 	progress?: CallProgress,
-): Effect.Effect<
-	FetcherResponse<T>,
-	FetcherError | FetcherValidationError,
-	HttpClient.HttpClient
-> => {
-	// Under `future.boundedDefaults`, the defaults of the options it bounds; a value
-	// the caller set, `Infinity` included, is used as it is.
-	const bounded = preflight.future.boundedDefaults;
+): Effect.Effect<FetcherResponse<T>, FetcherFailure, HttpClient.HttpClient> => {
 	// The numeric options come from pre-flight's snapshot, read once and validated
 	// there, never from `options` again.
 	const {
 		retries = 0,
 		retryDelay = 1_000,
-		maxRetryDelay = bounded ? BOUNDED_DEFAULTS.maxRetryDelay : Number.POSITIVE_INFINITY,
+		// The bounding defaults; a value the caller set, `Infinity` included, is used
+		// as it is.
+		maxRetryDelay = BOUNDED_DEFAULTS.maxRetryDelay,
 		timeout = 10_000,
 		deadline: deadlineOption,
 		maxRetryAfter = DEFAULT_MAX_RETRY_AFTER_MS,
 		maxErrorBodyChars = DEFAULT_MAX_ERROR_BODY_CHARS,
-		maxResponseBytes = bounded ? BOUNDED_DEFAULTS.maxResponseBytes : Number.POSITIVE_INFINITY,
-		maxErrorBodyBytes = bounded ? BOUNDED_DEFAULTS.maxErrorBodyBytes : Number.POSITIVE_INFINITY,
+		maxResponseBytes = BOUNDED_DEFAULTS.maxResponseBytes,
+		maxErrorBodyBytes = BOUNDED_DEFAULTS.maxErrorBodyBytes,
 		maxRedirects = DEFAULT_MAX_REDIRECTS,
 	} = preflight.numbers;
 	// Like the numbers, `retryJitter` comes from pre-flight, which validated it.
-	const retryJitter = preflight.retryJitter ?? (bounded ? BOUNDED_DEFAULTS.retryJitter : "none");
+	const retryJitter = preflight.retryJitter ?? BOUNDED_DEFAULTS.retryJitter;
 	const {
 		onError,
 		onAttempt,
@@ -131,24 +132,17 @@ export const executeFetch = <T>(
 		validationErrors,
 		bodyType,
 		responseType,
+		traced,
 		clientSpan,
-		future,
 	} = preflight;
 	const { url, parsed: parsedUrl } = target;
 	// `Infinity` means "no deadline": skip the timer instead of arming an endless one.
 	const deadline = deadlineOption === Number.POSITIVE_INFINITY ? undefined : deadlineOption;
-	// An error this run builds outside an attempt (deadline, abort, body encoding),
-	// as `future.bodyFreeMessages` would have it: serialising as its `toSafeJSON()`.
-	const finish = <E extends AttemptFailure>(error: E): E =>
-		future.bodyFreeMessages ? asBodyFree(error) : error;
-	const redirectMode = redirectModeFor(
-		originEntries,
-		hasHostLists(options),
-		idempotencyKey !== undefined,
-		future.checkedRedirects,
-	);
-	// What each attempt sent, for the `POST`/`PATCH` rule of `future.strictRetry`;
-	// written only under the flag.
+	// An error this run builds outside an attempt (deadline, abort, body encoding)
+	// serialises as its `toSafeJSON()`.
+	const finish = <E extends AttemptFailure>(error: E): E => asBodyFree(error);
+	const redirectMode = redirectModeFor(originEntries);
+	// What each attempt sent, for the `POST`/`PATCH` retry rule.
 	const keyWitness: KeyWitness = { keyed: undefined };
 
 	// OpenTelemetry server.* / url.scheme attributes only when the URL is absolute: a
@@ -195,13 +189,7 @@ export const executeFetch = <T>(
 			const startedAt = yield* Clock.currentTimeMillis;
 			const client = yield* HttpClient.HttpClient;
 
-			const encoded = encodeRequest(
-				method,
-				wireUrl,
-				body.value,
-				bodyType,
-				future.strictBody || body.strict,
-			);
+			const encoded = encodeRequest(method, wireUrl, body.value, bodyType);
 			if (encoded._tag === "Refused") {
 				// Nothing was sent, but the call still made its one attempt: it reports
 				// attempt 1, like any other failure of a first attempt. The error is
@@ -210,7 +198,7 @@ export const executeFetch = <T>(
 				const traceId = yield* currentTraceId;
 				return yield* failPreflight(
 					finish(
-						new FetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
+						createFetcherError(encoded.message, safeUrl, undefined, undefined, 1, {
 							traceId,
 							kind: "rejected",
 							reason: encoded.reason,
@@ -219,7 +207,7 @@ export const executeFetch = <T>(
 					),
 					onError,
 					// Inside the package span, so a failure of `onError` is recorded there.
-					future.terminalOnError ? { record: true } : undefined,
+					{ record: true },
 				);
 			}
 
@@ -254,13 +242,7 @@ export const executeFetch = <T>(
 				schema,
 				validationErrors,
 				clientSpan,
-				strictRetry: future.strictRetry,
 				keyWitness,
-				bodyFreeMessages: future.bodyFreeMessages,
-				checkedRedirects: future.checkedRedirects,
-				// Under `future.terminalOnError` a schema failure inside the retry cycle
-				// is not reported: `onError` fires once, for the failure the call ends with.
-				onError: future.terminalOnError ? undefined : onError,
 				safeUrl,
 				scrub,
 				redactedQueryNames,
@@ -276,8 +258,6 @@ export const executeFetch = <T>(
 				method,
 				retryJitter,
 				maxRetryDelay,
-				strictRetry: future.strictRetry,
-				terminalOnError: future.terminalOnError,
 				// Read when an attempt has failed, from what that attempt sent.
 				get keyedSend() {
 					return keyWitness.keyed;
@@ -296,11 +276,15 @@ export const executeFetch = <T>(
 						"resq.http.deadline_exceeded": true,
 						"resq.http.deadline_ms": deadline,
 					});
+					// A schema rejection lends the deadline error nothing but `lastFailure`:
+					// its `responseData` is the decoded body, not a response's.
 					const last =
-						lastFailure !== undefined && isFetcherError(lastFailure) ? lastFailure : undefined;
+						lastFailure === undefined || lastFailure instanceof FetcherValidationError
+							? undefined
+							: lastFailure;
 					return yield* Effect.fail(
 						finish(
-							new FetcherError(
+							createFetcherError(
 								"Request exceeded deadline",
 								safeUrl,
 								last?.status,
@@ -312,6 +296,7 @@ export const executeFetch = <T>(
 									bodyExcerpt: last?.bodyExcerpt,
 									headers: last?.headers,
 									cause: lastFailure,
+									lastFailure,
 									kind: "deadline",
 									deadlineMs: deadline,
 								},
@@ -333,7 +318,7 @@ export const executeFetch = <T>(
 									yield* Effect.annotateCurrentSpan({ "resq.http.aborted": true });
 									return yield* Effect.fail(
 										finish(
-											new FetcherError(
+											createFetcherError(
 												"Request aborted",
 												safeUrl,
 												undefined,
@@ -374,7 +359,7 @@ export const executeFetch = <T>(
 											Effect.fail(
 												new OriginRefusal(
 													finish(
-														new FetcherError(
+														createFetcherError(
 															`Too many calls for this origin: originLimit allows ${originLimit.concurrency} at a time and ${originLimit.maxQueue} waiting`,
 															safeUrl,
 															undefined,
@@ -389,15 +374,11 @@ export const executeFetch = <T>(
 										run,
 									),
 							}),
-					// Under `future.terminalOnError` the run calls `onError` itself, as a
-					// hook bounded by the deadline and the signal.
-					...(future.terminalOnError && onError !== undefined ? { onError } : {}),
+					// The run calls `onError` itself, once, as a hook bounded by the
+					// deadline and the signal.
+					...(onError === undefined ? {} : { onError }),
 				},
 			).pipe(
-				Effect.catch((error: AttemptFailure): Effect.Effect<never, AttemptFailure> => {
-					if (!future.terminalOnError && onError) onError(error);
-					return Effect.fail(error);
-				}),
 				Effect.tapError((error) =>
 					Effect.annotateCurrentSpan({
 						"error.type":
@@ -429,6 +410,10 @@ export const executeFetch = <T>(
 					...serverAttributes,
 				},
 			}),
+			// Outside the span, so that under `tracing: false` the span itself is a
+			// no-op one, and inside the call's other wrappers, so `onSettled` (which
+			// runs after it) keeps the caller's setting.
+			withCallTracing(traced),
 		);
 	});
 };

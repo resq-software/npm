@@ -36,6 +36,8 @@ import {
 	type FetcherValidationError,
 	type FutureOptions,
 	fetcher,
+	originLimit,
+	retryBudget,
 } from "../src/index.js";
 
 //#region Helpers
@@ -118,6 +120,10 @@ const everyOption = (future: FutureOptions): Required<MutableOptions> => ({
 	onError: () => undefined,
 	onAttemptError: () => undefined,
 	onRetry: () => undefined,
+	onAttempt: () => undefined,
+	onSettled: () => undefined,
+	retryBudget: retryBudget(),
+	originLimit: originLimit({ concurrency: 4 }),
 	timeout: 1_000,
 	deadline: 60_000,
 	respectRetryAfter: true,
@@ -137,6 +143,7 @@ const everyOption = (future: FutureOptions): Required<MutableOptions> => ({
 	future,
 	signal: new AbortController().signal,
 	bodyType: "json",
+	responseType: "json",
 	allowedHosts: ["api.test"],
 	blockedHosts: ["evil.test"],
 });
@@ -176,7 +183,7 @@ const once = (names: ReadonlyArray<string>, times = 1): Record<string, number> =
 //#region Read once
 
 describe("options are read once per run", () => {
-	it("reads every option exactly once, with every flag off or on", async () => {
+	it("reads every option exactly once, the deprecated future empty or full", async () => {
 		for (const future of [{}, ALL_FLAGS]) {
 			const { options, reads } = counted(everyOption(future));
 			const client = scripted([unavailable]);
@@ -281,12 +288,13 @@ describe("a baseUrl function that changes the options", () => {
 	});
 
 	it("keeps the hooks pre-flight checked", async () => {
-		for (const future of [{}, { terminalOnError: true }]) {
+		for (const future of [{}, { terminalOnError: true }] as const) {
 			const calls: string[] = [];
 			const options: MutableOptions = {
 				future,
 				retries: 1,
 				retryDelay: 1,
+				retryJitter: "none",
 				retryOn: () => {
 					calls.push("retryOn");
 					return true;

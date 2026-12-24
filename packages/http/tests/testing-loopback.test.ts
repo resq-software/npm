@@ -274,7 +274,9 @@ describe("loopback server: how it answers", () => {
 			expect(await response.text()).toBe("body");
 			expect(headResponse.headers.get("content-type")).toBe("text/plain; charset=utf-8");
 			expect(await headResponse.text()).toBe("");
-			expect(valueOf(await run(head(server.url)))).toBeNull();
+			const viaHead = valueOf(await run(head(server.url)));
+			expect(viaHead.data).toBeUndefined();
+			expect(viaHead.headers["content-type"]).toBe("text/plain; charset=utf-8");
 		});
 	});
 
@@ -543,7 +545,7 @@ describe("composition: Effect's combinators on a loopback client", () => {
 			const { first, second } = await Effect.runPromise(program);
 
 			expect(failureOf(first)).toMatchObject({ kind: "status", status: 503 });
-			expect(failureOf(second)).toMatchObject({ kind: "transport", reason: "circuit-open" });
+			expect(failureOf(second)).toMatchObject({ kind: "rejected", reason: "circuit-open" });
 			expect(server.requests).toHaveLength(1);
 		});
 	});
@@ -585,7 +587,7 @@ describe("composition: Effect's combinators on a loopback client", () => {
 			);
 
 			expect(valueOf(passed)).toEqual({ ok: true });
-			expect(failureOf(refused)).toMatchObject({ kind: "transport", reason: "client-error" });
+			expect(failureOf(refused)).toMatchObject({ kind: "rejected", reason: "client-error" });
 			expect(server.requests).toHaveLength(1);
 		});
 	});
@@ -603,6 +605,7 @@ describe("resilience: the retry budget and the origin limit under concurrent loa
 			const options = {
 				retries: 3,
 				retryDelay: 10,
+				retryJitter: "none",
 				retryBudget: budget,
 				originLimit: limit,
 			} as const;
@@ -631,7 +634,14 @@ describe("resilience: the retry budget and the origin limit under concurrent loa
 			},
 			async (server) => {
 				const limit = originLimit({ concurrency: 1 });
-				const a = run(get(`${server.url}/a`, { retries: 1, retryDelay: 300, originLimit: limit }));
+				const a = run(
+					get(`${server.url}/a`, {
+						retries: 1,
+						retryDelay: 300,
+						retryJitter: "none",
+						originLimit: limit,
+					}),
+				);
 				await firstArrived.fired;
 				const b = run(get(`${server.url}/b`, { ...once, originLimit: limit }));
 

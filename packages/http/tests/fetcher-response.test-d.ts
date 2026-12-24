@@ -27,9 +27,7 @@ import type { Headers as HttpHeaders, HttpClient } from "effect/http";
 import { describe, expectTypeOf, it } from "vitest";
 import {
 	delResponse,
-	type FetcherError,
 	type FetcherResponse,
-	type FetcherValidationError,
 	get,
 	getResponse,
 	head,
@@ -38,6 +36,7 @@ import {
 	patchResponse,
 	postResponse,
 	putResponse,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/items";
@@ -46,7 +45,7 @@ interface User {
 	readonly name: string;
 }
 
-type Result<A> = Effect.Effect<A, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+type Result<A> = Effect.Effect<A, FetcherFailure, HttpClient.HttpClient>;
 
 describe("the *Response verbs", () => {
 	it("resolve to a FetcherResponse of the plain verb's type", () => {
@@ -114,6 +113,12 @@ describe("the plain verbs", () => {
 	it("keep resolving to the data alone", () => {
 		expectTypeOf(get<User>(URL)).toEqualTypeOf<Result<User>>();
 		expectTypeOf(get(URL, { schema: Item })).toEqualTypeOf<Result<{ readonly id: number }>>();
-		expectTypeOf(head(URL)).toEqualTypeOf<Result<unknown>>();
+	});
+
+	it("give head() the response with no data, as headResponse() has, and no schema", () => {
+		expectTypeOf(head(URL)).toEqualTypeOf<Result<FetcherResponse<void>>>();
+		expectTypeOf(head).toEqualTypeOf(headResponse);
+		// @ts-expect-error a HEAD response has no body to validate
+		head(URL, { schema: Item });
 	});
 });

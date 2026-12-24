@@ -357,19 +357,34 @@ describe("responseType: limits and status failures", () => {
 	it.each([
 		["text", ""],
 		["void", undefined],
-	] as const)("gives head() under %s its empty value", async (responseType, expected) => {
+	] as const)(
+		"gives a HEAD call's data under %s its empty value",
+		async (responseType, expected) => {
+			const { layer } = scripted(() => new Response(null, { status: 200 }));
+
+			await expect(succeed(fetcher(URL_, "HEAD", { responseType }), layer)).resolves.toBe(expected);
+		},
+	);
+
+	it("gives a HEAD call's data an empty Uint8Array under bytes", async () => {
 		const { layer } = scripted(() => new Response(null, { status: 200 }));
 
-		await expect(succeed(head(URL_, { responseType }), layer)).resolves.toBe(expected);
-	});
-
-	it("gives head() an empty Uint8Array under bytes", async () => {
-		const { layer } = scripted(() => new Response(null, { status: 200 }));
-
-		const bytes = await succeed(head(URL_, { responseType: "bytes" }), layer);
+		const bytes = await succeed(fetcher(URL_, "HEAD", { responseType: "bytes" }), layer);
 
 		expect(bytes.byteLength).toBe(0);
 	});
+
+	it.each(["json", "text", "bytes", "void"] as const)(
+		"gives head() no data under %s",
+		async (responseType) => {
+			const { layer } = scripted(() => new Response(null, { status: 200 }));
+
+			const response = await succeed(head(URL_, { responseType }), layer);
+
+			expect(response.data).toBeUndefined();
+			expect(response.status).toBe(200);
+		},
+	);
 
 	it("reaches the *Response verbs and fetcher()", async () => {
 		const { layer } = scripted(
@@ -429,13 +444,17 @@ describe("responseType: the option", () => {
 		const { layer } = scripted(() =>
 			++replies === 1 ? new Response("busy", { status: 503 }) : new Response("done"),
 		);
-		const options = Object.defineProperty({ retries: 1, retryDelay: 1 }, "responseType", {
-			enumerable: true,
-			get: () => {
-				reads++;
-				return reads === 1 ? "text" : "json";
+		const options = Object.defineProperty(
+			{ retries: 1, retryDelay: 1, retryJitter: "none" },
+			"responseType",
+			{
+				enumerable: true,
+				get: () => {
+					reads++;
+					return reads === 1 ? "text" : "json";
+				},
 			},
-		}) as FetcherOptions;
+		) as FetcherOptions;
 
 		await expect(succeed(get(URL_, options), layer)).resolves.toBe("done");
 		expect(reads).toBe(1);
