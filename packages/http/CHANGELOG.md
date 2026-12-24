@@ -16,6 +16,14 @@
   limitations under the License.
 -->
 
+## 3.7.0
+
+### Minor Changes
+
+- [#472](https://github.com/resq-software/npm/pull/472) [`8899236`](https://github.com/resq-software/npm/commit/8899236d780dcfa674072aa28c7679f351a8a8bd) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add originLimit(), a per-origin cap on concurrent attempts shared across calls, with a bounded wait queue that fails past maxQueue as rejected/concurrency-limited
+
+- [#471](https://github.com/resq-software/npm/pull/471) [`e322271`](https://github.com/resq-software/npm/commit/e3222712c9e9d1cc45c924db7522cec634aa9702) Thanks [@WomB0ComB0](https://github.com/WomB0ComB0)! - Add retryBudget(): a token bucket shared across calls that vetoes retries once it runs dry and refills from calls the service answered properly, so many clients failing together cannot multiply the load on a struggling service
+
 ## 3.6.0
 
 ### Minor Changes
