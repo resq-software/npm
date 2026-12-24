@@ -156,6 +156,22 @@ describe("empty()", () => {
 });
 
 describe("redirect()", () => {
+	it("refuses a location that cannot be a header value, keeping the reason", () => {
+		let thrown: unknown;
+		try {
+			redirect("/x\r\ny: z");
+		} catch (error) {
+			thrown = error;
+		}
+
+		expect(thrown).toBeInstanceOf(TypeError);
+		expect(thrown).toMatchObject({
+			message: "redirect(): the location cannot be sent as a header value",
+		});
+		expect((thrown as Error).cause).toBeInstanceOf(TypeError);
+		expect(redirect("not a url at all").headers[0]).toEqual(["location", "not a url at all"]);
+	});
+
 	it("is a 302 to the location as given, first among its headers", () => {
 		const reply = redirect("../next?page=2", { headers: { "x-a": "1", location: "/ignored" } });
 
@@ -263,12 +279,14 @@ describe("init checks, shared by every response helper", () => {
 	});
 
 	it.each([
-		["json()", () => json(1, { status: 204 })],
-		["text()", () => text("x", { status: 304 })],
-		["bytes()", () => bytes(new Uint8Array(1), { status: 205 })],
-	])("%s refuses a status that cannot carry its body", (name, build) => {
+		["json()", 204, () => json(1, { status: 204 })],
+		["text()", 304, () => text("x", { status: 304 })],
+		["bytes()", 205, () => bytes(new Uint8Array(1), { status: 205 })],
+	])("%s refuses a status that cannot carry its body", (name, status, build) => {
 		expect(build).toThrow(
-			new RegExp(`^${name.replace(/[()]/g, "\\$&")}: status \\d+ cannot have a body`),
+			new TypeError(
+				`${name}: status ${status} cannot have a body; use empty({ status: ${status} })`,
+			),
 		);
 	});
 
@@ -297,5 +315,46 @@ describe("replies are immutable", () => {
 		const { headers } = json(1, { headers: { a: "1" } });
 		expect(Object.isFrozen(headers)).toBe(true);
 		for (const pair of headers) expect(Object.isFrozen(pair)).toBe(true);
+	});
+
+	it("freezes the headers of a reply that has none", () => {
+		for (const reply of [empty(), empty({ status: 200 }), empty({ delayMs: 1 })]) {
+			expect(reply.headers).toEqual([]);
+			expect(Object.isFrozen(reply.headers)).toBe(true);
+		}
+	});
+});
+
+describe("a declared content-length and a body that hangs or resets", () => {
+	it.each(["hang", "reset"] as const)(
+		"refuses, for ending %s, a length that lets the body complete",
+		(ending) => {
+			expect(() => json(1, { ending, headers: { "content-length": "1" } })).toThrow(
+				new TypeError(
+					`json(): invalid option "headers": a content-length of 1 lets the 1-byte body complete, so ending "${ending}" would never be seen; declare more than 1 or leave it out`,
+				),
+			);
+			expect(() => empty({ status: 200, ending, headers: { "content-length": "0" } })).toThrow(
+				/^empty\(\): invalid option "headers": a content-length of 0 lets the 0-byte body complete/,
+			);
+		},
+	);
+
+	it("refuses a length that is not a number of bytes", () => {
+		expect(() => text("abc", { ending: "reset", headers: { "content-length": "3, 3" } })).toThrow(
+			new TypeError(
+				'text(): invalid option "headers": a content-length of "3, 3" is not a number of bytes',
+			),
+		);
+	});
+
+	it("takes a length above the body's, which still forces the ending, and any length on a complete body", () => {
+		expect(text("abc", { ending: "reset", headers: { "content-length": "10" } }).ending).toBe(
+			"reset",
+		);
+		expect(text("abc", { headers: { "content-length": "1" } }).headers).toContainEqual([
+			"content-length",
+			"1",
+		]);
 	});
 });

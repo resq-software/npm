@@ -30,9 +30,9 @@
  * @module @resq-systems/http/testing/loopback
  */
 
-import type { IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { Cause, Effect, Exit, type Scope } from "effect";
+import { Cause, Effect, Exit, Fiber, type Scope } from "effect";
 import {
 	type Answerer,
 	type CheckedOptions,
@@ -55,7 +55,7 @@ export interface LoopbackServer {
 	readonly url: string;
 	/** The port it listens on. */
 	readonly port: number;
-	/** The requests received so far, in arrival order (a frozen copy). */
+	/** The requests recorded so far, in the order their bodies finished (a frozen copy). */
 	readonly requests: ReadonlyArray<RecordedRequest>;
 	/**
 	 * What the handler threw, rejected with or returned instead of a reply, in
@@ -69,11 +69,14 @@ export interface LoopbackServer {
 	/**
 	 * Forgets the requests and errors, starts the request index (and so a list
 	 * of replies) over, and sets `peakInFlight` to the requests in flight now.
+	 * A request recorded before it still gets its answer, but an error its
+	 * handler ends with afterwards is not kept: its request is no longer there.
 	 */
 	reset(): void;
 	/**
-	 * Drops every open connection, `hang` replies included, and stops
-	 * listening. Calling it again returns the same promise.
+	 * Interrupts the handlers still running, cancels reply delays, drops every
+	 * open connection (`hang` replies included) and stops listening, so no timer
+	 * or handler outlives it. Calling it again returns the same promise.
 	 */
 	close(): Promise<void>;
 }
@@ -86,11 +89,20 @@ const OWNER = "startLoopbackServer()";
 /** Marks a request body over `maxRequestBodyBytes`. */
 const TOO_LARGE = Symbol("too large");
 
-/** The headers as one string per name, as `fetch` would join them. */
-const flatHeaders = (headers: IncomingHttpHeaders): Record<string, string> => {
-	const flat: Record<string, string> = {};
-	for (const [name, value] of Object.entries(headers)) {
-		if (value !== undefined) flat[name] = Array.isArray(value) ? value.join(", ") : value;
+/**
+ * The headers as one string per lower-case name, repeated names joined with
+ * `", "` as `fetch`'s `Headers` joins them. Read from `rawHeaders`, which keeps
+ * every header as sent: Node's `headers` record drops a `__proto__` header and
+ * keeps only the first of some repeated names.
+ */
+const flatHeaders = (raw: ReadonlyArray<string>): Record<string, string> => {
+	// No prototype, so a header named `__proto__` or `constructor` is kept as sent.
+	const flat: Record<string, string> = Object.create(null);
+	for (let index = 0; index + 1 < raw.length; index += 2) {
+		const name = (raw[index] ?? "").toLowerCase();
+		const value = raw[index + 1] ?? "";
+		const existing = flat[name];
+		flat[name] = existing === undefined ? value : `${existing}, ${value}`;
 	}
 	return flat;
 };
@@ -142,8 +154,24 @@ const readBody = (
 
 //#region Replies
 
-const sleep = (ms: number): Promise<void> =>
-	ms === 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Waits `ms` before a reply, ending early when the response closes (the client
+ * went away) or the server does, so no timer outlives either.
+ */
+const sleep = (state: ServerState, response: ServerResponse, ms: number): Promise<void> =>
+	ms === 0
+		? Promise.resolve()
+		: new Promise((resolve) => {
+				const done = (): void => {
+					clearTimeout(timer);
+					state.waits.delete(done);
+					response.off("close", done);
+					resolve();
+				};
+				const timer = setTimeout(done, ms);
+				state.waits.add(done);
+				response.once("close", done);
+			});
 
 /**
  * The reply's headers for `writeHead`, with a `content-length` for a body
@@ -154,7 +182,8 @@ const nodeHeaders = (
 	reply: MockResponse,
 	body: Uint8Array | undefined,
 ): Record<string, string | string[]> => {
-	const headers: Record<string, string | string[]> = {};
+	// No prototype, so a header named `__proto__` or `constructor` is sent as given.
+	const headers: Record<string, string | string[]> = Object.create(null);
 	for (const [name, value] of reply.headers) {
 		const existing = headers[name];
 		headers[name] =
@@ -184,12 +213,13 @@ const writeThenReset = (response: ServerResponse, body: Uint8Array): void => {
 };
 
 const writeResponse = async (
+	state: ServerState,
 	request: IncomingMessage,
 	response: ServerResponse,
 	reply: MockResponse,
 ): Promise<void> => {
-	await sleep(reply.delayMs);
-	if (response.destroyed) return;
+	await sleep(state, response, reply.delayMs);
+	if (state.closing || response.destroyed) return;
 	// A HEAD response carries no body, whatever the reply holds.
 	const body = request.method === "HEAD" ? undefined : reply.body;
 	response.writeHead(reply.status, nodeHeaders(reply, body));
@@ -213,6 +243,7 @@ const writeResponse = async (
 };
 
 const writeReply = async (
+	state: ServerState,
 	request: IncomingMessage,
 	response: ServerResponse,
 	reply: MockReply,
@@ -221,11 +252,11 @@ const writeReply = async (
 		case "hang":
 			return;
 		case "network-error":
-			await sleep(reply.delayMs);
+			await sleep(state, response, reply.delayMs);
 			request.socket.destroy();
 			return;
 		case "response":
-			await writeResponse(request, response, reply);
+			await writeResponse(state, request, response, reply);
 			return;
 	}
 };
@@ -252,8 +283,23 @@ interface ServerState {
 	readonly requests: RecordedRequest[];
 	readonly errors: unknown[];
 	readonly counter: InFlight;
+	/** Reply delays waiting now; each ends its wait when called. */
+	readonly waits: Set<() => void>;
+	/** Handlers running now. */
+	readonly handlers: Set<Fiber.Fiber<MockReply>>;
 	next: number;
+	/** Bumped by `reset()`, so a handler's late error is kept only by its own generation. */
+	generation: number;
+	closing: boolean;
 }
+
+/**
+ * The URL a request target names. An origin-form target (`/path`, even
+ * `//host/path`) is a path on this server; only an absolute-form target
+ * (`http://host/path`) names its own origin.
+ */
+const targetUrl = (target: string, origin: string): URL =>
+	target.startsWith("/") ? new URL(origin + target) : new URL(target, origin);
 
 /** Answers one request; never rejects, so the server never sees an unhandled error. */
 const handle = async (
@@ -265,6 +311,11 @@ const handle = async (
 	response.once("close", leave);
 	try {
 		const body = await readBody(request, state.options.maxRequestBodyBytes);
+		if (state.closing) {
+			// close() has begun: a handler forked now would outlive it.
+			response.destroy();
+			return;
+		}
 		if (body === TOO_LARGE) {
 			failWith(response, 413, "The request body is over maxRequestBodyBytes");
 			return;
@@ -272,20 +323,29 @@ const handle = async (
 		const recorded = recordRequest({
 			index: state.next,
 			method: request.method ?? "GET",
-			url: new URL(request.url ?? "/", state.origin()),
-			headers: flatHeaders(request.headers),
+			url: targetUrl(request.url ?? "/", state.origin()),
+			headers: flatHeaders(request.rawHeaders),
 			body,
 			formData: undefined,
 		});
 		state.next += 1;
 		state.requests.push(recorded);
-		const exit = await Effect.runPromiseExit(state.answerer(recorded));
+		const generation = state.generation;
+		const handler = Effect.runFork(state.answerer(recorded));
+		state.handlers.add(handler);
+		const exit = await Effect.runPromise(Fiber.await(handler));
+		state.handlers.delete(handler);
 		if (Exit.isFailure(exit)) {
-			state.errors.push(Cause.squash(exit.cause));
+			if (state.closing) {
+				// close() interrupted it: there is no one left to answer.
+				response.destroy();
+				return;
+			}
+			if (generation === state.generation) state.errors.push(Cause.squash(exit.cause));
 			failWith(response, 500, "The loopback handler failed");
 			return;
 		}
-		await writeReply(request, response, exit.value);
+		await writeReply(state, request, response, exit.value);
 	} catch {
 		// The client went away mid-request; there is no one left to answer.
 		response.destroy();
@@ -316,7 +376,11 @@ const start = async (answerer: Answerer, options: CheckedOptions): Promise<Loopb
 		requests: [],
 		errors: [],
 		counter: { current: 0, peak: 0 },
+		waits: new Set(),
+		handlers: new Set(),
 		next: 0,
+		generation: 0,
+		closing: false,
 	};
 	const sockets = new Set<Socket>();
 	const server = createServer((request, response) => {
@@ -347,13 +411,17 @@ const start = async (answerer: Answerer, options: CheckedOptions): Promise<Loopb
 			state.requests.length = 0;
 			state.errors.length = 0;
 			state.next = 0;
+			state.generation += 1;
 			state.counter.peak = state.counter.current;
 		},
 		close: (): Promise<void> => {
-			closing ??= new Promise<void>((resolve) => {
+			closing ??= (async () => {
+				state.closing = true;
 				for (const socket of sockets) socket.destroy();
-				server.close(() => resolve());
-			});
+				for (const done of [...state.waits]) done();
+				await Effect.runPromise(Fiber.interruptAll([...state.handlers]));
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			})();
 			return closing;
 		},
 	});
@@ -377,8 +445,10 @@ const start = async (answerer: Answerer, options: CheckedOptions): Promise<Loopb
  * body over `maxRequestBodyBytes` gets a 413 and is neither recorded nor
  * handled. A handler that throws, rejects or returns something other than a
  * reply, and a request past the end of a list, get a 500, and the error is
- * kept in `errors`. `networkError()` drops the connection before answering;
- * an `ending` of `reset` drops it after the body's bytes.
+ * kept in `errors`. A request is recorded once its body has arrived, so the
+ * request index follows the order bodies finish. `networkError()` drops the
+ * connection before answering; an `ending` of `reset` drops it after the
+ * body's bytes.
  *
  * @throws A `TypeError` or `RangeError`, before any server starts, when
  *   `answer` or `options` is invalid.

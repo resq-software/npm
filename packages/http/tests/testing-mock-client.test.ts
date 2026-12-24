@@ -22,7 +22,7 @@
 // the module documents.
 
 import { Cause, Duration, Effect, Exit, Fiber, Layer, Option, Stream } from "effect";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { HttpBody, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import { get, head, originLimit, post } from "../src/index.js";
@@ -472,6 +472,114 @@ describe("mockHttpClient: as a plain HttpClient", () => {
 
 		expect(failure).toMatchObject({ reason: { _tag: "EncodeError" } });
 		expect(mock.requests).toHaveLength(0);
+	});
+});
+
+//#endregion
+
+//#region Request bodies
+
+describe("mockHttpClient: request bodies", () => {
+	/** POSTs `body` as a raw web body through the plain client. */
+	const postRaw = (body: unknown) =>
+		Effect.gen(function* () {
+			const client = yield* HttpClient.HttpClient;
+			yield* client.execute(
+				HttpClientRequest.post(`${API}/upload`).pipe(HttpClientRequest.setBody(HttpBody.raw(body))),
+			);
+		});
+
+	it("counts a form's names, values and files against maxRequestBodyBytes", async () => {
+		const mock = mockHttpClient(empty(), { maxRequestBodyBytes: 8 });
+		const fits = new FormData();
+		fits.set("a", "1234567");
+		const over = new FormData();
+		over.set("a", new Blob(["12345678"]));
+
+		await real(post(`${API}/form`, fits), mock.layer);
+		const defect = defectOf(await real(post(`${API}/form`, over), mock.layer));
+
+		expect(mock.requests).toHaveLength(1);
+		expect(defect).toMatchObject({
+			message: "mockHttpClient(): the request body is over maxRequestBodyBytes (8)",
+		});
+	});
+
+	it("keeps its own copy of a form, and gives a fresh one on each read", async () => {
+		const mock = mockHttpClient(empty());
+		const form = new FormData();
+		form.set("a", "1");
+
+		await real(post(`${API}/form`, form), mock.layer);
+		form.set("a", "changed");
+		mock.requests[0]?.formData?.set("a", "changed too");
+
+		expect(mock.requests[0]?.formData?.get("a")).toBe("1");
+	});
+
+	it("reports a web stream over the limit even when its cancel() never settles", async () => {
+		const mock = mockHttpClient(empty(), { maxRequestBodyBytes: 4 });
+		let cancelled = false;
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encode("hello"));
+			},
+			cancel() {
+				cancelled = true;
+				return new Promise<void>(() => {});
+			},
+		});
+
+		const defect = defectOf(await real(postRaw(stream), mock.layer));
+
+		expect(defect).toMatchObject({
+			message: "mockHttpClient(): the request body is over maxRequestBodyBytes (4)",
+		});
+		expect(cancelled).toBe(true);
+	});
+
+	it("cancels the reader of a web stream body when the call is interrupted", async () => {
+		const mock = mockHttpClient(empty());
+		let cancelled = false;
+		let pulled!: () => void;
+		const reading = new Promise<void>((resolve) => {
+			pulled = resolve;
+		});
+		// A high-water mark of 0: `pull` runs only once the mock asks to read.
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				pull() {
+					pulled();
+					return new Promise<void>(() => {});
+				},
+				cancel() {
+					cancelled = true;
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+
+		await Effect.runPromise(
+			Effect.gen(function* () {
+				const fiber = yield* Effect.forkChild(postRaw(stream));
+				yield* Effect.promise(() => reading);
+				yield* Fiber.interrupt(fiber);
+			}).pipe(Effect.provide(mock.layer)),
+		);
+
+		expect(cancelled).toBe(true);
+		expect(mock.requests).toHaveLength(0);
+	});
+
+	it("records headers in a record with no prototype", async () => {
+		const mock = mockHttpClient(empty());
+
+		await once(get(`${API}/x`), mock.layer);
+
+		const headers = mock.requests[0]?.headers;
+		const absent: string = "constructor";
+		expect(headers === undefined ? "missing" : Object.getPrototypeOf(headers)).toBeNull();
+		expect(headers?.[absent]).toBeUndefined();
 	});
 });
 

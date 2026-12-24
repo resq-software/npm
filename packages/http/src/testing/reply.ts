@@ -134,6 +134,7 @@ const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]
 const ENDINGS: ReadonlyArray<MockBodyEnding> = ["complete", "hang", "reset"];
 const INIT_FIELDS = ["status", "headers", "delayMs", "ending"] as const;
 const NETWORK_FIELDS = ["message", "delayMs"] as const;
+const NO_HEADERS: ReadonlyArray<readonly [string, string]> = Object.freeze([]);
 
 /** Whether a response with `status` can carry a body. */
 export const statusAllowsBody = (status: number): boolean => !NULL_BODY_STATUSES.has(status);
@@ -179,7 +180,7 @@ const checkEnding = (helper: string, value: unknown): MockBodyEnding => {
 };
 
 const checkHeaders = (helper: string, value: unknown): ReadonlyArray<readonly [string, string]> => {
-	if (value === undefined) return [];
+	if (value === undefined) return NO_HEADERS;
 	if (typeof value !== "object" || value === null) {
 		throw new TypeError(
 			`${helper}: invalid option "headers": expected a record, a list of pairs or a Headers, got ${describeValue(value)}`,
@@ -206,7 +207,7 @@ interface ResponseInit {
 
 const readInit = (helper: string, init: unknown, defaultStatus: number): ResponseInit => {
 	if (init === undefined) {
-		return { status: defaultStatus, headers: [], delayMs: 0, ending: "complete" };
+		return { status: defaultStatus, headers: NO_HEADERS, delayMs: 0, ending: "complete" };
 	}
 	const field = readPolicyOptions(helper, init, INIT_FIELDS);
 	const status = field("status");
@@ -231,13 +232,41 @@ const withContentType = (
 
 //#region Construction
 
+/**
+ * Refuses a declared `content-length` that would let a `hang` or `reset` body
+ * be read in full: the reader stops at the declared length, so the ending
+ * would never be seen. A length above the body's own still forces it.
+ */
+const checkFraming = (
+	helper: string,
+	headers: ReadonlyArray<readonly [string, string]>,
+	body: Uint8Array | undefined,
+	ending: MockBodyEnding,
+): void => {
+	if (body === undefined || ending === "complete") return;
+	const declared = headers.find(([name]) => name === "content-length")?.[1];
+	if (declared === undefined) return;
+	if (!/^\d+$/.test(declared)) {
+		throw new TypeError(
+			`${helper}: invalid option "headers": a content-length of "${declared}" is not a number of bytes`,
+		);
+	}
+	if (Number(declared) <= body.byteLength) {
+		throw new TypeError(
+			`${helper}: invalid option "headers": a content-length of ${declared} lets the ${body.byteLength}-byte body complete, so ending "${ending}" would never be seen; declare more than ${body.byteLength} or leave it out`,
+		);
+	}
+};
+
 /** Builds a frozen, branded response; `body` must already be a private copy. */
 export const makeResponse = (
+	helper: string,
 	init: ResponseInit,
 	body: Uint8Array | undefined,
 	contentType: string | undefined,
 ): MockResponse => {
 	const headers = withContentType(init.headers, body === undefined ? undefined : contentType);
+	checkFraming(helper, headers, body, init.ending);
 	return brand({
 		kind: "response" as const,
 		status: init.status,
@@ -262,7 +291,7 @@ const withBody = (
 			`${helper}: status ${checked.status} cannot have a body; use empty({ status: ${checked.status} })`,
 		);
 	}
-	return makeResponse(checked, body, contentType);
+	return makeResponse(helper, checked, body, contentType);
 };
 
 const ENCODER = new TextEncoder();
@@ -340,21 +369,30 @@ export const empty = (init?: MockReplyInit): MockResponse => {
 				`empty(): invalid option "ending": status ${checked.status} has no body to ${checked.ending}`,
 			);
 		}
-		return makeResponse(checked, undefined, undefined);
+		return makeResponse("empty()", checked, undefined, undefined);
 	}
-	return makeResponse(checked, new Uint8Array(0), undefined);
+	return makeResponse("empty()", checked, new Uint8Array(0), undefined);
 };
 
 /**
  * A redirect to `location`, sent as given (relative or absolute, valid or
  * not), with an empty body. Status 302 unless `init` says otherwise.
  *
- * @throws A `TypeError` when `location` is not a string, and a `RangeError`
- *   when the status is not 301, 302, 303, 307 or 308.
+ * @throws A `TypeError` when `location` is not a string or cannot be a header
+ *   value (a line break, say), and a `RangeError` when the status is not 301,
+ *   302, 303, 307 or 308.
  */
 export const redirect = (location: string, init?: MockReplyInit): MockResponse => {
 	if (typeof location !== "string") {
 		throw new TypeError(`redirect(): expected a location string, got ${describeValue(location)}`);
+	}
+	try {
+		// Only what a header can carry; the URL itself is not checked.
+		new Headers([["location", location]]);
+	} catch (error) {
+		throw new TypeError("redirect(): the location cannot be sent as a header value", {
+			cause: error,
+		});
 	}
 	const checked = readInit("redirect()", init, 302);
 	if (!REDIRECT_STATUSES.has(checked.status)) {
@@ -364,6 +402,7 @@ export const redirect = (location: string, init?: MockReplyInit): MockResponse =
 	}
 	const headers = checked.headers.filter(([name]) => name !== "location");
 	return makeResponse(
+		"redirect()",
 		{
 			...checked,
 			headers: Object.freeze([Object.freeze(["location", location] as const), ...headers]),
@@ -423,7 +462,12 @@ export const fromWebResponse = async (response: Response): Promise<MockResponse>
 		response.body === null || !statusAllowsBody(status)
 			? undefined
 			: new Uint8Array(await response.arrayBuffer());
-	return makeResponse({ status, headers, delayMs: 0, ending: "complete" }, body, undefined);
+	return makeResponse(
+		"a handler's Response",
+		{ status, headers, delayMs: 0, ending: "complete" },
+		body,
+		undefined,
+	);
 };
 
 //#endregion

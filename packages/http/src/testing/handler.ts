@@ -34,7 +34,11 @@ import { copyBytes, fromWebResponse, isMockReply, type MockReply } from "./reply
 
 /** A request as a test double received it, frozen. */
 export interface RecordedRequest {
-	/** Its place in arrival order, from 0; `reset()` starts it over. */
+	/**
+	 * Its place in the order requests were recorded, from 0: once each body
+	 * was read in full, so a request with a slow body can come after one sent
+	 * later. A list of replies is used in this order. `reset()` starts it over.
+	 */
 	readonly index: number;
 	/** The method, upper case as sent. */
 	readonly method: string;
@@ -42,13 +46,17 @@ export interface RecordedRequest {
 	readonly url: string;
 	/** The URL's path, without its query. */
 	readonly path: string;
-	/** The headers, names in lower case. */
+	/** The headers, names in lower case, in a record with no prototype. */
 	readonly headers: Readonly<Record<string, string>>;
 	/** A copy of the body's bytes, or `undefined` when it has none (or is form data). */
 	readonly body: Uint8Array | undefined;
 	/** The body decoded as UTF-8, or `undefined` when it has none. */
 	readonly text: string | undefined;
-	/** The form data a `FormData` body held; only `mockHttpClient` sees one. */
+	/**
+	 * A copy of the form data a `FormData` body held, taken when the request
+	 * was recorded and copied again on each read; only `mockHttpClient` sees
+	 * one.
+	 */
 	readonly formData: FormData | undefined;
 	/**
 	 * The body parsed as JSON.
@@ -71,24 +79,47 @@ export interface RequestParts {
 
 const DECODER = new TextDecoder();
 
+/** A copy of `form`: its entries are strings or immutable `File`s, so this is a full copy. */
+const copyForm = (form: FormData): FormData => {
+	const copy = new FormData();
+	for (const [name, value] of form) copy.append(name, value);
+	return copy;
+};
+
+/**
+ * `headers` in a frozen record with no prototype, so names such as
+ * `constructor` or `__proto__` are kept as they came and absent ones read as
+ * `undefined`. String keys only: Effect's `Headers` record can carry a symbol
+ * brand.
+ */
+const copyHeaders = (
+	headers: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> => {
+	const copy: Record<string, string> = Object.create(null);
+	for (const [name, value] of Object.entries(headers)) copy[name] = value;
+	return Object.freeze(copy);
+};
+
 /** Freezes `parts` into a {@link RecordedRequest}; `parts.body` must be a private copy. */
 export const recordRequest = (parts: RequestParts): RecordedRequest => {
 	const sent = new URL(parts.url.href);
 	sent.hash = "";
 	const { body } = parts;
 	const text = body === undefined ? undefined : DECODER.decode(body);
+	const formData = parts.formData === undefined ? undefined : copyForm(parts.formData);
 	return Object.freeze({
 		index: parts.index,
 		method: parts.method,
 		url: sent.href,
 		path: sent.pathname,
-		// String keys only: Effect's `Headers` record can carry a symbol brand.
-		headers: Object.freeze(Object.fromEntries(Object.entries(parts.headers))),
+		headers: copyHeaders(parts.headers),
 		get body(): Uint8Array | undefined {
 			return body === undefined ? undefined : copyBytes(body);
 		},
 		text,
-		formData: parts.formData,
+		get formData(): FormData | undefined {
+			return formData === undefined ? undefined : copyForm(formData);
+		},
 		json: (): unknown => {
 			if (text === undefined) throw new TypeError("json(): the request has no body");
 			return JSON.parse(text);

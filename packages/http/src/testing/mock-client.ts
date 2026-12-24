@@ -58,7 +58,7 @@ export interface MockHttpClient {
 	readonly client: HttpClient.HttpClient;
 	/** The client as the `HttpClient` service: `Effect.provide(mock.layer)`. */
 	readonly layer: Layer.Layer<HttpClient.HttpClient>;
-	/** The requests received so far, in arrival order (a frozen copy). */
+	/** The requests recorded so far, in the order their bodies were read (a frozen copy). */
 	readonly requests: ReadonlyArray<RecordedRequest>;
 	/** How many requests are being answered now, their delay included. */
 	readonly inFlight: number;
@@ -112,39 +112,75 @@ const chunkBytes = (chunk: unknown): Uint8Array => {
 	throw new TypeError(`${OWNER}: a request body stream gave a chunk that is not bytes or text`);
 };
 
-/** A web stream's bytes, or `undefined` once it passes `max` (it is then cancelled). */
+/**
+ * Cancels `reader` without waiting: a stream's `cancel` may never settle, and
+ * neither the size limit nor an interruption should wait on it.
+ */
+const cancelQuietly = (reader: ReadableStreamDefaultReader<unknown>): void => {
+	reader.cancel().catch(() => {
+		// The stream refused to cancel; there is nothing left to read from it.
+	});
+};
+
+/**
+ * A web stream's bytes, or `undefined` once it passes `max`. Past `max`, or
+ * when `signal` aborts (the call was interrupted), the reader is cancelled.
+ */
 const readWebStream = async (
 	stream: ReadableStream<unknown>,
 	max: number,
+	signal: AbortSignal,
 ): Promise<Uint8Array | undefined> => {
 	const reader = stream.getReader();
-	const chunks: Uint8Array[] = [];
-	let total = 0;
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) return concatBytes(chunks, total);
-		const chunk = chunkBytes(value);
-		total += chunk.byteLength;
-		if (total > max) {
-			await reader.cancel();
-			return undefined;
+	const onAbort = (): void => cancelQuietly(reader);
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) return concatBytes(chunks, total);
+			const chunk = chunkBytes(value);
+			total += chunk.byteLength;
+			if (total > max) {
+				cancelQuietly(reader);
+				return undefined;
+			}
+			chunks.push(chunk);
 		}
-		chunks.push(chunk);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
 };
 
 /**
+ * What a form counts against `maxRequestBodyBytes`: the UTF-8 bytes of its
+ * names and string values, and the size of its files. The multipart framing
+ * around them is left out, as its boundary is random.
+ */
+const formSize = (form: FormData): number => {
+	let size = 0;
+	for (const [name, value] of form) {
+		size += ENCODER.encode(name).byteLength;
+		size += typeof value === "string" ? ENCODER.encode(value).byteLength : value.size;
+	}
+	return size;
+};
+
+const cappedForm = (form: FormData, max: number): Effect.Effect<ReadBody> =>
+	formSize(form) > max ? tooLarge(max) : Effect.succeed({ bytes: undefined, formData: form });
+
+/**
  * The bytes of a raw body, whatever it holds. A `Blob` or a web stream is read
- * through a promise; a value the mock cannot read is kept without bytes.
+ * through a promise, so the call resumes outside `TestClock`; a value the mock
+ * cannot read is kept without bytes.
  */
 const readRaw = (value: unknown, max: number): Effect.Effect<ReadBody> => {
 	if (typeof value === "string") return capped(ENCODER.encode(value), max);
 	if (value instanceof ArrayBuffer) return capped(new Uint8Array(value.slice(0)), max);
 	if (ArrayBuffer.isView(value)) return capped(chunkBytes(value), max);
 	if (value instanceof URLSearchParams) return capped(ENCODER.encode(value.toString()), max);
-	if (typeof FormData === "function" && value instanceof FormData) {
-		return Effect.succeed({ bytes: undefined, formData: value });
-	}
+	if (typeof FormData === "function" && value instanceof FormData) return cappedForm(value, max);
 	if (typeof Blob === "function" && value instanceof Blob) {
 		return value.size > max
 			? tooLarge(max)
@@ -155,7 +191,7 @@ const readRaw = (value: unknown, max: number): Effect.Effect<ReadBody> => {
 	}
 	if (typeof ReadableStream === "function" && value instanceof ReadableStream) {
 		return Effect.flatMap(
-			Effect.promise(() => readWebStream(value, max)),
+			Effect.promise((signal) => readWebStream(value, max, signal)),
 			(read) => (read === undefined ? tooLarge(max) : capped(read, max)),
 		);
 	}
@@ -206,7 +242,7 @@ const readRequestBody = (
 		case "Uint8Array":
 			return capped(copyBytes(body.body), max);
 		case "FormData":
-			return Effect.succeed({ bytes: undefined, formData: body.formData });
+			return cappedForm(body.formData, max);
 		case "Raw":
 			return readRaw(body.body, max);
 		case "Stream":
@@ -377,9 +413,12 @@ const respond = (
  * ```
  *
  * Each request is recorded once its body is read (up to
- * `maxRequestBodyBytes`), before the handler runs. Delays use `Effect.sleep`
- * and bodies are read from memory, so the whole call runs under `TestClock`
- * unless the handler returns a promise or a web `Response`. A HEAD response
+ * `maxRequestBodyBytes`; a form counts its names, values and file sizes),
+ * before the handler runs, so the request index follows the order bodies
+ * finish. Delays use `Effect.sleep` and bodies are read from memory, so the
+ * whole call runs under `TestClock` unless the request body is a `Blob` or a
+ * web stream, or the handler returns a promise or a web `Response`: each of
+ * those is read through a promise, which resumes outside it. A HEAD response
  * has no body, as fetch reports it. A handler that throws, rejects or returns
  * something other than a reply, and a request past the end of a list, end the
  * call with a defect naming the request: a mistake in the test, never a

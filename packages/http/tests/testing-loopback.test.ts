@@ -26,7 +26,8 @@
 import { Cause, Effect, Exit, Fiber, Layer } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { CircuitBreaker, RateLimiter } from "effect/persistence";
-import { describe, expect, it } from "vitest";
+import { request as httpRequest } from "node:http";
+import { describe, expect, it, vi } from "vitest";
 import { get, head, originLimit, post, provideHttpClient, retryBudget } from "../src/index.js";
 import {
 	empty,
@@ -76,6 +77,24 @@ const failureOf = (exit: AnyExit): unknown => {
 	return reason !== undefined && reason._tag === "Fail" ? reason.error : undefined;
 };
 
+/** A one-shot signal a handler fires, so a test waits on an event, not on time. */
+const signal = (): { readonly fire: () => void; readonly fired: Promise<void> } => {
+	let fire!: () => void;
+	const fired = new Promise<void>((resolve) => {
+		fire = resolve;
+	});
+	return { fire, fired };
+};
+
+/**
+ * A recorded header, by a name held in a variable: these tests read names such
+ * as `__proto__` that must be looked up as keys, never as properties.
+ */
+const headerOf = (
+	request: { readonly headers: Readonly<Record<string, string>> } | undefined,
+	name: string,
+) => request?.headers[name];
+
 /** A call that fails fast, so a test sees the first failure. */
 const once = { retries: 0 } as const;
 
@@ -108,6 +127,58 @@ describe("loopback server: what it records", () => {
 			expect(write).toMatchObject({ index: 1, method: "POST", path: "/users" });
 			expect(write?.json()).toEqual({ name: "Ada" });
 			expect(write?.headers["content-type"]).toBe("application/json");
+		});
+	});
+
+	it("keeps headers named __proto__ or constructor, in a request and in a reply", async () => {
+		const reply = text("x", {
+			headers: [
+				["constructor", "hello"],
+				["__proto__", "p"],
+			],
+		});
+		await withServer(reply, async (server) => {
+			const response = await fetch(server.url);
+			// fetch drops a `__proto__` request header itself, so send these through node:http.
+			await new Promise<void>((resolve, reject) => {
+				const sent = httpRequest({ host: "127.0.0.1", port: server.port, path: "/" }, (answer) => {
+					answer.resume();
+					answer.on("end", resolve);
+				});
+				sent.setHeader("constructor", "c");
+				sent.setHeader("__proto__", "q");
+				sent.on("error", reject).end();
+			});
+
+			expect(response.headers.get("constructor")).toBe("hello");
+			expect(response.headers.get("__proto__")).toBe("p");
+			expect(headerOf(server.requests[1], "constructor")).toBe("c");
+			expect(headerOf(server.requests[1], "__proto__")).toBe("q");
+			expect(headerOf(server.requests[0], "constructor")).toBeUndefined();
+		});
+	});
+
+	it("records an origin-form target starting with // as a path, and an absolute-form one as sent", async () => {
+		await withServer(empty(), async (server) => {
+			await fetch(`${server.url}//other.test/x?y=1`);
+			await new Promise<void>((resolve, reject) => {
+				httpRequest(
+					{ host: "127.0.0.1", port: server.port, path: "http://other.test/x" },
+					(response) => {
+						response.resume();
+						response.on("end", resolve);
+					},
+				)
+					.on("error", reject)
+					.end();
+			});
+
+			const [originForm, absoluteForm] = server.requests;
+			expect(originForm).toMatchObject({
+				path: "//other.test/x",
+				url: `${server.url}//other.test/x?y=1`,
+			});
+			expect(absoluteForm).toMatchObject({ path: "/x", url: "http://other.test/x" });
 		});
 	});
 
@@ -316,14 +387,105 @@ describe("loopback server: lifecycle", () => {
 	});
 
 	it("closes a server with a request still hanging", async () => {
-		const server = await startLoopbackServer(hang());
+		const arrived = signal();
+		const server = await startLoopbackServer(() => {
+			arrived.fire();
+			return hang();
+		});
 		const call = Effect.runFork(get(server.url, once).pipe(Effect.provide(FetchHttpClient.layer)));
-		while (server.inFlight === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+		await arrived.fired;
 
 		await server.close();
 		const exit = await Effect.runPromise(Fiber.await(call));
 
 		expect(failureOf(exit)).toMatchObject({ kind: "transport", reason: "network" });
+	});
+
+	it("cancels a reply's delay when it closes, so no timer outlives it", async () => {
+		const realSetTimeout = globalThis.setTimeout;
+		const armed = signal();
+		let delayTimer: unknown;
+		const setSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: () => void,
+			ms?: number,
+		) => {
+			const timer = realSetTimeout(handler, ms);
+			if (ms === 60_000) {
+				delayTimer = timer;
+				armed.fire();
+			}
+			return timer;
+		}) as typeof setTimeout);
+		const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+		try {
+			const server = await startLoopbackServer(json(1, { delayMs: 60_000 }));
+			const pending = fetch(server.url).then(
+				() => "answered",
+				() => "dropped",
+			);
+			await armed.fired;
+
+			await server.close();
+
+			expect(clearSpy).toHaveBeenCalledWith(delayTimer);
+			expect(await pending).toBe("dropped");
+		} finally {
+			setSpy.mockRestore();
+			clearSpy.mockRestore();
+		}
+	});
+
+	it("interrupts a handler still running when it closes, without keeping an error", async () => {
+		const arrived = signal();
+		let interrupted = false;
+		const server = await startLoopbackServer(() =>
+			Effect.andThen(Effect.sync(arrived.fire), Effect.never).pipe(
+				Effect.onInterrupt(() =>
+					Effect.sync(() => {
+						interrupted = true;
+					}),
+				),
+			),
+		);
+		const pending = fetch(server.url).then(
+			() => "answered",
+			() => "dropped",
+		);
+		await arrived.fired;
+
+		await server.close();
+
+		expect(interrupted).toBe(true);
+		expect(await pending).toBe("dropped");
+		expect(server.errors).toEqual([]);
+	});
+
+	it("keeps no error a handler ends with after reset(), since its request is gone", async () => {
+		const arrived = signal();
+		const gate = signal();
+		await withServer(
+			async (request) => {
+				if (request.path === "/slow") {
+					arrived.fire();
+					await gate.fired;
+					throw new Error("late");
+				}
+				throw new Error("current");
+			},
+			async (server) => {
+				const slow = fetch(`${server.url}/slow`);
+				await arrived.fired;
+				server.reset();
+				gate.fire();
+
+				expect((await slow).status).toBe(500);
+				expect((await fetch(`${server.url}/now`)).status).toBe(500);
+				expect(server.errors.map((error) => (error as Error).message)).toEqual(["current"]);
+				expect(server.requests.map((request) => [request.index, request.path])).toEqual([
+					[0, "/now"],
+				]);
+			},
+		);
 	});
 
 	it("loopbackServer() closes the server when its scope does", async () => {
@@ -459,16 +621,18 @@ describe("resilience: the retry budget and the origin limit under concurrent loa
 
 	it("frees a call's permit while it waits to retry, so another call goes first", async () => {
 		const sent: string[] = [];
+		const firstArrived = signal();
 		await withServer(
 			(request) => {
 				sent.push(request.path);
 				const firstTry = request.path === "/a" && sent.filter((path) => path === "/a").length === 1;
+				if (firstTry) firstArrived.fire();
 				return firstTry ? text("busy", { status: 503, delayMs: 50 }) : json(request.path);
 			},
 			async (server) => {
 				const limit = originLimit({ concurrency: 1 });
 				const a = run(get(`${server.url}/a`, { retries: 1, retryDelay: 300, originLimit: limit }));
-				while (server.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+				await firstArrived.fired;
 				const b = run(get(`${server.url}/b`, { ...once, originLimit: limit }));
 
 				const [first, second] = await Promise.all([a, b]);
