@@ -433,13 +433,24 @@ describe("twoFactorState", () => {
 
 describe("wantsOneTimePassword", () => {
 	it("recognises npm's EOTP error and its one-time password prompt", () => {
-		assert.equal(wantsOneTimePassword("npm error code EOTP\nnpm error This operation requires a one-time password."), true);
-		assert.equal(wantsOneTimePassword("This operation requires a one-time password from your authenticator."), true);
+		assert.equal(
+			wantsOneTimePassword(
+				"npm error code EOTP\nnpm error This operation requires a one-time password.",
+			),
+			true,
+		);
+		assert.equal(
+			wantsOneTimePassword("This operation requires a one-time password from your authenticator."),
+			true,
+		);
 		assert.equal(wantsOneTimePassword("npm ERR! Enter OTP:"), true);
 	});
 
 	it("does not read other failures as 2FA", () => {
-		assert.equal(wantsOneTimePassword("npm error code E403\nnpm error 403 403 Forbidden - PUT …"), false);
+		assert.equal(
+			wantsOneTimePassword("npm error code E403\nnpm error 403 403 Forbidden - PUT …"),
+			false,
+		);
 		assert.equal(wantsOneTimePassword("npm error code E404"), false);
 		assert.equal(wantsOneTimePassword("a hotpot of output"), false);
 	});
@@ -451,7 +462,10 @@ describe("trustFailureKind", () => {
 	});
 
 	it("reads a 403 as forbidden", () => {
-		assert.equal(trustFailureKind("npm error code E403\nnpm error 403 403 Forbidden - POST https://…"), "forbidden");
+		assert.equal(
+			trustFailureKind("npm error code E403\nnpm error 403 403 Forbidden - POST https://…"),
+			"forbidden",
+		);
 		assert.equal(trustFailureKind("npm error 403 Forbidden - POST https://…"), "forbidden");
 	});
 
@@ -521,7 +535,8 @@ describe("configureEach", () => {
 
 describe("isProblem", () => {
 	it("counts everything but a created, trusted or would-create publisher", () => {
-		for (const outcome of ["created", "trusted", "would-create"]) assert.equal(isProblem(outcome), false);
+		for (const outcome of ["created", "trusted", "would-create"])
+			assert.equal(isProblem(outcome), false);
 		for (const outcome of ["attention", "failed", "needs-terminal", "not-tried"]) {
 			assert.equal(isProblem(outcome), true);
 		}
