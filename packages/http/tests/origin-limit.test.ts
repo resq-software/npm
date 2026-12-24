@@ -199,6 +199,10 @@ const sentAt = (sends: ReadonlyArray<Send>, path?: string): ReadonlyArray<number
 		.filter((send) => path === undefined || new URL(send.url).pathname === path)
 		.map((send) => send.at);
 
+/** When each request to `origin` was sent, comparing the parsed origin exactly. */
+const sentToOrigin = (sends: ReadonlyArray<Send>, origin: string): ReadonlyArray<number> =>
+	sends.filter((send) => new URL(send.url).origin === origin).map((send) => send.at);
+
 const refusedMessage = (concurrency: number, maxQueue: number): string =>
 	`Too many calls for this origin: originLimit allows ${concurrency} at a time and ${maxQueue} waiting`;
 
@@ -359,12 +363,8 @@ describe("limiting attempts per origin", () => {
 		expect(exits.every(succeeded)).toBe(true);
 		expect(svc.peak.get(A)).toBe(1);
 		expect(svc.peak.get(B)).toBe(1);
-		expect(svc.sends.filter((send) => send.url.startsWith(A)).map((send) => send.at)).toEqual([
-			0, 100,
-		]);
-		expect(svc.sends.filter((send) => send.url.startsWith(B)).map((send) => send.at)).toEqual([
-			0, 100,
-		]);
+		expect(sentToOrigin(svc.sends, A)).toEqual([0, 100]);
+		expect(sentToOrigin(svc.sends, B)).toEqual([0, 100]);
 	});
 
 	it("is shared by every fetcher given it, and limits no call without it", async () => {
