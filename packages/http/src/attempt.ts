@@ -24,7 +24,7 @@
  * @module @resq-systems/http/attempt
  */
 
-import { Duration, Effect, Option, pipe } from "effect";
+import { Duration, Effect, Exit, Option, pipe, Scope } from "effect";
 import {
 	Headers as HttpHeaders,
 	HttpClient,
@@ -116,6 +116,14 @@ export interface AttemptPlan<T> {
 	readonly scrub: (message: string) => string;
 	readonly redactedQueryNames: ReadonlyArray<string | RegExp>;
 	readonly redactedHeaderNames: ReadonlyArray<string | RegExp>;
+	/**
+	 * Set when the call hands its response over (`withResponse`, `getStream`)
+	 * rather than reading it: a `2xx` response is not read, and resolves as the
+	 * attempt's `data`, still open in a child of this scope until the scope
+	 * closes. A non-2xx response still fails as a status failure, read up to
+	 * `maxErrorBodyBytes`, and a failed attempt closes its child at once.
+	 */
+	readonly handover?: Scope.Scope | undefined;
 }
 
 /** What had arrived when an attempt timed out. */
@@ -320,8 +328,20 @@ const attemptOnce = <T>(
 						}
 						receivedHeaders = response.headers;
 						const retryAfterMs = yield* parseRetryAfterMs(response);
-						if (response.status < 200 || response.status >= 300) {
+						const succeeded = response.status >= 200 && response.status < 300;
+						if (!succeeded) {
 							received = { status: response.status, retryAfterMs };
+						}
+						if (succeeded && plan.handover !== undefined) {
+							// Handed over unread: the caller reads it, within the handover scope.
+							yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status });
+							const origin = responseOrigin(response, seen);
+							return {
+								raw: response,
+								status: response.status,
+								headers: response.headers,
+								...origin,
+							};
 						}
 						const raw = yield* parseResponse(response, safeUrl, attempt, retryAfterMs, {
 							maxBodyChars: plan.maxErrorBodyChars,
@@ -338,8 +358,9 @@ const attemptOnce = <T>(
 				),
 				// When the attempt ends (parsed, failed or timed out), every response it
 				// received, redirect hops included, is released on any HttpClient
-				// backend, not only those whose bodies `releaseBody` can cancel.
-				Effect.scoped,
+				// backend, not only those whose bodies `releaseBody` can cancel. A
+				// response handed over is released when the handover scope closes.
+				attemptScope(plan.handover),
 			),
 			(eff) => withTimeout(eff, plan.timeout, safeUrl, attempt, () => received),
 		);
@@ -412,6 +433,27 @@ const responseOrigin = (
 	const handed = seen.last === undefined ? undefined : sentUrl(seen.last);
 	return { finalUrl, redirected: handed !== undefined && sentUrl(response.request) !== handed };
 };
+
+/**
+ * Runs an attempt's sends in a scope of their own. Without a handover scope it
+ * closes when the attempt ends. With one, it is a child of that scope: closed
+ * at once when the attempt fails, times out or is interrupted, and otherwise
+ * left open, so the response handed over stays readable until the handover
+ * scope closes. Taking the child and deciding its fate are uninterruptible, so
+ * an interruption cannot leave it open.
+ */
+const attemptScope =
+	(handover: Scope.Scope | undefined) =>
+	<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, Exclude<R, Scope.Scope>> =>
+		handover === undefined
+			? Effect.scoped(effect)
+			: Effect.uninterruptibleMask((restore) =>
+					Effect.flatMap(Scope.fork(handover), (child) =>
+						Effect.flatMap(Effect.exit(restore(Scope.provide(effect, child))), (exit) =>
+							Exit.isSuccess(exit) ? exit : Effect.andThen(Scope.close(child, exit), exit),
+						),
+					),
+				);
 
 /** How an attempt ends once its client failed, as {@link readClientFailure} reads it. */
 type ClientFailure =

@@ -71,8 +71,11 @@ export type ResponseEffect<T> = Effect.Effect<
  */
 export const BODY_OPTION: unique symbol = Symbol("@resq-systems/http/body-option");
 
-/** Finds what one run sends from its options, or why it cannot be sent. */
-type FindCall<T> = (
+/**
+ * Finds what one run sends from its options, or why it cannot be sent.
+ * @internal
+ */
+export type FindCall<T> = (
 	once: FetcherOptions<T>,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 ) => RequestCall | Rejected;
@@ -200,9 +203,7 @@ const start = <T>(
 
 /**
  * One run, once its options are read, and merged with a client's defaults when
- * it has some. What the call sends is checked first, then
- * `redactedQueryParams` (the names every later message is redacted with), then
- * the other options in pre-flight.
+ * it has some (see {@link preflighted}).
  */
 const run = <T>(
 	once: FetcherOptions<T>,
@@ -211,43 +212,73 @@ const run = <T>(
 	findCall: FindCall<T>,
 	headWithoutData: boolean,
 ): ResponseEffect<T> =>
-	settled(once, client, (progress) => {
-		const perCall = readRedactedQueryParams(once);
-		return Effect.flatMap(
-			// A list that is refused is left out, so the refusal is still redacted
-			// with every other name.
-			currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
-			(redactedQueryNames) => {
-				// A rejection before execution has no package span: a failure of
-				// `onError` there is not recorded on whatever span the caller is in.
-				const reject = (rejected: Rejected) =>
-					failPreflight(rejected.error, rejectionHook(once, client), { record: false });
-				const call = findCall(once, redactedQueryNames);
-				if (call._tag === "Rejected") return reject(call);
-				if (!perCall.ok) {
-					// A JavaScript caller's URL may not be a string: report none then.
-					const url =
-						typeof call.input === "string"
-							? redactUrlWithPatterns(call.input, redactedQueryNames)
-							: "";
-					return reject(rejectCall(perCall.message, url, "invalid-option"));
-				}
-				const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
-				if (preflight._tag === "Rejected") return reject(preflight);
-				const response = executeFetch(
-					preflight,
-					call.method,
-					once,
-					call.body,
-					redactedQueryNames,
-					progress,
-				);
-				return headWithoutData && call.method === "HEAD"
-					? (withoutData(response) as ResponseEffect<T>)
-					: response;
-			},
-		);
-	});
+	settled(once, client, (progress) =>
+		preflighted(once, readAll, client, findCall, ({ preflight, call, redactedQueryNames }) => {
+			const response = executeFetch(
+				preflight,
+				call.method,
+				once,
+				call.body,
+				redactedQueryNames,
+				progress,
+			);
+			return headWithoutData && call.method === "HEAD"
+				? (withoutData(response) as ResponseEffect<T>)
+				: response;
+		}),
+	);
+
+/**
+ * A call that passed pre-flight: what it sends, the checked options, and the
+ * names its URL is redacted with.
+ * @internal
+ */
+export interface ReadyCall {
+	readonly preflight: Extract<Preflight, { readonly _tag: "Ready" }>;
+	readonly call: RequestCall;
+	readonly redactedQueryNames: ReadonlyArray<string | RegExp>;
+}
+
+/**
+ * Checks a run's call before `execute` runs it: what the call sends first, then
+ * `redactedQueryParams` (the names every later message is redacted with), then
+ * the other options in pre-flight. A refusal fails as `rejected`, after the
+ * run's `onError`.
+ * @internal
+ */
+export const preflighted = <T, A, E, R>(
+	once: FetcherOptions<T>,
+	readAll: () => void,
+	client: ClientDefaults | undefined,
+	findCall: FindCall<T>,
+	execute: (ready: ReadyCall) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | FetcherFailure, R> => {
+	const perCall = readRedactedQueryParams(once);
+	return Effect.flatMap(
+		// A list that is refused is left out, so the refusal is still redacted
+		// with every other name.
+		currentQueryRedactionNames(perCall.ok ? perCall.names : undefined, client?.policy),
+		(redactedQueryNames): Effect.Effect<A, E | FetcherFailure, R> => {
+			// A rejection before execution has no package span: a failure of
+			// `onError` there is not recorded on whatever span the caller is in.
+			const reject = (rejected: Rejected) =>
+				failPreflight(rejected.error, rejectionHook(once, client), { record: false });
+			const call = findCall(once, redactedQueryNames);
+			if (call._tag === "Rejected") return reject(call);
+			if (!perCall.ok) {
+				// A JavaScript caller's URL may not be a string: report none then.
+				const url =
+					typeof call.input === "string"
+						? redactUrlWithPatterns(call.input, redactedQueryNames)
+						: "";
+				return reject(rejectCall(perCall.message, url, "invalid-option"));
+			}
+			const preflight = runPreflight(call.input, once, call.params, redactedQueryNames, readAll);
+			if (preflight._tag === "Rejected") return reject(preflight);
+			return execute({ preflight, call, redactedQueryNames });
+		},
+	);
+};
 
 /**
  * Runs one call and reports how it ended to its `onSettled`, exactly once,
@@ -317,8 +348,9 @@ const settled = <T>(
  * or its value is not a function (a call that pre-flight refused for it), the
  * client's default stands in, so a client's hook still sees every call settle;
  * with no client, nothing is reported.
+ * @internal
  */
-const settledHook = <T>(
+export const settledHook = <T>(
 	once: FetcherOptions<T>,
 	client: ClientDefaults | undefined,
 ): ((event: SettledEvent) => unknown) | undefined => {
@@ -336,8 +368,9 @@ const settledHook = <T>(
  * When the run's `deadline` ends, counted from `startedAt`: `undefined` when it
  * has none, or one that is not a valid finite deadline (a call refused for it).
  * Read inside a guard.
+ * @internal
  */
-const deadlineFrom = <T>(once: FetcherOptions<T>, startedAt: number): number | undefined => {
+export const deadlineFrom = <T>(once: FetcherOptions<T>, startedAt: number): number | undefined => {
 	try {
 		const { deadline } = once;
 		return typeof deadline === "number" && Number.isFinite(deadline) && deadline >= 0
@@ -348,8 +381,11 @@ const deadlineFrom = <T>(once: FetcherOptions<T>, startedAt: number): number | u
 	}
 };
 
-/** The run's signal, when it has a valid one; read inside a guard. */
-const signalOf = <T>(once: FetcherOptions<T>): AbortSignal | undefined => {
+/**
+ * The run's signal, when it has a valid one; read inside a guard.
+ * @internal
+ */
+export const signalOf = <T>(once: FetcherOptions<T>): AbortSignal | undefined => {
 	try {
 		const { signal } = once;
 		return signal !== undefined && findInvalidSignal(signal) === undefined ? signal : undefined;
@@ -402,8 +438,9 @@ const settledEvent = <T>(
  * The `onError` a rejection runs: the run's, or the client's default when the
  * run's cannot be read (a getter that throws), so a rejection is always the
  * call's failure, never a defect.
+ * @internal
  */
-const rejectionHook = <T>(
+export const rejectionHook = <T>(
 	once: FetcherOptions<T>,
 	client: ClientDefaults | undefined,
 ): FetcherOptions<T>["onError"] => {

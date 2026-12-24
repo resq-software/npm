@@ -24,6 +24,13 @@
 
 import { compileDefaults, type FetcherDefaults } from "./defaults.js";
 import type { del, fetcher, get, head, options, patch, post, put } from "./fetcher.js";
+import {
+	type getStream,
+	type ResponseCallback,
+	runGetStream,
+	runWithResponse,
+	type withResponse,
+} from "./handover.js";
 import type { request, requestResponse } from "./request.js";
 import type { EncodableBody } from "./request-body.js";
 import type {
@@ -42,6 +49,7 @@ import type {
 	FetcherRequest,
 	HttpMethod,
 	QueryParams,
+	StreamOptions,
 } from "./types.js";
 
 /**
@@ -67,6 +75,8 @@ export interface Fetcher {
 	readonly headResponse: typeof headResponse;
 	readonly request: typeof request;
 	readonly requestResponse: typeof requestResponse;
+	readonly withResponse: typeof withResponse;
+	readonly getStream: typeof getStream;
 }
 
 /**
@@ -205,5 +215,12 @@ export const makeFetcher = (defaults?: FetcherDefaults): Fetcher => {
 			dataOf(runRequest<T>(init, client, false))) as typeof request,
 		requestResponse: (<T>(init: FetcherRequest<T>) =>
 			runRequest<T>(init, client, true)) as typeof requestResponse,
+		withResponse: (<A, E, R>(
+			url: string,
+			optionsOrUse: StreamOptions | ResponseCallback<A, E, R> | undefined,
+			maybeUse?: ResponseCallback<A, E, R>,
+		) => runWithResponse(url, optionsOrUse, maybeUse, client)) as typeof withResponse,
+		getStream: ((url: string, callOptions?: StreamOptions) =>
+			runGetStream(url, callOptions, client)) as typeof getStream,
 	});
 };

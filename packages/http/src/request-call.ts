@@ -129,8 +129,60 @@ export const readRequestCall = (
 			"invalid-url",
 		);
 	}
-	const safeUrl = redactUrlWithPatterns(url.value, redactedQueryNames);
+	return readCallFields(init, url.value, redactUrlWithPatterns(url.value, redactedQueryNames));
+};
 
+/**
+ * Reads `method`, `params` and `body` from the options of `withResponse` or
+ * `getStream`, as `request()` reads them, and refuses `schema` and
+ * `responseType`: the body is read through the response, not decoded by the
+ * call. A client's defaults never carry either, so only the call's own are read.
+ * With `use`, it first refuses a `withResponse` call whose callback is not a
+ * function, before anything is sent.
+ * @param input - The call's URL, as given.
+ * @param init - The run's options, as `readOnce` (and a client's merge) wrap them.
+ * @param redactedQueryNames - Names to redact in a refusal's URL.
+ * @param use - `withResponse`'s callback, as given; absent for `getStream`.
+ * @internal
+ */
+export const readHandoverCall = (
+	input: string,
+	init: PreflightOptions,
+	redactedQueryNames: ReadonlyArray<string | RegExp>,
+	use?: { readonly value: unknown },
+): RequestCall | Rejected => {
+	const safeUrl = typeof input === "string" ? redactUrlWithPatterns(input, redactedQueryNames) : "";
+	if (use !== undefined && typeof use.value !== "function") {
+		const got = use.value === null ? "null" : typeof use.value;
+		return rejectCall(
+			`Invalid withResponse call: expected a callback, got ${got}`,
+			safeUrl,
+			"invalid-option",
+		);
+	}
+	for (const key of ["schema", "responseType"] as const) {
+		const value = readField(init, key);
+		if (!value.ok) return rejectCall(unreadable(key), safeUrl, "invalid-option");
+		if (value.value !== undefined) {
+			return rejectCall(
+				`Invalid option "${key}": withResponse and getStream hand the body over unread, so they take none; read it with the response's readers`,
+				safeUrl,
+				"invalid-option",
+			);
+		}
+	}
+	return readCallFields(init, input, safeUrl);
+};
+
+/**
+ * Reads and checks `method` and `params`, and reads `body`, once each and in
+ * that order; the body is checked when it is encoded.
+ */
+const readCallFields = (
+	init: PreflightOptions,
+	input: string,
+	safeUrl: string,
+): RequestCall | Rejected => {
 	const method = readField(init, "method");
 	if (!method.ok) return rejectCall(unreadable("method"), safeUrl, "invalid-option");
 	if (method.value !== undefined && !isHttpMethod(method.value)) {
@@ -156,7 +208,7 @@ export const readRequestCall = (
 
 	return {
 		_tag: "Call",
-		input: url.value,
+		input,
 		method: method.value ?? "GET",
 		// A non-array object; its values are serialised as the verbs' `params` are.
 		params: (params.value ?? undefined) as QueryParams | undefined,

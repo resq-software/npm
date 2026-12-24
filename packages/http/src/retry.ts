@@ -769,8 +769,9 @@ export const withinCall =
 /**
  * Completes once `signal` fires. The listener is removed when the waiting fiber
  * is interrupted, and removes itself when it fires.
+ * @internal
  */
-const whenAborted = (signal: AbortSignal): Effect.Effect<void> =>
+export const whenAborted = (signal: AbortSignal): Effect.Effect<void> =>
 	Effect.callback<void>((resume) => {
 		if (signal.aborted) {
 			resume(Effect.void);

@@ -151,8 +151,11 @@ const statusErrorHeaders = (
 	return kept;
 };
 
-/** JSON as Effect's `json` reads it: an empty body is `null`. Throws when it is not JSON. */
-const parseJson = (text: string): unknown => (text === "" ? null : JSON.parse(text));
+/**
+ * JSON as Effect's `json` reads it: an empty body is `null`. Throws when it is not JSON.
+ * @internal
+ */
+export const parseJson = (text: string): unknown => (text === "" ? null : JSON.parse(text));
 
 const parsedOrUndefined = (text: string): unknown => {
 	try {
@@ -167,8 +170,49 @@ const tooLargeMessage = (body: BodyTooLarge): string =>
 		? `Response body exceeded maxResponseBytes (limit ${body.limit} bytes, Content-Length ${body.received})`
 		: `Response body exceeded maxResponseBytes (limit ${body.limit} bytes)`;
 
-/** A 2xx body that arrived and is not JSON. */
-const parseFailure = (
+/**
+ * A `2xx` body over `maxResponseBytes`: `too-large`, with the limit and what
+ * was received.
+ * @internal
+ */
+export const tooLargeFailure = (
+	body: BodyTooLarge,
+	url: string,
+	status: number,
+	attempt: number,
+	traceId: string | undefined,
+): FetcherFailure =>
+	createFetcherError(tooLargeMessage(body), url, status, undefined, attempt, {
+		traceId,
+		kind: "too-large",
+		limit: body.limit,
+		received: body.received,
+		source: body.source,
+	});
+
+/**
+ * A `2xx` body that could not be read: `transport`, with reason `body-read`.
+ * @param message - The message, already free of anything the URL redacts.
+ * @internal
+ */
+export const bodyReadFailure = (
+	message: string,
+	url: string,
+	status: number,
+	attempt: number,
+	traceId: string | undefined,
+): FetcherFailure =>
+	createFetcherError(message, url, status, undefined, attempt, {
+		traceId,
+		kind: "transport",
+		reason: "body-read",
+	});
+
+/**
+ * A 2xx body that arrived and is not JSON.
+ * @internal
+ */
+export const parseFailure = (
 	response: HttpClientResponse.HttpClientResponse,
 	url: string,
 	attempt: number,
@@ -269,25 +313,16 @@ export const parseResponse = Effect.fnUntraced(function* (
 			error instanceof BodyTooLarge
 				? Effect.andThen(
 						Effect.annotateCurrentSpan({ "resq.http.too_large": true }),
-						Effect.fail(
-							createFetcherError(tooLargeMessage(error), url, response.status, undefined, attempt, {
-								traceId,
-								kind: "too-large",
-								limit: error.limit,
-								received: error.received,
-								source: error.source,
-							}),
-						),
+						Effect.fail(tooLargeFailure(error, url, response.status, attempt, traceId)),
 					)
 				: // The body could not be read at all.
 					Effect.fail(
-						createFetcherError(
+						bodyReadFailure(
 							`Failed to parse response: ${error.message}`,
 							url,
 							response.status,
-							undefined,
 							attempt,
-							{ traceId, kind: "transport", reason: "body-read" },
+							traceId,
 						),
 					),
 		),

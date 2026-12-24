@@ -535,9 +535,38 @@ const size = Number(file["content-length"]);
 
 A redirect's target was chosen by the server: `finalUrl` redacts userinfo, sensitive and `redactedQueryParams` values, but a token in its path or nested inside a parameter's value is not redacted, so treat it as sensitive in logs, as `FetcherError.location` is.
 
+### Lazy and streamed bodies (`withResponse`, `getStream`)
+
+`withResponse` and `getStream` send a request as the verbs do and hand the response over at the headers, before the body is read. Use them for a body too large to buffer, one whose reading depends on its headers (a `Content-Type` or an `ETag`), or one you pass on as it arrives.
+
+```ts
+import { getStream, withResponse } from "@resq-systems/http";
+import { Effect, Stream } from "effect";
+
+// The callback gets the response; the connection is released when it ends.
+const report = withResponse("/api/report", { deadline: 60_000 }, (res) =>
+	res.header("content-type")?.startsWith("text/csv")
+		? res.stream.pipe(Stream.decodeText(), Stream.splitLines, Stream.runCollect)
+		: Effect.map(res.valid(ReportSchema), (report) => report.rows),
+);
+
+// The body as a stream, owned by the caller's Scope.
+const copied = Effect.scoped(
+	Effect.flatMap(getStream("/files/big.bin"), (body) => Stream.runForEach(body, write)),
+);
+```
+
+- **The headers phase is the verbs'.** The same options (except `schema` and `responseType`, which are refused as `invalid-option`), retries, redirects, host lists and `originLimit`. A non-2xx status fails the call as a status failure before the body is handed over, so a callback or stream only ever sees a `2xx`. Once it is handed over, the call is never retried, and a retry budget has already earned its tokens.
+- **The readers** (`bytes()`, `text()`, `json()`, `valid(schema)`) read the body once and share it: each `bytes()` is a copy, `text()` decodes with the `Content-Type` charset, `json()` fails as `parse` and `valid()` as `validation`, as the verbs do. `stream` hands the chunks out as they arrive instead, and runs once. Mixing it with the readers, or running it twice, is rejected as `body-consumed`. Any read after the callback ended, or after `getStream`'s scope closed, is rejected as `response-closed`, and so is one still running then that finishes later (a read your callback left running, say): nothing is handed out once the response has closed. Only the run of `stream` that has the body can end it: a second run, rejected as `body-consumed`, leaves the first one and its watcher alone.
+- **`maxResponseBytes` bounds the body once**, as it is read: a buffered read and a stream both fail as `too-large` past it, a stream after the chunks within it, and before a byte when `Content-Length` declares more. A transport that fails partway fails as `transport` with reason `body-read`, and so does every read after one that was interrupted partway.
+- **Time.** `timeout` bounds each attempt's wait for the headers only. `deadline` and `signal` bound the whole call, with the call's `deadline` or `aborted` failure. They interrupt `withResponse`'s callback. For `getStream` they are watched until the stream has ended, even while nothing pulls it (it was not run yet, or your code is busy between pulls): when one fires, the connection is released and `onError` runs at once, and the stream's next pull fails with the same failure. Your own code between pulls is not interrupted. Without either, nothing bounds the time between a stream's chunks: use `Stream.timeout`, or close the scope.
+- **`originLimit`.** `withResponse` holds its permit until the callback ends. A failure that ends the callback, or the stream, gives the connection and the permit back before `onError` runs, as a verb's attempt does, so a slow `onError` holds nothing up. `getStream` releases it when the headers arrive, so a long-lived stream does not hold up other calls to its origin.
+- **Hooks and the span.** `onError` runs once, for the call's own failures: one before the headers, the deadline, the signal, and a reader's or the stream's failure that reaches the caller. A failure the callback handles or raises itself never reaches it. `onSettled` runs when the callback ends, or when `getStream`'s scope closes: `"failure"` with the call's own error when it surfaced one, otherwise the outcome of the callback or the scope's exit, without an `error`. A close waiting on a slow `onSettled` can still be interrupted, as a verb's can. The call's span stays open until then, and ends with nothing from the body, the callback's result or its failure. The callback runs in your context, not under the call's span.
+- **Clients.** `makeFetcher` clients have both, with their defaults merged in as for the verbs.
+
 ### Clients with defaults (`makeFetcher`)
 
-`makeFetcher(defaults)` returns the verbs above, `fetcher`, `request` and every `*Response` twin included, with `defaults` merged into each call's options. The merge happens before pre-flight, so a client's host lists, origin headers and redirect checks apply to every call it makes, and its verbs take the same arguments and overloads as the package's.
+`makeFetcher(defaults)` returns the verbs above, `fetcher`, `request`, every `*Response` twin, `withResponse` and `getStream` included, with `defaults` merged into each call's options. The merge happens before pre-flight, so a client's host lists, origin headers and redirect checks apply to every call it makes, and its verbs take the same arguments and overloads as the package's.
 
 ```ts
 import { makeFetcher } from "@resq-systems/http";
