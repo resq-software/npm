@@ -372,7 +372,7 @@ describe("maxResponseBytes", () => {
 
 		expect(typeof error.traceId).toBe("string");
 		expect(error.toSafeJSON()).toEqual({
-			_tag: "FetcherError",
+			_tag: "FetcherTooLargeError",
 			kind: "too-large",
 			message: "Response body exceeded maxResponseBytes (limit 1000 bytes)",
 			url: TARGET,

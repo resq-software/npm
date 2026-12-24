@@ -232,7 +232,7 @@ describe("toSafeJSON", () => {
 			expect(typeof error.traceId).toBe("string");
 			expect(error.traceId).not.toBe("");
 			expect(safe).toEqual({
-				_tag: "FetcherError",
+				_tag: "FetcherStatusError",
 				kind: "status",
 				message: "HTTP 500",
 				status: 500,

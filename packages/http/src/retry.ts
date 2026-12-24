@@ -27,7 +27,7 @@
 import { assertNever } from "@resq-systems/types";
 import { Clock, Duration, Effect, Option, Random, Result } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
-import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { type FetcherFailure, isFetcherError } from "./errors.js";
 import { recordHookFailure, runObserver } from "./hooks.js";
 import { isIdempotentMethod } from "./idempotency.js";
 import {
@@ -95,7 +95,7 @@ type DefaultVerdict = "retry" | "stop" | "final";
  *
  * @internal
  */
-export type AttemptFailure = FetcherError | FetcherValidationError;
+export type AttemptFailure = FetcherFailure;
 
 /**
  * Where a call stands when its deadline passes or its signal fires.
@@ -433,7 +433,7 @@ export class RetryOnThrew {
  * @internal
  */
 export const decideRetry = (
-	error: FetcherError | FetcherValidationError,
+	error: FetcherFailure,
 	retriesDone: number,
 	policy: RetryPolicy,
 	now: number,

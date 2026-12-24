@@ -30,9 +30,7 @@ import {
 	type delResponse,
 	type Fetcher,
 	type FetcherDefaults,
-	type FetcherError,
 	type FetcherResponse,
-	type FetcherValidationError,
 	type fetcher,
 	type get,
 	type getResponse,
@@ -47,6 +45,7 @@ import {
 	type postResponse,
 	type put,
 	type putResponse,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/items";
@@ -55,7 +54,7 @@ interface User {
 	readonly name: string;
 }
 
-type Result<A> = Effect.Effect<A, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+type Result<A> = Effect.Effect<A, FetcherFailure, HttpClient.HttpClient>;
 
 const client = makeFetcher({ baseUrl: "https://api.test", retries: 1 });
 

@@ -1183,17 +1183,17 @@ describe("fetcher – tagged errors", () => {
 
 		const recovered = await Effect.runPromise(
 			fetcher("/api/missing").pipe(
-				Effect.catchTag("FetcherError", (err) =>
+				Effect.catchTag("FetcherStatusError", (err) =>
 					Effect.succeed({ caught: err._tag, status: err.status }),
 				),
 				Effect.provide(clientLayer),
 			),
 		);
 
-		expect(recovered).toEqual({ caught: "FetcherError", status: 404 });
+		expect(recovered).toEqual({ caught: "FetcherStatusError", status: 404 });
 	});
 
-	it("supports exhaustive Effect.catchTags across FetcherError and FetcherValidationError", async () => {
+	it("supports Effect.catchTags across the status and validation classes", async () => {
 		const clientLayer = makeClient((req) =>
 			Effect.succeed(
 				HttpClientResponse.fromWeb(
@@ -1206,7 +1206,7 @@ describe("fetcher – tagged errors", () => {
 		const recovered = await Effect.runPromise(
 			get("/api/user", { schema: UserSchema }).pipe(
 				Effect.catchTags({
-					FetcherError: (err) => Effect.succeed(`http:${err.status ?? "net"}`),
+					FetcherStatusError: (err) => Effect.succeed(`http:${err.status}`),
 					FetcherValidationError: (err) => Effect.succeed(`validation:${err._tag}`),
 				}),
 				Effect.provide(clientLayer),
@@ -2017,7 +2017,7 @@ describe("fetcher – tracing & secret redaction", () => {
 			),
 		);
 
-		expect(fetcherSpan(spans)?.attributes["error.type"]).toBe("FetcherError");
+		expect(fetcherSpan(spans)?.attributes["error.type"]).toBe("FetcherTransportError");
 	});
 
 	it("never puts the response body on the span (attributes, failure status, events)", async () => {

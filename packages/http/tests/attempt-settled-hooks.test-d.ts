@@ -23,15 +23,14 @@ import { Effect } from "effect";
 import { describe, expectTypeOf, it } from "vitest";
 import {
 	type AttemptEvent,
-	type FetcherError,
 	type FetcherHookResult,
 	type FetcherOptions,
-	type FetcherValidationError,
 	get,
 	type HttpMethod,
 	makeFetcher,
 	type SettledEvent,
 	type SettledOutcome,
+	type FetcherFailure,
 } from "../src/index.js";
 
 /** An Effect that still needs a service, which no hook may return. */
@@ -51,9 +50,7 @@ describe("onAttempt and onSettled", () => {
 			readonly url: string;
 		}>();
 		expectTypeOf<SettledOutcome>().toEqualTypeOf<"success" | "failure" | "interrupted">();
-		expectTypeOf<SettledEvent["error"]>().toEqualTypeOf<
-			FetcherError | FetcherValidationError | undefined
-		>();
+		expectTypeOf<SettledEvent["error"]>().toEqualTypeOf<FetcherFailure | undefined>();
 		expectTypeOf<SettledEvent["status"]>().toEqualTypeOf<number | undefined>();
 		expectTypeOf<
 			ReturnType<NonNullable<FetcherOptions["onSettled"]>>

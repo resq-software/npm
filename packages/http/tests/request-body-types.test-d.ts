@@ -26,22 +26,21 @@ import { type Effect, Schema } from "effect";
 import type { HttpClient } from "effect/http";
 import { describe, expectTypeOf, it } from "vitest";
 import {
-	type FetcherError,
 	type FetcherOptions,
-	type FetcherValidationError,
 	fetcher,
 	patch,
 	post,
 	put,
 	type RawBody,
 	type UrlEncodedBody,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/upload";
 const bytes = new Uint8Array([1, 2]);
 const User = Schema.Struct({ id: Schema.Number });
 
-type Result<A> = Effect.Effect<A, FetcherError | FetcherValidationError, HttpClient.HttpClient>;
+type Result<A> = Effect.Effect<A, FetcherFailure, HttpClient.HttpClient>;
 
 describe("raw and URL-encoded body overloads", () => {
 	it("accept every raw body with bodyType: 'raw'", () => {

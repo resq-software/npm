@@ -25,7 +25,7 @@
 
 import { type Effect, Schema } from "effect";
 import type { Headers as HttpHeaders } from "effect/http";
-import type { FetcherError, FetcherValidationError } from "./errors.js";
+import type { FetcherError, FetcherFailure, FetcherValidationError } from "./errors.js";
 // Type-only, for the {@link} targets in the docs below; erased at runtime.
 import type { fetcher } from "./fetcher.js";
 import type { DEFAULT_REDACTED_QUERY_PARAMS } from "./observability.js";
@@ -52,7 +52,7 @@ export type SyncSchema<T> = Schema.Codec<T, unknown, never>;
  */
 export interface RetryContext {
 	/** The attempt's failure. */
-	readonly error: FetcherError | FetcherValidationError;
+	readonly error: FetcherFailure;
 	/** HTTP status of the failure, when a response (or its headers) arrived. */
 	readonly status: number | undefined;
 	/** The request's method. */
@@ -111,7 +111,7 @@ export interface RetryEvent {
 	 */
 	readonly delayMs: number;
 	/** The failure that is retried. */
-	readonly error: FetcherError | FetcherValidationError;
+	readonly error: FetcherFailure;
 }
 
 /**
@@ -170,7 +170,7 @@ export interface SettledEvent {
 	 * died of a defect rather than a typed failure (a defect in a custom client,
 	 * say), which is never passed on.
 	 */
-	readonly error?: FetcherError | FetcherValidationError;
+	readonly error?: FetcherFailure;
 }
 
 /**
@@ -451,10 +451,7 @@ export interface FetcherOptions<T = unknown> {
 	 * serialised form hold no response body: only `responseData`, `bodyExcerpt`
 	 * and a validation error's `problems` keep it.
 	 */
-	onAttemptError?: (
-		error: FetcherError | FetcherValidationError,
-		context: AttemptErrorContext,
-	) => FetcherHookResult;
+	onAttemptError?: (error: FetcherFailure, context: AttemptErrorContext) => FetcherHookResult;
 	/**
 	 * Called before every wait between attempts, with {@link RetryEvent}: the
 	 * attempt that failed, the one that follows, the wait in milliseconds and the
@@ -547,12 +544,10 @@ export interface FetcherOptions<T = unknown> {
 	 */
 	maxRetryAfter?: number;
 	/**
-	 * Most characters of an upstream response body kept on a {@link FetcherError}:
-	 * in `bodyExcerpt`, and as `responseData.responseText` when a 2xx body is not
-	 * valid JSON. No `message` holds body text. Longer text is cut and ends with
-	 * `...`. A
-	 * non-negative integer, or `Infinity` to keep everything; defaults to `2000`.
-	 * Parsed JSON in `responseData` is never cut.
+	 * Most characters of an upstream response body kept on a {@link FetcherError}
+	 * as `bodyExcerpt`. No `message` holds body text. Longer text is cut and ends
+	 * with `...`. A non-negative integer, or `Infinity` to keep everything;
+	 * defaults to `2000`. Parsed JSON in `responseData` is never cut.
 	 */
 	maxErrorBodyChars?: number;
 	/**

@@ -30,11 +30,10 @@ import { CircuitBreaker, type RateLimiter } from "effect/persistence";
 import { describe, expectTypeOf, it } from "vitest";
 import {
 	asHttpClient,
-	type FetcherError,
 	type FetcherErrorReason,
-	type FetcherValidationError,
 	get,
 	provideHttpClient,
+	type FetcherFailure,
 } from "../src/index.js";
 
 const URL = "https://api.test/orders";
@@ -79,7 +78,7 @@ describe("asHttpClient and provideHttpClient types", () => {
 		expectTypeOf<Requirements<typeof provided>>().toEqualTypeOf<never>();
 		expectTypeOf<Success<typeof provided>>().toEqualTypeOf<{ readonly id: number }>();
 		expectTypeOf<Failure<typeof provided>>().toEqualTypeOf<Failure<typeof call>>();
-		expectTypeOf<Failure<typeof provided>>().toEqualTypeOf<FetcherError | FetcherValidationError>();
+		expectTypeOf<Failure<typeof provided>>().toEqualTypeOf<FetcherFailure>();
 
 		const other = needsStore.pipe(provideHttpClient(limiterClient));
 		expectTypeOf<Requirements<typeof other>>().toEqualTypeOf<CircuitBreaker.CircuitBreakerStore>();

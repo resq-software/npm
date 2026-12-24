@@ -27,7 +27,7 @@
 import { Clock, Effect, Exit } from "effect";
 import type { HttpClient } from "effect/http";
 import { type ClientDefaults, mergeDefaults } from "./defaults.js";
-import { type FetcherError, type FetcherValidationError, isFetcherError } from "./errors.js";
+import { type FetcherFailure, isFetcherError } from "./errors.js";
 import { executeFetch } from "./execute.js";
 import { runObserver } from "./hooks.js";
 import { redactUrlWithPatterns } from "./observability.js";
@@ -59,7 +59,7 @@ import type {
 /** What every call resolves to before a plain verb maps it to its data. */
 export type ResponseEffect<T> = Effect.Effect<
 	FetcherResponse<T>,
-	FetcherError | FetcherValidationError,
+	FetcherFailure,
 	HttpClient.HttpClient
 >;
 
@@ -315,7 +315,7 @@ const signalOf = <T>(once: FetcherOptions<T>): AbortSignal | undefined => {
 
 /** What `onSettled` is told about a call that ended with `exit`. */
 const settledEvent = <T>(
-	exit: Exit.Exit<FetcherResponse<T>, FetcherError | FetcherValidationError>,
+	exit: Exit.Exit<FetcherResponse<T>, FetcherFailure>,
 	progress: CallProgress,
 	durationMs: number,
 ): SettledEvent => {
@@ -384,5 +384,5 @@ export const withoutData = (response: ResponseEffect<unknown>): ResponseEffect<v
  */
 export const dataOf = <T>(
 	response: ResponseEffect<T>,
-): Effect.Effect<T, FetcherError | FetcherValidationError, HttpClient.HttpClient> =>
+): Effect.Effect<T, FetcherFailure, HttpClient.HttpClient> =>
 	Effect.map(response, (resolved) => resolved.data);
