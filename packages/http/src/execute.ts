@@ -27,6 +27,7 @@
 import { Clock, Effect, type Scope, type Tracer } from "effect";
 import { Headers as HttpHeaders, HttpClient, HttpClientRequest } from "effect/http";
 import { type AttemptPlan, runAttempt } from "./attempt.js";
+import type { DeclaredStatuses } from "./declared.js";
 import { DEFAULT_MAX_ERROR_BODY_CHARS, scrubUrls } from "./error-text.js";
 import {
 	asBodyFree,
@@ -81,6 +82,19 @@ const readAbortReason = (signal: AbortSignal): unknown => {
 export interface CallMode<D> {
 	readonly schema: SyncSchema<D> | undefined;
 	readonly handover: CallHandover | undefined;
+	/**
+	 * Set for an endpoint call: the statuses it declared, each read as its
+	 * result and validated by its own schema (`schema` unused).
+	 */
+	readonly declared?: DeclaredStatuses | undefined;
+	/** Set for an endpoint call: its path template, recorded as `http.route`. */
+	readonly route?: string | undefined;
+	/**
+	 * Set for an endpoint call with redacted path parameters: masks them in any
+	 * text the call reports, after its query values are redacted. Effect's own
+	 * client span, which records the path as sent, is then skipped.
+	 */
+	readonly maskUrl?: ((text: string) => string) | undefined;
 }
 
 /**
@@ -138,6 +152,8 @@ export interface PreparedCall<D> {
  *   (see `currentQueryRedactionNames`); the same list pre-flight used.
  * @param progress - Where the retry loop records its attempts and deadline,
  *   for the run's `onSettled`.
+ * @param endpoint - Set for an endpoint call: its declared statuses, route
+ *   and path mask (see {@link CallMode}).
  * @internal
  */
 export const executeFetch = <T>(
@@ -147,10 +163,13 @@ export const executeFetch = <T>(
 	body: CallBody,
 	redactedQueryNames: ReadonlyArray<string | RegExp>,
 	progress?: CallProgress,
+	endpoint?: Pick<CallMode<T>, "declared" | "route" | "maskUrl">,
 ): Effect.Effect<FetcherResponse<T>, FetcherFailure, HttpClient.HttpClient> => {
 	const call = prepareCall(preflight, method, options, body, redactedQueryNames, progress, {
-		schema: options.schema,
+		// An endpoint's statuses carry their own schemas: the options hold none.
+		schema: endpoint?.declared === undefined ? options.schema : undefined,
 		handover: undefined,
+		...endpoint,
 	});
 	return call.run.pipe(
 		Effect.map((run) => run.response),
@@ -246,21 +265,26 @@ export const prepareCall = <D>(
 	// Everything below that records or reports the URL (errors, our span, and the
 	// HttpClient's own client span) goes through `redactedQueryNames`, the list
 	// pre-flight used. The wire URL is never altered.
-	const safeUrl = redactUrlWithPatterns(url, redactedQueryNames);
+	// An endpoint's redacted path parameters are masked after the query values.
+	const { maskUrl } = mode;
+	const masked = (text: string): string => (maskUrl === undefined ? text : maskUrl(text));
+	const safeUrl = masked(redactUrlWithPatterns(url, redactedQueryNames));
 	// A fragment is never sent on the wire (the request target excludes it and
 	// fetch drops it), so the request carries the URL without it. That also keeps
 	// it out of the HttpClient's own span and error messages, whose redaction
 	// covers only the query string.
 	const wireUrl = stripFragment(url);
-	const safeWireUrl = redactUrlWithPatterns(wireUrl, redactedQueryNames);
+	const safeWireUrl = masked(redactUrlWithPatterns(wireUrl, redactedQueryNames));
 	const scrub = (message: string): string =>
-		scrubUrls(
-			message,
-			[
-				[url, safeUrl],
-				[wireUrl, safeWireUrl],
-			],
-			redactedQueryNames,
+		masked(
+			scrubUrls(
+				message,
+				[
+					[url, safeUrl],
+					[wireUrl, safeWireUrl],
+				],
+				redactedQueryNames,
+			),
 		);
 	const { handover } = mode;
 
@@ -273,7 +297,10 @@ export const prepareCall = <D>(
 		const startedAt = yield* Clock.currentTimeMillis;
 		const client = yield* HttpClient.HttpClient;
 
-		const encoded = encodeRequest(method, wireUrl, body.value, bodyType);
+		const encoded: ReturnType<typeof encodeRequest> =
+			body.refused === undefined
+				? encodeRequest(method, wireUrl, body.value, bodyType)
+				: { _tag: "Refused", reason: "body-encoding", message: body.refused.message };
 		if (encoded._tag === "Refused") {
 			// Nothing was sent, but the call still made its one attempt: it reports
 			// attempt 1, like any other failure of a first attempt. The error is
@@ -324,8 +351,11 @@ export const prepareCall = <D>(
 			maxErrorBodyBytes,
 			responseType,
 			schema: mode.schema,
+			declared: mode.declared,
+			maskUrl,
 			validationErrors,
-			clientSpan,
+			// Effect's own client span records the path as sent, unmasked.
+			clientSpan: maskUrl === undefined ? clientSpan : false,
 			keyWitness,
 			safeUrl,
 			scrub,
@@ -418,7 +448,7 @@ export const prepareCall = <D>(
 					};
 
 		const success = yield* runWithRetries(
-			(attempt) => runAttempt(plan, attempt),
+			(attempt, decide) => runAttempt(plan, attempt, decide),
 			retryPolicy,
 			deadline,
 			deadlineFailure,
@@ -478,7 +508,7 @@ export const prepareCall = <D>(
 			status: success.status,
 			headers: success.headers,
 			url: safeUrl,
-			finalUrl: redactUrlWithPatterns(success.finalUrl, redactedQueryNames),
+			finalUrl: masked(redactUrlWithPatterns(success.finalUrl, redactedQueryNames)),
 			redirected: success.redirected,
 			durationMs: endedAt - startedAt,
 			attempts: success.attempt,
@@ -509,6 +539,7 @@ export const prepareCall = <D>(
 			attributes: {
 				"http.request.method": method,
 				"url.full": safeUrl,
+				...(mode.route === undefined ? {} : { "http.route": mode.route }),
 				...serverAttributes,
 			},
 		},

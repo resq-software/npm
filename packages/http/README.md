@@ -822,6 +822,50 @@ program.pipe(
 - Fields an error does not have are left out rather than set to `undefined`.
 - A `FetcherError` that a custom client constructs keeps its own message for kinds other than `status` and `parse`.
 
+### Typed endpoints (`@resq-systems/http/endpoint`)
+
+`endpoint()` declares a route once: its method, a path template, the schemas of its path parameters, query and body, and every status the caller handles, each with its own body schema. `call()` runs it. The input is typed from the declaration, and the result is a union with one member per declared status, so `response.status` narrows `response.data`.
+
+```ts
+import { call, empty, endpoint, json } from "@resq-systems/http/endpoint";
+import { Effect, Schema } from "effect";
+
+const getIncident = endpoint({
+	method: "GET",
+	path: "/incidents/:id",
+	params: { id: Schema.String },
+	query: { includeAssets: Schema.optionalKey(Schema.Boolean) },
+	responses: {
+		200: json(Incident),
+		304: empty(),
+		404: json(Schema.Struct({ error: Schema.String })),
+	},
+});
+
+const incident = call(
+	getIncident,
+	{ params: { id: "INC-7" } },
+	{ baseUrl: "https://api.example.com", headers: { "if-none-match": etag } },
+).pipe(
+	Effect.map((response) => {
+		switch (response.status) {
+			case 200: return response.data; // Incident
+			case 304: return cached; // data is null
+			case 404: return undefined; // data is { error: string }
+		}
+	}),
+);
+```
+
+- **A declared status is the result.** It resolves the call, a `404` or a `503` as much as a `200`: `onError` does not run, and `onSettled` reports `"success"` with that status. Its body is read in full, within `maxResponseBytes` (a declared non-2xx status is not cut to `maxErrorBodyBytes`), and decoded by its own schema: a body that is not JSON fails as `parse`, one the schema rejects as `validation`, and a non-empty body on a status declared `empty()` as `parse`.
+- **Everything else stays in the error channel**, as for the verbs: an undeclared status fails as a `status` failure (an undeclared `2xx` with the message "Response status N is not declared by the endpoint"), and transport, timeout, redirect and size failures keep their kinds.
+- **Declaring a status does not change retries.** A declared retryable status (a `503`, say, with `retries` set) is retried as the verbs retry it, and the response the last attempt gets is the result. `retryOn`, `retryBudget`, `Retry-After` and `deadline` decide as they do for the verbs. The body of a response that is retried is read no further than `maxErrorBodyBytes`.
+- **Input.** Each path parameter is encoded by its schema, then percent-encoded. One that does not encode to a non-empty string, encodes to `.` or `..`, or holds `/`, `\` or a control character is refused before anything is sent, as `rejected` with reason `invalid-url`, the template as its `url` and never the value in the message. The query is encoded by its fields' schemas, each field to a string, number or boolean or an array of them (repeated in the URL); a field left out is not sent. The body is encoded by its schema and sent as JSON; one the schema rejects is refused as `body-encoding`. A query or body the endpoint does not declare is refused too (`invalid-option`, `body-encoding`), and so is input whose getters throw.
+- **Options.** `call()` takes the verbs' options, except those the endpoint sets: `method`, `params`, `body`, `bodyType`, `schema` and `responseType` are refused, at compile time and as `invalid-option` at run time. Pass `baseUrl` for an endpoint whose path is relative. `call()` runs only an endpoint `endpoint()` made, so every contract it runs was checked.
+- **Redaction.** Mark a parameter `{ schema, redact: true }` and its value is sent as it is but shown as `REDACTED` wherever the call reports a URL: the response's `url` and `finalUrl`, every error's `url`, `location` and message, a status failure's `Location` and `Link` headers, pre-flight refusals and the span's `url.full`. The value is masked wherever it appears as a whole token, whatever the server did to it: raw or percent-encoded (in part or in full, either case of hex, once or twice), `+` for a space, letters in any case, and in a relative `Location`, a query value such as a login redirect's `?next=` or before an extension. A token is bounded by anything but a letter, digit, `-`, `_` or `~`, so with a value of `1` the `1` in `/v1/` stays, but other text equal to the value is masked too: keep `redact` for values that are not short, common words. Effect's own client span, which would record the URL as sent, is skipped for such an endpoint.
+- **Spans.** The package span records the template as `http.route`.
+- **Definitions.** `endpoint()` throws a `TypeError` for a contract that cannot be right, and the types catch most of them first: a path that does not start with a single `/` or holds whitespace, a control character, `\`, `?` or `#`; an empty, `.` or `..` segment (a dot percent-encoded as `%2e` too); a parameter not named like an identifier, declared twice, missing from `params` or declared there without being in the path; a body on a `GET` or `HEAD`; no statuses; a status outside 100–599; a redirect status that is followed (`301`, `302`, `303`, `307`, `308`); and anything but `empty()` on a `HEAD` response. The endpoint it returns is frozen.
+
 ### Observability & Redaction (`@resq-systems/http/observability`)
 
 - Every `fetcher` call emits a client span following the [OpenTelemetry HTTP client conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/#http-client). The span name is the HTTP method (e.g. `GET`). Attributes: `http.request.method`, `url.full` (redacted), `url.scheme`, `server.address`, `server.port` (absolute URLs), `http.response.status_code`, `http.request.resend_count` (only once a retry happened) and, on failure, `error.type` (the status code as a string, otherwise the error tag, e.g. `FetcherError`). Package-specific markers live under `resq.http.*`: `resq.http.timeout`, `resq.http.aborted`, `resq.http.too_large`, `resq.http.deadline_exceeded`, `resq.http.deadline_ms`, `resq.http.validation_failed`, `resq.http.retry_after_ms`, and `resq.http.hook_failed` (the name of a [hook](#retry-hooks) that failed, `onError` and `retryOn` included, with one `resq.http.hook_failed` span event per failure).

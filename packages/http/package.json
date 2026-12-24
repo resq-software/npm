@@ -10,6 +10,11 @@
 			"import": "./lib/index.mjs",
 			"default": "./lib/index.mjs"
 		},
+		"./endpoint": {
+			"types": "./lib/endpoint/index.d.mts",
+			"import": "./lib/endpoint/index.mjs",
+			"default": "./lib/endpoint/index.mjs"
+		},
 		"./observability": {
 			"types": "./lib/observability.d.mts",
 			"import": "./lib/observability.mjs",

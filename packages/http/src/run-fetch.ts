@@ -27,7 +27,7 @@
 import { Clock, Effect, Exit } from "effect";
 import type { HttpClient } from "effect/http";
 import { type ClientDefaults, mergeDefaults } from "./defaults.js";
-import { type FetcherFailure, isFetcherError } from "./errors.js";
+import { bodyFreeCopy, type FetcherFailure, isFetcherError } from "./errors.js";
 import { executeFetch } from "./execute.js";
 import { runObserver } from "./hooks.js";
 import { redactUrlWithPatterns } from "./observability.js";
@@ -191,42 +191,55 @@ const start = <T>(
 	client: ClientDefaults | undefined,
 	findCall: FindCall<T>,
 	headWithoutData = false,
-): ResponseEffect<T> => {
-	const { options: own, readAll } = readOnce(options);
-	if (client === undefined) return run(own, readAll, undefined, findCall, headWithoutData);
-	const merged = mergeDefaults(own, client);
-	return Effect.ensuring(
-		run(merged.options, readAll, client, findCall, headWithoutData),
-		Effect.sync(merged.release),
-	);
-};
+): ResponseEffect<T> =>
+	runWith(options, client, findCall, ({ preflight, call, redactedQueryNames }, once, progress) => {
+		const response = executeFetch(
+			preflight,
+			call.method,
+			once,
+			call.body,
+			redactedQueryNames,
+			progress,
+		);
+		return headWithoutData && call.method === "HEAD"
+			? (withoutData(response) as ResponseEffect<T>)
+			: response;
+	});
 
 /**
- * One run, once its options are read, and merged with a client's defaults when
- * it has some (see {@link preflighted}).
+ * Runs a call `execute` carries out once it has passed pre-flight: reads each
+ * option once and merges a client's defaults, so the whole run (pre-flight,
+ * every attempt and redirect hop, the rejection path) uses the values it read,
+ * then reports how it ended to `onSettled` (see {@link settled}). Every verb's
+ * call runs here, and an endpoint's.
+ *
+ * @param maskUrl - Masks, in a pre-flight rejection, what the call keeps out
+ *   of every URL it reports beside its query values (see {@link preflighted}).
+ * @internal
  */
-const run = <T>(
-	once: FetcherOptions<T>,
-	readAll: () => void,
+export const runWith = <T>(
+	options: FetcherOptions<T>,
 	client: ClientDefaults | undefined,
 	findCall: FindCall<T>,
-	headWithoutData: boolean,
-): ResponseEffect<T> =>
-	settled(once, client, (progress) =>
-		preflighted(once, readAll, client, findCall, ({ preflight, call, redactedQueryNames }) => {
-			const response = executeFetch(
-				preflight,
-				call.method,
+	execute: (ready: ReadyCall, once: FetcherOptions<T>, progress: CallProgress) => ResponseEffect<T>,
+	maskUrl?: (text: string) => string,
+): ResponseEffect<T> => {
+	const { options: own, readAll } = readOnce(options);
+	const run = (once: FetcherOptions<T>): ResponseEffect<T> =>
+		settled(once, client, (progress) =>
+			preflighted(
 				once,
-				call.body,
-				redactedQueryNames,
-				progress,
-			);
-			return headWithoutData && call.method === "HEAD"
-				? (withoutData(response) as ResponseEffect<T>)
-				: response;
-		}),
-	);
+				readAll,
+				client,
+				findCall,
+				(ready) => execute(ready, once, progress),
+				maskUrl,
+			),
+		);
+	if (client === undefined) return run(own);
+	const merged = mergeDefaults(own, client);
+	return Effect.ensuring(run(merged.options), Effect.sync(merged.release));
+};
 
 /**
  * A call that passed pre-flight: what it sends, the checked options, and the
@@ -244,6 +257,10 @@ export interface ReadyCall {
  * `redactedQueryParams` (the names every later message is redacted with), then
  * the other options in pre-flight. A refusal fails as `rejected`, after the
  * run's `onError`.
+ *
+ * @param maskUrl - Masks, in a refusal's URL and message, what the call keeps
+ *   out of every URL it reports beside its query values (an endpoint's
+ *   redacted path parameters), after the query values are redacted.
  * @internal
  */
 export const preflighted = <T, A, E, R>(
@@ -252,6 +269,7 @@ export const preflighted = <T, A, E, R>(
 	client: ClientDefaults | undefined,
 	findCall: FindCall<T>,
 	execute: (ready: ReadyCall) => Effect.Effect<A, E, R>,
+	maskUrl?: (text: string) => string,
 ): Effect.Effect<A, E | FetcherFailure, R> => {
 	const perCall = readRedactedQueryParams(once);
 	return Effect.flatMap(
@@ -262,7 +280,9 @@ export const preflighted = <T, A, E, R>(
 			// A rejection before execution has no package span: a failure of
 			// `onError` there is not recorded on whatever span the caller is in.
 			const reject = (rejected: Rejected) =>
-				failPreflight(rejected.error, rejectionHook(once, client), { record: false });
+				failPreflight(masked(rejected.error, maskUrl), rejectionHook(once, client), {
+					record: false,
+				});
 			const call = findCall(once, redactedQueryNames);
 			if (call._tag === "Rejected") return reject(call);
 			if (!perCall.ok) {
@@ -279,6 +299,15 @@ export const preflighted = <T, A, E, R>(
 		},
 	);
 };
+
+/** A pre-flight refusal with `maskUrl` applied to its URL and message. */
+const masked = (
+	error: FetcherFailure,
+	maskUrl: ((text: string) => string) | undefined,
+): FetcherFailure =>
+	maskUrl === undefined || !isFetcherError(error)
+		? error
+		: bodyFreeCopy(error, { url: maskUrl, text: maskUrl });
 
 /**
  * Runs one call and reports how it ended to its `onSettled`, exactly once,

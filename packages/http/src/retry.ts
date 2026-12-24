@@ -145,6 +145,44 @@ interface RetryTokenClaim {
 }
 
 /**
+ * Whether a retry follows a failure: what {@link RetryDecider} answers.
+ *
+ * @internal
+ */
+export type RetryVerdict = "retry" | "final";
+
+/**
+ * Asks the retry loop, from inside an attempt, what it will do once the attempt
+ * fails with `failure`: retry, or end the call with it. An endpoint call asks
+ * before it reads the body of a status it declared, so the body of a response
+ * that is retried is discarded unread, and one that is not becomes the result.
+ *
+ * The answer is the decision itself, made once: `retryOn` runs, the jitter is
+ * drawn and a retry budget's token is taken here, and the loop acts on it when
+ * the attempt fails with that same failure, without deciding again. An attempt
+ * told `"final"` does not fail with it.
+ *
+ * @internal
+ */
+export type RetryDecider = (failure: AttemptFailure) => Effect.Effect<RetryVerdict>;
+
+/**
+ * A decision an attempt's {@link RetryDecider} made, kept until the attempt
+ * fails. `Final` holds whatever the attempt then fails with; `Retry` holds only
+ * for the failure it was made for.
+ */
+type Decided =
+	| { readonly _tag: "Final" }
+	| {
+			readonly _tag: "Retry";
+			readonly decision: Extract<RetryDecision, { readonly _tag: "Wait" }>;
+			/** The failure the decision was made for. */
+			readonly failure: AttemptFailure;
+			/** The budget's token, taken for the retry (with a budget only). */
+			readonly claim: RetryTokenClaim | undefined;
+	  };
+
+/**
  * What a call `originLimit` refused fails with inside the retry loop: the
  * loop unwraps it and fails with `error` as it is, without the attempt hooks or
  * a retry decision, since nothing was sent.
@@ -524,7 +562,7 @@ export const decideRetry = (
  * @internal
  */
 export const runWithRetries = <T extends { readonly status: number }>(
-	runAttempt: (attempt: number) => Effect.Effect<T, AttemptFailure>,
+	runAttempt: (attempt: number, decide: RetryDecider) => Effect.Effect<T, AttemptFailure>,
 	policy: RetryPolicy,
 	deadlineMs: number | undefined,
 	deadlineFailure: (state: RunState) => Effect.Effect<never, AttemptFailure>,
@@ -535,20 +573,87 @@ export const runWithRetries = <T extends { readonly status: number }>(
 		let attempt = 0;
 		let lastFailure: AttemptFailure | undefined;
 		const exceeded = Effect.suspend(() => deadlineFailure({ attempt, lastFailure }));
+		// Tokens a `RetryDecider` took: any not spent on a retry go back when the run
+		// ends, however it ends (an interruption between the decision and the wait
+		// included).
+		const held = new Set<RetryTokenClaim>();
+		const settleClaim = (claim: RetryTokenClaim, budget: RetryBudget): Effect.Effect<void> =>
+			Effect.suspend(() => {
+				held.delete(claim);
+				if (claim.spent) return Effect.void;
+				claim.spent = true;
+				return returnRetryToken(budget);
+			});
+		const settleHeld = Effect.suspend(() => {
+			const { budget } = hooks;
+			if (budget === undefined || held.size === 0) return Effect.void;
+			return Effect.forEach([...held], (claim) => settleClaim(claim, budget), { discard: true });
+		});
 
 		const attemptWithRetries = (
 			retriesDone: number,
 			deadlineAt: number | undefined,
 			claim?: RetryTokenClaim,
-		): Effect.Effect<T, AttemptFailure> =>
-			Effect.suspend(() => {
+		): Effect.Effect<T, AttemptFailure> => {
+			// What this attempt's `RetryDecider` decided, when it was asked.
+			let asked: Decided | undefined;
+			return Effect.suspend(() => {
+				asked = undefined;
 				attempt = retriesDone + 1;
 				const starting = attempt;
 				if (hooks.progress !== undefined) hooks.progress.attempts = starting;
+				// The decision the loop would make once this attempt failed, made now
+				// for an attempt that asks (see `RetryDecider`).
+				const decide: RetryDecider = (failure) =>
+					Effect.withFiber((fiber) => {
+						// Asked again, the attempt gets the answer it already has.
+						if (asked !== undefined) {
+							return Effect.succeed<RetryVerdict>(asked._tag === "Final" ? "final" : "retry");
+						}
+						const now = fiber.getRef(Clock.Clock).currentTimeMillisUnsafe();
+						const random = fiber.getRef(Random.Random);
+						const final = (): Effect.Effect<RetryVerdict> => {
+							asked = { _tag: "Final" };
+							return Effect.succeed("final");
+						};
+						let decision: RetryDecision;
+						try {
+							decision = decideRetry(failure, retriesDone, policy, now, deadlineAt, () =>
+								random.nextDoubleUnsafe(),
+							);
+						} catch (defect) {
+							if (defect instanceof RetryOnThrew) {
+								return Effect.andThen(recordHookFailure("retryOn"), final());
+							}
+							return Effect.die(defect);
+						}
+						// A stop, or a wait the deadline leaves no room for: nothing follows.
+						if (decision._tag !== "Wait") return final();
+						const { budget } = hooks;
+						if (budget === undefined) {
+							asked = { _tag: "Retry", decision, failure, claim: undefined };
+							return Effect.succeed("retry");
+						}
+						// Taken and recorded in one step, so `settleHeld` covers it from here.
+						return Effect.uninterruptible(
+							Effect.flatMap(takeRetryToken(budget), (granted) => {
+								if (!granted) {
+									return Effect.andThen(
+										Effect.annotateCurrentSpan({ "resq.http.retry_budget_exhausted": true }),
+										final(),
+									);
+								}
+								const taken: RetryTokenClaim = { spent: false };
+								held.add(taken);
+								asked = { _tag: "Retry", decision, failure, claim: taken };
+								return Effect.succeed<RetryVerdict>("retry");
+							}),
+						);
+					});
 				// The retry this attempt is starts its send: its budget token is spent.
 				const send = Effect.suspend(() => {
 					if (claim !== undefined) claim.spent = true;
-					return runAttempt(starting);
+					return runAttempt(starting, decide);
 				});
 				const { onAttempt, originPermit } = hooks;
 				if (onAttempt === undefined && originPermit === undefined) return send;
@@ -591,98 +696,135 @@ export const runWithRetries = <T extends { readonly status: number }>(
 								}),
 							);
 						};
-						let decision: RetryDecision;
-						try {
-							decision = decideRetry(error, retriesDone, policy, now, deadlineAt, () =>
-								random.nextDoubleUnsafe(),
-							);
-						} catch (defect) {
-							// A throw from `retryOn` is isolated like a hook's: recorded by name,
-							// the attempt not retried, the call failing with its own error. Any
-							// other throw (a caller's `Random`, say) still ends the call as that
-							// defect. Either way `onAttemptError` sees the attempt's failure first.
-							if (defect instanceof RetryOnThrew) {
-								return recordHookFailure("retryOn").pipe(
-									Effect.andThen(reportFailure(false)),
-									Effect.andThen(Effect.fail(error)),
-								);
-							}
-							return Effect.andThen(reportFailure(false), Effect.die(defect));
+						// A decision the attempt asked for is acted on as it was made.
+						const made = asked;
+						asked = undefined;
+						// Told nothing follows, the attempt ends with whatever it failed with
+						// (the rest of a declared body failing to read, say), and `retryOn`
+						// is not asked again.
+						if (made?._tag === "Final") {
+							return Effect.andThen(reportFailure(false), Effect.fail(error));
 						}
-						switch (decision._tag) {
-							case "Stop":
-								return Effect.andThen(reportFailure(false), Effect.fail(error));
-							case "DeadlineExceeded":
-								return Effect.andThen(reportFailure(false), exceeded);
-							case "Wait": {
-								const { delayMs } = decision;
-								const { onRetry, budget } = hooks;
-								const announceRetry =
-									onRetry === undefined
-										? Effect.void
-										: runObserver("onRetry", () =>
-												onRetry({
-													attempt: failedAttempt,
-													nextAttempt: failedAttempt + 1,
-													delayMs,
-													error,
-												}),
+						const act = (
+							mine: Extract<Decided, { readonly _tag: "Retry" }> | undefined,
+						): Effect.Effect<T, AttemptFailure> => {
+							let decision: RetryDecision;
+							try {
+								decision =
+									mine !== undefined
+										? mine.decision
+										: decideRetry(error, retriesDone, policy, now, deadlineAt, () =>
+												random.nextDoubleUnsafe(),
 											);
-								// The hooks' time counts toward the deadline: once they are done,
-								// a wait that no longer fits fails now, as the decision would have,
-								// instead of sleeping until the deadline cuts it off. The chosen
-								// delay is kept; `retryOn` and the jitter do not run again. `true`
-								// once the wait is over, `false` when it no longer fits.
-								const hooksThenWait: Effect.Effect<boolean> = reportFailure(true).pipe(
-									Effect.andThen(announceRetry),
-									Effect.andThen(Clock.currentTimeMillis),
-									Effect.flatMap((afterHooks) =>
-										deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
-											? Effect.succeed(false)
-											: Effect.as(Effect.sleep(Duration.millis(delayMs)), true),
-									),
-								);
-								if (budget === undefined) {
-									return Effect.flatMap(hooksThenWait, (fits) =>
-										fits ? attemptWithRetries(retriesDone + 1, deadlineAt) : exceeded,
+							} catch (defect) {
+								// A throw from `retryOn` is isolated like a hook's: recorded by name,
+								// the attempt not retried, the call failing with its own error. Any
+								// other throw (a caller's `Random`, say) still ends the call as that
+								// defect. Either way `onAttemptError` sees the attempt's failure first.
+								if (defect instanceof RetryOnThrew) {
+									return recordHookFailure("retryOn").pipe(
+										Effect.andThen(reportFailure(false)),
+										Effect.andThen(Effect.fail(error)),
 									);
 								}
-								// The budget is asked after the decision and before `onAttemptError`,
-								// so `willRetry` is exact.
-								const vetoed = Effect.annotateCurrentSpan({
-									"resq.http.retry_budget_exhausted": true,
-								}).pipe(Effect.andThen(reportFailure(false)), Effect.andThen(Effect.fail(error)));
-								// Spent once the retry's attempt starts its send; until then, the
-								// token goes back however the retry ends (the deadline, the signal
-								// or an interruption during the hooks, the wait or the next
-								// attempt's `onAttempt`, or a wait that no longer fits).
-								const claim: RetryTokenClaim = { spent: false };
-								const settle = Effect.suspend(() => {
-									if (claim.spent) return Effect.void;
-									claim.spent = true;
-									return returnRetryToken(budget);
-								});
-								// Taken, and its give-back armed, in one uninterruptible step.
-								return Effect.uninterruptibleMask((restore) =>
-									Effect.flatMap(takeRetryToken(budget), (granted) =>
-										granted
-											? restore(
-													Effect.flatMap(hooksThenWait, (fits) =>
-														fits
-															? attemptWithRetries(retriesDone + 1, deadlineAt, claim)
-															: exceeded,
-													),
-												).pipe(Effect.onExit(() => settle))
-											: restore(vetoed),
-									),
-								);
+								return Effect.andThen(reportFailure(false), Effect.die(defect));
 							}
-							default:
-								return assertNever(decision);
-						}
+							switch (decision._tag) {
+								case "Stop":
+									return Effect.andThen(reportFailure(false), Effect.fail(error));
+								case "DeadlineExceeded":
+									return Effect.andThen(reportFailure(false), exceeded);
+								case "Wait": {
+									const { delayMs } = decision;
+									const { onRetry, budget } = hooks;
+									const announceRetry =
+										onRetry === undefined
+											? Effect.void
+											: runObserver("onRetry", () =>
+													onRetry({
+														attempt: failedAttempt,
+														nextAttempt: failedAttempt + 1,
+														delayMs,
+														error,
+													}),
+												);
+									// The hooks' time counts toward the deadline: once they are done,
+									// a wait that no longer fits fails now, as the decision would have,
+									// instead of sleeping until the deadline cuts it off. The chosen
+									// delay is kept; `retryOn` and the jitter do not run again. `true`
+									// once the wait is over, `false` when it no longer fits.
+									const hooksThenWait: Effect.Effect<boolean> = reportFailure(true).pipe(
+										Effect.andThen(announceRetry),
+										Effect.andThen(Clock.currentTimeMillis),
+										Effect.flatMap((afterHooks) =>
+											deadlineAt !== undefined && afterHooks + delayMs >= deadlineAt
+												? Effect.succeed(false)
+												: Effect.as(Effect.sleep(Duration.millis(delayMs)), true),
+										),
+									);
+									if (budget === undefined) {
+										return Effect.flatMap(hooksThenWait, (fits) =>
+											fits ? attemptWithRetries(retriesDone + 1, deadlineAt) : exceeded,
+										);
+									}
+									// The token the attempt's decision took: its give-back is armed
+									// already (`settleHeld`), and again here for the retry.
+									const taken = mine?.claim;
+									if (taken !== undefined) {
+										return Effect.uninterruptibleMask((restore) =>
+											restore(
+												Effect.flatMap(hooksThenWait, (fits) =>
+													fits ? attemptWithRetries(retriesDone + 1, deadlineAt, taken) : exceeded,
+												),
+											).pipe(Effect.onExit(() => settleClaim(taken, budget))),
+										);
+									}
+									// The budget is asked after the decision and before `onAttemptError`,
+									// so `willRetry` is exact.
+									const vetoed = Effect.annotateCurrentSpan({
+										"resq.http.retry_budget_exhausted": true,
+									}).pipe(Effect.andThen(reportFailure(false)), Effect.andThen(Effect.fail(error)));
+									// Spent once the retry's attempt starts its send; until then, the
+									// token goes back however the retry ends (the deadline, the signal
+									// or an interruption during the hooks, the wait or the next
+									// attempt's `onAttempt`, or a wait that no longer fits).
+									const claim: RetryTokenClaim = { spent: false };
+									const settle = Effect.suspend(() => {
+										if (claim.spent) return Effect.void;
+										claim.spent = true;
+										return returnRetryToken(budget);
+									});
+									// Taken, and its give-back armed, in one uninterruptible step.
+									return Effect.uninterruptibleMask((restore) =>
+										Effect.flatMap(takeRetryToken(budget), (granted) =>
+											granted
+												? restore(
+														Effect.flatMap(hooksThenWait, (fits) =>
+															fits
+																? attemptWithRetries(retriesDone + 1, deadlineAt, claim)
+																: exceeded,
+														),
+													).pipe(Effect.onExit(() => settle))
+												: restore(vetoed),
+										),
+									);
+								}
+								default:
+									return assertNever(decision);
+							}
+						};
+						if (made === undefined || made.failure === error) return act(made);
+						// A retry decided for a failure the attempt then did not fail with:
+						// its token goes back, and the failure is decided as any other.
+						const { budget } = hooks;
+						const decideAgain = Effect.suspend(() => act(undefined));
+						return made.claim === undefined || budget === undefined
+							? decideAgain
+							: Effect.andThen(settleClaim(made.claim, budget), decideAgain);
 					});
 				}),
 			);
+		};
 
 		// When the deadline ends: set once the first attempt starts.
 		let deadlineAt: number | undefined;
@@ -712,7 +854,7 @@ export const runWithRetries = <T extends { readonly status: number }>(
 			// send before the listener reports a signal that has already fired.
 			if (abort.signal.aborted) return aborted;
 			return Effect.raceFirst(bounded, Effect.andThen(whenAborted(abort.signal), aborted));
-		})();
+		})().pipe(Effect.ensuring(settleHeld));
 
 		const { onError } = hooks;
 		const reported =

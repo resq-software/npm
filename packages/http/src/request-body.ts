@@ -44,6 +44,12 @@ export type EncodableBody = RequestBody | RawBody | UrlEncodedBody;
  */
 export interface CallBody {
 	readonly value: EncodableBody | undefined;
+	/**
+	 * Set when the body was refused before it reached the call (an endpoint's
+	 * body its schema cannot encode): the call fails as `body-encoding` with
+	 * this message, sending nothing. The message must not quote the body.
+	 */
+	readonly refused?: { readonly message: string } | undefined;
 }
 
 /**

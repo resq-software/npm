@@ -27,7 +27,7 @@
 
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 import { Headers as HttpHeaders, type HttpClientResponse } from "effect/http";
-import { BodyTooLarge, bodyText, decodeText, readBody } from "./body.js";
+import { type BodyRead, BodyTooLarge, bodyText, decodeText, readBody } from "./body.js";
 import { capText, MESSAGE_SNIPPET_CHARS, messageExcerpt } from "./error-text.js";
 import {
 	asBodyFree,
@@ -125,6 +125,12 @@ export interface ResponseReading {
 	readonly responseType: ResponseType;
 	/** The call's redacted query names, for the URLs a status failure's headers hold. */
 	readonly redactedQueryNames: ReadonlyArray<string | RegExp>;
+	/**
+	 * Masks, in a URL a status failure's headers hold, what the call keeps out of
+	 * every URL it reports beside its query values: an endpoint's redacted path
+	 * parameters. Absent for the verbs.
+	 */
+	readonly maskUrl?: ((text: string) => string) | undefined;
 }
 
 /**
@@ -136,6 +142,7 @@ export interface ResponseReading {
 const statusErrorHeaders = (
 	headers: HttpHeaders.Headers,
 	redactedNames: ReadonlyArray<string | RegExp>,
+	maskUrl: (text: string) => string = (text) => text,
 ): FetcherErrorHeaders => {
 	const kept: { [Name in StatusErrorHeaderName]?: string } = {};
 	for (const name of STATUS_ERROR_HEADERS) {
@@ -143,9 +150,9 @@ const statusErrorHeaders = (
 		if (value === undefined) continue;
 		kept[name] =
 			name === "location"
-				? redactUrlWithPatterns(value, redactedNames)
+				? maskUrl(redactUrlWithPatterns(value, redactedNames))
 				: name === "link"
-					? redactLinkHeader(value, redactedNames)
+					? maskUrl(redactLinkHeader(value, redactedNames))
 					: value;
 	}
 	return kept;
@@ -219,6 +226,7 @@ export const parseFailure = (
 	traceId: string | undefined,
 	text: string,
 	maxBodyChars: number,
+	message?: string,
 ): FetcherFailure => {
 	const rawContentType = HttpHeaders.get(response.headers, "content-type");
 	// A header that is blank once cleaned is no content type. Decide that
@@ -232,7 +240,7 @@ export const parseFailure = (
 			(value) => messageExcerpt(value, MESSAGE_SNIPPET_CHARS),
 		),
 	);
-	const errorMessage = parseMessage(response.status, contentTypeField);
+	const errorMessage = message ?? parseMessage(response.status, contentTypeField);
 	// No `responseData`: the body is on `bodyExcerpt`, cleaned and capped, and
 	// the parser's own error is not kept, since engines quote the body in it.
 	return createFetcherError(errorMessage, url, response.status, undefined, attempt, {
@@ -242,6 +250,67 @@ export const parseFailure = (
 		bodyExcerpt: messageExcerpt(text, maxBodyChars),
 	});
 };
+
+/**
+ * The start of a non-2xx body, as a status failure keeps it: within
+ * `maxErrorBodyBytes`, cut short past it, or `undefined` when it could not be
+ * read at all.
+ *
+ * @internal
+ */
+export const readErrorBody = (
+	response: HttpClientResponse.HttpClientResponse,
+	limits: Pick<ResponseReading, "maxErrorBodyBytes">,
+): Effect.Effect<BodyRead | undefined> =>
+	Effect.map(
+		Effect.option(readBody(response, { maxBytes: limits.maxErrorBodyBytes, overflow: "truncate" })),
+		Option.getOrUndefined,
+	);
+
+/**
+ * The failure a response fails with for its status, from what was read of its
+ * body (`read`, `undefined` when nothing could be): the body's data when all of
+ * it is JSON, a capped excerpt of it, and its headers, URLs redacted. The
+ * response's `Retry-After` delay is recorded on the span. Every status failure
+ * is built here, the verbs' and an endpoint's alike.
+ *
+ * @param message - The failure's message: by default, the status's.
+ * @internal
+ */
+export const statusFailure = (
+	response: HttpClientResponse.HttpClientResponse,
+	read: BodyRead | undefined,
+	url: string,
+	attempt: number,
+	retryAfterMs: number | undefined,
+	traceId: string | undefined,
+	limits: Pick<ResponseReading, "maxBodyChars" | "redactedQueryNames" | "maskUrl">,
+	message: string = statusMessage(response.status),
+): Effect.Effect<FetcherFailure> =>
+	Effect.suspend(() => {
+		const text = read === undefined ? undefined : bodyText(read);
+		const errorData =
+			read === undefined || read.truncated || text === undefined
+				? undefined
+				: parsedOrUndefined(text);
+		const bodyExcerpt =
+			read === undefined || text === undefined
+				? undefined
+				: messageExcerpt(text, limits.maxBodyChars, read.truncated);
+		const failure = createFetcherError(message, url, response.status, errorData, attempt, {
+			traceId,
+			retryAfterMs,
+			kind: "status",
+			bodyExcerpt,
+			headers: statusErrorHeaders(response.headers, limits.redactedQueryNames, limits.maskUrl),
+		});
+		return retryAfterMs === undefined
+			? Effect.succeed(failure)
+			: Effect.as(
+					Effect.annotateCurrentSpan({ "resq.http.retry_after_ms": retryAfterMs }),
+					failure,
+				);
+	});
 
 /**
  * Parses the response, handling HTTP errors and JSON parsing. The body is read
@@ -265,37 +334,12 @@ export const parseResponse = Effect.fnUntraced(function* (
 
 	// Check for HTTP errors (non-2xx status codes)
 	if (response.status < 200 || response.status >= 300) {
-		if (retryAfterMs !== undefined) {
-			yield* Effect.annotateCurrentSpan({ "resq.http.retry_after_ms": retryAfterMs });
-		}
-		// Absent when the body could not be read: there is no text to keep.
-		const read = Option.getOrUndefined(
-			yield* Effect.option(
-				readBody(response, { maxBytes: limits.maxErrorBodyBytes, overflow: "truncate" }),
-			),
-		);
-		const text = read === undefined ? undefined : bodyText(read);
-		// A body cut short is not parsed: the JSON of its start is not the body's.
-		const errorData =
-			read === undefined || read.truncated || text === undefined
-				? undefined
-				: parsedOrUndefined(text);
-		const bodyExcerpt =
-			read === undefined || text === undefined
-				? undefined
-				: messageExcerpt(text, maxBodyChars, read.truncated);
-		const errorMessage = statusMessage(response.status);
+		const read = yield* readErrorBody(response, limits);
 		return yield* Effect.fail(
-			createFetcherError(errorMessage, url, response.status, errorData, attempt, {
-				traceId,
-				retryAfterMs,
-				kind: "status",
-				bodyExcerpt,
-				headers: statusErrorHeaders(response.headers, limits.redactedQueryNames),
-			}),
+			yield* statusFailure(response, read, url, attempt, retryAfterMs, traceId, limits),
 		);
 	}
-
+	// A body cut short is not parsed: the JSON of its start is not the body's.
 	const { responseType } = limits;
 	// Not read at all. A fetch body is cancelled now; any other backend's goes when
 	// the attempt's scope closes, as every response does.

@@ -30,7 +30,7 @@
  * @module @resq-systems/http/body
  */
 
-import { Cause, Effect, Option, Result, Stream } from "effect";
+import { Cause, Effect, Option, Pull, Result, type Scope, Stream } from "effect";
 import { Headers as HttpHeaders, HttpClientError, type HttpClientResponse } from "effect/http";
 import type { FetcherErrorSizeSource } from "./errors.js";
 import { releaseBody } from "./redirect.js";
@@ -85,11 +85,15 @@ export interface BodyRead {
 //#region Helpers
 
 /**
- * A `2xx` response that carries no body whatever its headers say (RFC 9110
- * §6.4.1, §9.3.2). Only `2xx` bodies are read under a `fail` limit.
+ * A response that carries no body whatever its headers say (RFC 9110 §6.4.1,
+ * §9.3.2, §15.4.5): a `HEAD` response, a `204`, `205` or `304`. A `304`'s
+ * `Content-Length` describes the representation it stands for, not a body.
  */
 const carriesNoBody = (response: HttpClientResponse.HttpClientResponse): boolean =>
-	response.request.method === "HEAD" || response.status === 204 || response.status === 205;
+	response.request.method === "HEAD" ||
+	response.status === 204 ||
+	response.status === 205 ||
+	response.status === 304;
 
 const DIGITS = /^[0-9]+$/;
 
@@ -214,6 +218,131 @@ export const readBody = (
 						}),
 			),
 		);
+	});
+
+/**
+ * A body read in two steps by {@link readBodySplit}.
+ *
+ * @internal
+ */
+export interface SplitRead {
+	/**
+	 * The start of the body, exactly as {@link readBody} with `overflow:
+	 * "truncate"` reads it within the first step's limit (what a status failure
+	 * keeps), or `undefined` when the body could not be read.
+	 */
+	readonly prefix: BodyRead | undefined;
+	/**
+	 * The whole body, the start included, as a `fail` read within `maxBytes`:
+	 * a `Content-Length` above it, or a body that turns out longer, fails as
+	 * {@link BodyTooLarge}. A body whose start could not be read fails with what
+	 * failed it. Read it at most once; the bytes are a fresh copy.
+	 */
+	readonly rest: (
+		maxBytes: number,
+	) => Effect.Effect<Uint8Array, HttpClientError.HttpClientError | BodyTooLarge>;
+}
+
+/**
+ * Reads `response`'s body in two steps, for a status an endpoint declared: its
+ * start first, within `prefixBytes`, which is all a response that turns out to
+ * be retried, or to fail, ever has read; then, only when the response is the
+ * call's result, the rest of it ({@link SplitRead.rest}). The first step pulls
+ * on while the body still fits, as `readBody` does, so it knows whether the
+ * body went on past the limit; a chunk that crossed it is kept for the second.
+ *
+ * The body is pulled within the caller's scope, which releases it when it
+ * closes, read to the end or not.
+ *
+ * @internal
+ */
+export const readBodySplit = (
+	response: HttpClientResponse.HttpClientResponse,
+	prefixBytes: number,
+): Effect.Effect<SplitRead, never, Scope.Scope> =>
+	Effect.gen(function* () {
+		const pull = yield* Stream.toPull(response.stream);
+		// Every byte read so far, in order.
+		const chunks: Uint8Array[] = [];
+		let received = 0;
+		let ended = false;
+		// What failed the body, once something did: the second step fails with it.
+		let failed: HttpClientError.HttpClientError | undefined;
+		// Pulls once, keeping what arrived. An empty body Effect reports as an
+		// error ends the body, as `readBody` treats it; a defect is unreadable.
+		const pullOnce: Effect.Effect<void, HttpClientError.HttpClientError> = pull.pipe(
+			Effect.map((arrived) => {
+				for (const chunk of arrived) {
+					chunks.push(chunk);
+					received += chunk.byteLength;
+				}
+			}),
+			Pull.catchDone(() =>
+				Effect.sync(() => {
+					ended = true;
+				}),
+			),
+			Effect.catch((error: HttpClientError.HttpClientError) =>
+				isEmptyBody(error)
+					? Effect.sync(() => {
+							ended = true;
+						})
+					: Effect.fail(error),
+			),
+			Effect.catchDefect((defect) => Effect.fail(unreadable(response, defect))),
+			Effect.tapError((error) =>
+				Effect.sync(() => {
+					failed = error;
+				}),
+			),
+		);
+		// Pulls while the body has not ended and still fits within `limit`.
+		const pullWithin = (limit: number): Effect.Effect<void, HttpClientError.HttpClientError> =>
+			Effect.whileLoop({
+				while: () => !ended && received <= limit,
+				body: () => pullOnce,
+				step: () => undefined,
+			});
+		// A copy of the first `limit` bytes read (all of them when fewer arrived).
+		const firstBytes = (limit: number): Uint8Array => {
+			const length = Math.min(received, limit);
+			const bytes = new Uint8Array(length);
+			let offset = 0;
+			for (const chunk of chunks) {
+				if (offset >= length) break;
+				const part =
+					chunk.byteLength <= length - offset ? chunk : chunk.subarray(0, length - offset);
+				bytes.set(part, offset);
+				offset += part.byteLength;
+			}
+			return bytes;
+		};
+
+		const started = yield* Effect.exit(pullWithin(prefixBytes));
+		const prefix: BodyRead | undefined =
+			started._tag === "Failure"
+				? undefined
+				: { bytes: firstBytes(prefixBytes), truncated: received > prefixBytes };
+
+		let restRead = false;
+		const rest = (
+			maxBytes: number,
+		): Effect.Effect<Uint8Array, HttpClientError.HttpClientError | BodyTooLarge> =>
+			Effect.suspend(() => {
+				if (failed !== undefined) return Effect.fail(failed);
+				if (restRead) return Effect.die(new Error("readBodySplit: the rest was read already"));
+				restRead = true;
+				const declared = declaredLength(response);
+				if (declared !== undefined && declared > maxBytes) {
+					return Effect.fail(new BodyTooLarge(maxBytes, declared, "content-length"));
+				}
+				return Effect.flatMap(pullWithin(maxBytes), () =>
+					received > maxBytes
+						? Effect.fail(new BodyTooLarge(maxBytes, received, "stream"))
+						: Effect.succeed(firstBytes(received)),
+				);
+			});
+		return { prefix, rest };
 	});
 
 /**
