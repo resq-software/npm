@@ -453,6 +453,66 @@ describe("getStream – its lifetime", () => {
 		expect(errors).toEqual([error]);
 	});
 
+	it("keeps watching for the run that has the body when another run is refused it", async () => {
+		const { layer } = transport(() => new Response(chunked(["a"], "hang").body));
+		const exit = await Effect.runPromise(
+			Effect.exit(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const body = yield* getStream(API, { deadline: 1_000 });
+						const reading = yield* Deferred.make<void>();
+						const owner = yield* Effect.forkChild(
+							Stream.runForEach(body, () => Deferred.succeed(reading, undefined)),
+						);
+						yield* Deferred.await(reading);
+						// A second run, refused while the first waits on a body that never ends.
+						const refused = yield* Effect.exit(Stream.runDrain(body));
+						yield* TestClock.adjust(Duration.seconds(1));
+						// The watcher still ends the first run at the deadline.
+						return { refused, owner: yield* Fiber.await(owner) };
+					}),
+				),
+			).pipe(Effect.provide(Layer.merge(layer, TestClock.layer()))),
+		);
+		const { refused, owner } = valueOf(exit);
+		expect(failureOf(refused)).toMatchObject({ kind: "rejected", reason: "body-consumed" });
+		expect(failureOf(owner)).toMatchObject({ kind: "deadline" });
+	});
+
+	it("records a cut-off the consumer saw, when it closes its scope at once", async () => {
+		const { layer } = transport(() => new Response(chunked(["a"], "hang").body));
+		const errors: FetcherFailure[] = [];
+		const settled: SettledEvent[] = [];
+		const exit = await Effect.runPromise(
+			Effect.exit(
+				Effect.scoped(
+					Effect.gen(function* () {
+						const body = yield* getStream(API, {
+							deadline: 1_000,
+							// A report that never settles: past the deadline its wait ends at once.
+							onError: (error) => {
+								errors.push(error);
+								return new Promise<void>(() => {});
+							},
+							onSettled: (event) => {
+								settled.push(event);
+							},
+						});
+						const fiber = yield* Effect.forkChild(Effect.exit(Stream.runDrain(body)));
+						yield* Effect.yieldNow;
+						yield* TestClock.adjust(Duration.seconds(1));
+						// The consumer handles the failure, and the scope closes with success.
+						return yield* Fiber.join(fiber);
+					}),
+				),
+			).pipe(Effect.provide(Layer.merge(layer, TestClock.layer()))),
+		);
+		const error = failureOf(valueOf(exit)) as FetcherError;
+		expect(error.kind).toBe("deadline");
+		expect(errors).toEqual([error]);
+		expect(settled).toEqual([expect.objectContaining({ outcome: "failure", error })]);
+	});
+
 	it("stops watching the deadline once the stream has been read to its end", async () => {
 		const { layer } = transport(() => new Response(chunked(["a"]).body));
 		const errors: FetcherFailure[] = [];
