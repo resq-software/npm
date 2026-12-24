@@ -31,8 +31,8 @@ describe("email design contract", () => {
 			schemaVersion: 3,
 			identity: {
 				brandName: "ResQ Systems",
-				productName: "ResQ Tactical OS",
-				descriptor: "Autonomous Disaster Response",
+				productName: "ResQ Systems",
+				descriptor: "Disaster Response Coordination",
 				legalName: "ResQ Systems, Inc.",
 				registeredAddress:
 					"ResQ Systems, Inc., 131 Continental Dr, Suite 305, Newark, DE 19713, USA",
@@ -122,7 +122,7 @@ describe("email design contract", () => {
 
 	it("pins the schema-3 contract integrity digest", () => {
 		expect(emailDesignContractIntegrity).toBe(
-			"0f5e172c3ef8d2f6231a4e20c5a34fe59fe8be1d3ba61558b0c8660f327581f0",
+			"205c4a6c7fa749eada615801068c98a51c2e3a6b6aa4ba94f1b8b03b649423fb",
 		);
 	});
 
