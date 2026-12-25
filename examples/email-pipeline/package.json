@@ -14,7 +14,7 @@
 		"effect": "4.0.0",
 		"react": "^19.3.1",
 		"react-dom": "^19.3.1",
-		"resend": "6.49.0"
+		"resend": "6.50.1"
 	},
 	"devDependencies": {
 		"@types/node": "^26.6.12",
