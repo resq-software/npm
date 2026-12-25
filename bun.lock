@@ -142,7 +142,7 @@
     },
     "packages/constants": {
       "name": "@resq-systems/constants",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "devDependencies": {
         "@total-typescript/ts-reset": "^0.6.1",
         "@types/node": "^26.6.12",
@@ -182,11 +182,11 @@
     },
     "packages/email-templates": {
       "name": "@resq-systems/email-templates",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "dependencies": {
         "@react-email/components": "^1.0.12",
         "@react-email/render": "^2.3.2",
-        "@resq-systems/constants": "0.7.0",
+        "@resq-systems/constants": "0.7.1",
       },
       "devDependencies": {
         "@react-email/ui": "6.11.21",
@@ -242,7 +242,7 @@
     },
     "packages/http": {
       "name": "@resq-systems/http",
-      "version": "3.3.0",
+      "version": "4.1.0",
       "dependencies": {
         "@resq-systems/types": "^0.2.1",
       },
@@ -435,7 +435,7 @@
       "devDependencies": {
         "@biomejs/biome": "^2.6.11",
         "@chromatic-com/storybook": "^5.6.1",
-        "@github-ui/storybook-addon-performance-panel": "^1.3.0",
+        "@github-ui/storybook-addon-performance-panel": "^2.1.0",
         "@resq-systems/constants": "^0.7.0",
         "@storybook/addon-a11y": "^10.6.0",
         "@storybook/addon-docs": "^10.6.11",
@@ -876,7 +876,7 @@
 
     "@gar/promise-retry": ["@gar/promise-retry@1.0.3", "", {}, "sha512-GmzA9ckNokPypTg10pgpeHNQe7ph+iIKKmhKu3Ob9ANkswreCx7R3cKmY781K8QK3AqVL3xVh9A42JvIAbkkSA=="],
 
-    "@github-ui/storybook-addon-performance-panel": ["@github-ui/storybook-addon-performance-panel@1.3.0", "", { "peerDependencies": { "@storybook/icons": "^2.0.0", "@storybook/react": "^10.0.0 || >=11.0.0-0 <12.0.0-0", "react": "^19", "storybook": "^10.0.0 || >=11.0.0-0 <12.0.0-0" }, "optionalPeers": ["@storybook/react", "react"] }, "sha512-fg17g+tMIxf43yswT87r0nFnnEqG6xxX+Y4hsBgMiZbYPnGC9Xkiv6zLq3jzTsLYZK02Cb96gOZZqb6NWc4WsA=="],
+    "@github-ui/storybook-addon-performance-panel": ["@github-ui/storybook-addon-performance-panel@2.1.0", "", { "peerDependencies": { "@storybook/icons": "^2.0.0", "@storybook/react": "^11.0.0", "react": "^18 || ^19", "storybook": "^11.0.0" }, "optionalPeers": ["@storybook/react", "react"] }, "sha512-8R45ct0XRYDtAfgt7GIV1Ve5pd1JIcleNmsxnl2OaMqrELiO6aFkoXWJ+OEfVkJT/KCKqaTPj38ICCIvInQO7g=="],
 
     "@grpc/grpc-js": ["@grpc/grpc-js@1.14.7", "", { "dependencies": { "@grpc/proto-loader": "^0.8.0", "@js-sdsl/ordered-map": "^4.4.2" } }, "sha512-W4W/fcBMGRVtG6dW2c7cw2mnpS3hvbBd+oQXjh2iYFTZDk1JJmcNqkM5KSaPubQpamlUUurrlb7G1s9NJeERmQ=="],
 
@@ -2572,7 +2572,7 @@
 
     "prompts": ["prompts@2.4.2", "", { "dependencies": { "kleur": "^3.0.3", "sisteransi": "^1.0.5" } }, "sha512-NxNv/kLguCA7p3jE8oL2aEBsrJWgAakBpgmgK6lpPWV+WuOmY6r2/zbAVnP+T8bQlA0nzHXSJSJW0Hq7ylaD2Q=="],
 
-    "protobufjs": ["protobufjs@7.6.6", "", { "dependencies": { "@protobufjs/aspromise": "^1.1.2", "@protobufjs/base64": "^1.1.2", "@protobufjs/codegen": "^2.0.5", "@protobufjs/eventemitter": "^1.1.1", "@protobufjs/fetch": "^1.1.1", "@protobufjs/float": "^1.0.2", "@protobufjs/path": "^1.1.2", "@protobufjs/pool": "^1.1.0", "@protobufjs/utf8": "^1.1.1", "@types/node": ">=13.7.0", "long": "^5.3.2" }, "hasInstallScript": true }, "sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg=="],
+    "protobufjs": ["protobufjs@7.6.6", "", { "dependencies": { "@protobufjs/aspromise": "^1.1.2", "@protobufjs/base64": "^1.1.2", "@protobufjs/codegen": "^2.0.5", "@protobufjs/eventemitter": "^1.1.1", "@protobufjs/fetch": "^1.1.1", "@protobufjs/float": "^1.0.2", "@protobufjs/path": "^1.1.2", "@protobufjs/pool": "^1.1.0", "@protobufjs/utf8": "^1.1.1", "@types/node": ">=13.7.0", "long": "^5.3.2" } }, "sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg=="],
 
     "protocol-buffers-schema": ["protocol-buffers-schema@3.6.1", "", {}, "sha512-VG2K63Igkiv9p76tk1lilczEK1cT+kCjKtkdhw1dQZV3k3IXJbd3o6Ho8b9zJZaHSnT2hKe4I+ObmX9w6m5SmQ=="],
 
