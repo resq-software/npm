@@ -18,10 +18,14 @@
 /**
  * @fileoverview VDA5050 `State` → instrument prop mappers, for AGV fleets.
  *
- * VDA5050 puts the vehicle's identity in the **topic**, not the payload —
- * `<interface>/v<major>/<manufacturer>/<serial>/<topic>` — so {@link parseTopic}
- * is as much a part of this adapter as the payload mappers, and pairs with the
- * topic-filtered `MqttTelemetrySource` in `@resq-systems/telemetry`.
+ * VDA 5050 (a non-binding industry recommendation) suggests carrying the
+ * vehicle's identity in the topic —
+ * `<interface>/v<major>/<manufacturer>/<serial>/<topic>`; v3 example:
+ * `vda5050/v3/KIT/0001/order` — and every payload header repeats it as
+ * `manufacturer` and `serialNumber`. Routing by topic avoids parsing payloads,
+ * so {@link parseTopic} is as much a part of this adapter as the payload
+ * mappers, and pairs with the topic-filtered `MqttTelemetrySource` in
+ * `@resq-systems/telemetry`.
  *
  * Two payload details that matter:
  *
@@ -128,6 +132,9 @@ function normalizeAxis(value: number | undefined, scale: number): number {
 /**
  * Split a VDA5050 topic into its addressing parts, or `null` when it is not
  * well-formed.
+ *
+ * Only parses the suggested five-level layout (VDA 5050 §4.2); cloud-broker
+ * layouts may differ.
  *
  * @example
  * ```ts
