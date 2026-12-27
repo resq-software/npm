@@ -21,10 +21,12 @@
  *
  * `TelemetrySocket` models one undifferentiated frame stream, which is the right
  * shape for a bespoke `/fleet/ws` endpoint. It is the wrong shape for MQTT-based
- * fleets: under VDA5050 the vehicle identity lives in the **topic**
- * (`<interface>/v<major>/<manufacturer>/<serial>/<topic>`), not in the payload,
- * so consumers need to address traffic by topic filter rather than sift a merged
- * stream.
+ * fleets: VDA 5050 (a non-binding industry recommendation) suggests carrying
+ * the vehicle's identity in the topic
+ * (`<interface>/v<major>/<manufacturer>/<serial>/<topic>`; v3 example:
+ * `vda5050/v3/KIT/0001/order`), so consumers can address traffic by topic
+ * filter rather than sift a merged stream. Payload headers repeat
+ * `manufacturer` and `serialNumber`, but routing by topic avoids parsing.
  *
  * Two deliberate constraints:
  *
