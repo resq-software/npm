@@ -647,7 +647,7 @@ jobs:
   # gate once `strict: true` is passed.
   repo-standards:
     name: Repo standards
-    uses: resq-software/.github/.github/workflows/repo-standards.yml@df80d139e942121d69697d02d3c0f59604842054  # main
+    uses: resq-software/.github/.github/workflows/repo-standards.yml@82b227209619868add6ca6ffaf86a2fc9659f897  # main
 
   required:
     name: required
