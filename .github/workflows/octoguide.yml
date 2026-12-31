@@ -24,7 +24,7 @@ on:
       - created
       - deleted
       - edited
-  pull_request_target: # zizmor: ignore[dangerous-triggers] -- needs write access; guarded by same-repo check below
+  pull_request:
     types:
       - edited
       - opened
@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   octoguide:
-    if: ${{ !endsWith(github.actor, '[bot]') && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ !endsWith(github.actor, '[bot]') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     steps:
       - uses: JoshuaKGoldberg/octoguide@59ee4cb19c52963f3f702870691a418bb043922b # 0.33.5
